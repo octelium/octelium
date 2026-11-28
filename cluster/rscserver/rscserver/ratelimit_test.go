@@ -562,3 +562,150 @@ func TestRateLimitErrors(t *testing.T) {
 		assert.Equal(t, codes.InvalidArgument, status.Code(err))
 	}
 }
+
+func TestSlidingWindowReservationReplacement(t *testing.T) {
+	ctx := context.Background()
+	srv := &srvRateLimit{redisC: redisutils.NewClient()}
+	t.Cleanup(func() { srv.redisC.Close() })
+	key := utilrand.GetRandomBytesMust(32)
+	window := &metav1.Duration{Type: &metav1.Duration_Seconds{Seconds: 60}}
+	t.Cleanup(func() { srv.redisC.Del(ctx, getReservationKeys(key)...) })
+
+	reserve := func(id string, amount, total int64, allowed bool) {
+		t.Helper()
+		resp, err := srv.ReserveSlidingWindow(ctx, &rratelimitv1.ReserveSlidingWindowRequest{
+			Key: key, Id: []byte(id), Window: window, Limit: 100, Amount: amount,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, allowed, resp.IsAllowed)
+		assert.Equal(t, total, resp.Total)
+	}
+	reserve("first", 60, 60, true)
+	reserve("first", 60, 60, true)
+	reserve("second", 40, 100, true)
+	reserve("first", 20, 60, true)
+	reserve("third", 40, 100, true)
+	reserve("first", 21, 100, false)
+	reserve("first", 0, 80, true)
+	reserve("third", 20, 60, true)
+
+	for range 2 {
+		resp, err := srv.ReconcileSlidingWindow(ctx, &rratelimitv1.ReconcileSlidingWindowRequest{
+			Key: key, Id: []byte("second"), Window: window,
+		})
+		require.NoError(t, err)
+		assert.Equal(t, int64(20), resp.Total)
+	}
+	reserve("first", 80, 100, true)
+}
+
+func TestSlidingWindowReservationConcurrentSameID(t *testing.T) {
+	ctx := context.Background()
+	srv := &srvRateLimit{redisC: redisutils.NewClient()}
+	t.Cleanup(func() { srv.redisC.Close() })
+	key := utilrand.GetRandomBytesMust(32)
+	window := &metav1.Duration{Type: &metav1.Duration_Seconds{Seconds: 60}}
+	t.Cleanup(func() { srv.redisC.Del(ctx, getReservationKeys(key)...) })
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 32 {
+		wg.Go(func() {
+			<-start
+			resp, err := srv.ReserveSlidingWindow(ctx, &rratelimitv1.ReserveSlidingWindowRequest{
+				Key: key, Id: []byte("retry-id"), Window: window, Limit: 10, Amount: 7,
+			})
+			if assert.NoError(t, err) {
+				assert.True(t, resp.IsAllowed)
+				assert.Equal(t, int64(7), resp.Total)
+			}
+		})
+	}
+	close(start)
+	wg.Wait()
+
+	resp, err := srv.ReserveSlidingWindow(ctx, &rratelimitv1.ReserveSlidingWindowRequest{
+		Key: key, Id: []byte("other-id"), Window: window, Limit: 10, Amount: 3,
+	})
+	require.NoError(t, err)
+	assert.True(t, resp.IsAllowed)
+	assert.Equal(t, int64(10), resp.Total)
+}
+
+func TestSlidingWindowReservationExpiredWeights(t *testing.T) {
+	ctx := context.Background()
+	srv := &srvRateLimit{redisC: redisutils.NewClient()}
+	t.Cleanup(func() { srv.redisC.Close() })
+	key := utilrand.GetRandomBytesMust(32)
+	window := &metav1.Duration{Type: &metav1.Duration_Seconds{Seconds: 60}}
+	keys := getReservationKeys(key)
+	t.Cleanup(func() { srv.redisC.Del(ctx, keys...) })
+
+	for _, id := range []string{"expired", "fresh"} {
+		resp, err := srv.ReserveSlidingWindow(ctx, &rratelimitv1.ReserveSlidingWindowRequest{
+			Key: key, Id: []byte(id), Window: window, Limit: 100, Amount: 40,
+		})
+		require.NoError(t, err)
+		assert.True(t, resp.IsAllowed)
+	}
+	entries, err := srv.redisC.ZRangeWithScores(ctx, keys[0], 0, 0).Result()
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	expired := entries[0]
+	expired.Score = float64(time.Now().Add(-2 * time.Minute).UnixMicro())
+	require.NoError(t, srv.redisC.ZAdd(ctx, keys[0], expired).Err())
+
+	resp, err := srv.ReserveSlidingWindow(ctx, &rratelimitv1.ReserveSlidingWindowRequest{
+		Key: key, Id: []byte("replacement"), Window: window, Limit: 100, Amount: 60,
+	})
+	require.NoError(t, err)
+	assert.True(t, resp.IsAllowed)
+	assert.Equal(t, int64(100), resp.Total)
+	assert.Equal(t, int64(2), srv.redisC.ZCard(ctx, keys[0]).Val())
+	assert.Equal(t, int64(3), srv.redisC.HLen(ctx, keys[1]).Val())
+	assert.False(t, srv.redisC.HExists(ctx, keys[1], expired.Member.(string)).Val())
+
+	resp, err = srv.ReserveSlidingWindow(ctx, &rratelimitv1.ReserveSlidingWindowRequest{
+		Key: key, Id: []byte("replacement"), Window: window, Limit: 100, Amount: 60,
+	})
+	require.NoError(t, err)
+	assert.True(t, resp.IsAllowed)
+	assert.Equal(t, int64(100), resp.Total)
+}
+
+func TestSlidingWindowReservationDeniedPreservesExpiry(t *testing.T) {
+	ctx := context.Background()
+	srv := &srvRateLimit{redisC: redisutils.NewClient()}
+	t.Cleanup(func() { srv.redisC.Close() })
+	key := utilrand.GetRandomBytesMust(32)
+	window := &metav1.Duration{Type: &metav1.Duration_Seconds{Seconds: 60}}
+	keys := getReservationKeys(key)
+	t.Cleanup(func() { srv.redisC.Del(ctx, keys...) })
+
+	resp, err := srv.ReserveSlidingWindow(ctx, &rratelimitv1.ReserveSlidingWindowRequest{
+		Key: key, Id: []byte("existing"), Window: window, Limit: 100, Amount: 60,
+	})
+	require.NoError(t, err)
+	assert.True(t, resp.IsAllowed)
+	entries, err := srv.redisC.ZRangeWithScores(ctx, keys[0], 0, -1).Result()
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+
+	for range 3 {
+		resp, err = srv.ReserveSlidingWindow(ctx, &rratelimitv1.ReserveSlidingWindowRequest{
+			Key: key, Id: []byte("existing"), Window: window, Limit: 100, Amount: 101,
+		})
+		require.NoError(t, err)
+		assert.False(t, resp.IsAllowed)
+		assert.Equal(t, int64(60), resp.Total)
+		current, err := srv.redisC.ZRangeWithScores(ctx, keys[0], 0, -1).Result()
+		require.NoError(t, err)
+		assert.Equal(t, entries, current)
+	}
+	resp, err = srv.ReserveSlidingWindow(ctx, &rratelimitv1.ReserveSlidingWindowRequest{
+		Key: key, Id: []byte("other"), Window: window, Limit: 100, Amount: 40,
+	})
+	require.NoError(t, err)
+	assert.True(t, resp.IsAllowed)
+	assert.Equal(t, int64(100), resp.Total)
+}
