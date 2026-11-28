@@ -112,3 +112,32 @@ func TestOriginBoundaries(t *testing.T) {
 	assert.False(t, IsAllowed("https://example.com", nil))
 	assert.True(t, IsAllowed("https://sub.example.com", hosts))
 }
+
+func TestSystemServiceHostsAfterVisibilityChanges(t *testing.T) {
+	svc := &corev1.Service{
+		Metadata: &metav1.Metadata{Name: "portal.default", IsSystem: true},
+		Spec:     &corev1.Service_Spec{IsPublic: true},
+		Status: &corev1.Service_Status{
+			NamespaceRef:   &metav1.ObjectReference{Name: "default"},
+			ManagedService: &corev1.Service_Status_ManagedService{HasSubdomain: true},
+		},
+	}
+	services := []*corev1.Service{svc}
+	original := SystemServiceHosts("example.com", services)
+	assert.True(t, IsAllowed("https://workspace.portal.example.com", original))
+
+	svc.Status.ManagedService.HasSubdomain = false
+	current := SystemServiceHosts("example.com", services)
+	assert.True(t, IsAllowed("https://portal.example.com", current))
+	assert.False(t, IsAllowed("https://workspace.portal.example.com", current))
+	assert.True(t, IsAllowed("https://workspace.portal.example.com", original))
+
+	svc.Spec.IsPublic = false
+	assert.Empty(t, SystemServiceHosts("example.com", services))
+	svc.Spec.IsPublic = true
+	svc.Metadata.IsSystem = false
+	assert.Empty(t, SystemServiceHosts("example.com", services))
+	svc.Metadata.IsSystem = true
+	svc.Status.ManagedService = nil
+	assert.Empty(t, SystemServiceHosts("example.com", services))
+}

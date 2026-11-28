@@ -425,3 +425,44 @@ func TestReplaceInvalidUTF8(t *testing.T) {
 		vutils.ReplaceInvalidUTF8((*corev1.Secret)(nil))
 	})
 }
+
+func TestDualStackIndexAddressCarry(t *testing.T) {
+	network := &metav1.DualStackNetwork{V4: "10.20.1.99/16", V6: "fd00::1234/112"}
+	before := pbutils.Clone(network)
+	for _, tc := range []struct {
+		index int
+		v4    string
+		v6    string
+	}{
+		{index: 0, v4: "10.20.0.0", v6: "fd00::"},
+		{index: 255, v4: "10.20.0.255", v6: "fd00::ff"},
+		{index: 256, v4: "10.20.1.0", v6: "fd00::100"},
+		{index: 65535, v4: "10.20.255.255", v6: "fd00::ffff"},
+	} {
+		t.Run(strconv.Itoa(tc.index), func(t *testing.T) {
+			got, err := vutils.GetDualStackIPByIndex(network, tc.index)
+			require.Nil(t, err)
+			assert.Equal(t, &metav1.DualStackIP{Ipv4: tc.v4, Ipv6: tc.v6}, got)
+			assert.True(t, pbutils.IsEqual(before, network))
+		})
+	}
+}
+
+func TestDualStackIndexRejectsPartialResult(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		network *metav1.DualStackNetwork
+	}{
+		{name: "IPv6 exhausted", network: &metav1.DualStackNetwork{V4: "10.0.0.0/30", V6: "fd00::/127"}},
+		{name: "IPv4 exhausted", network: &metav1.DualStackNetwork{V4: "10.0.0.0/31", V6: "fd00::/126"}},
+		{name: "invalid second family", network: &metav1.DualStackNetwork{V4: "10.0.0.0/30", V6: "invalid"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := pbutils.Clone(tc.network)
+			got, err := vutils.GetDualStackIPByIndex(tc.network, 2)
+			assert.NotNil(t, err)
+			assert.Nil(t, got)
+			assert.True(t, pbutils.IsEqual(before, tc.network))
+		})
+	}
+}

@@ -200,3 +200,48 @@ func TestSelfContainedRefsStillWork(t *testing.T) {
 		})
 	}
 }
+
+func TestBooleanSchemas(t *testing.T) {
+	for _, tc := range []struct {
+		schema string
+		allow  bool
+	}{
+		{schema: "true", allow: true},
+		{schema: "false"},
+		{schema: `{"allOf":[true,true]}`, allow: true},
+		{schema: `{"allOf":[true,false]}`},
+	} {
+		t.Run(tc.schema, func(t *testing.T) {
+			compiled, err := NewCache().Compile([]byte(tc.schema))
+			require.Nil(t, err)
+			require.NotNil(t, compiled)
+			for _, value := range []any{nil, true, "value", float64(1), []any{}, map[string]any{}} {
+				assert.Equal(t, tc.allow, compiled.Validate(value).IsValid(), "%#v", value)
+			}
+		})
+	}
+}
+
+func TestEvictedSchemaRemainsIndependent(t *testing.T) {
+	c := NewCache()
+	c.maxEntries = 1
+	firstRaw := []byte(`{"$id":"https://example.com/shared","type":"object","properties":{"tenant":{"const":"first"}},"required":["tenant"]}`)
+	secondRaw := []byte(`{"$id":"https://example.com/shared","type":"object","properties":{"tenant":{"const":"second"}},"required":["tenant"]}`)
+	first, err := c.Compile(firstRaw)
+	require.Nil(t, err)
+	second, err := c.Compile(secondRaw)
+	require.Nil(t, err)
+	require.Len(t, c.entries, 1)
+	for range 3 {
+		assert.True(t, first.Validate(map[string]any{"tenant": "first"}).IsValid())
+		assert.False(t, first.Validate(map[string]any{"tenant": "second"}).IsValid())
+		assert.True(t, second.Validate(map[string]any{"tenant": "second"}).IsValid())
+		assert.False(t, second.Validate(map[string]any{"tenant": "first"}).IsValid())
+	}
+	recompiled, err := c.Compile(firstRaw)
+	require.Nil(t, err)
+	assert.NotSame(t, first, recompiled)
+	assert.True(t, recompiled.Validate(map[string]any{"tenant": "first"}).IsValid())
+	assert.False(t, recompiled.Validate(map[string]any{"tenant": "second"}).IsValid())
+	assert.True(t, second.Validate(map[string]any{"tenant": "second"}).IsValid())
+}

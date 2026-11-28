@@ -835,3 +835,75 @@ func BenchmarkCacheMixedParallel(b *testing.B) {
 		}
 	})
 }
+
+func TestCacheReplacementExpiration(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := New(&Opts[string, string]{CleanupInterval: -1})
+		defer c.Close()
+		startedAt := time.Now()
+		c.SetWithTTL("token", "original", time.Minute)
+		time.Sleep(30 * time.Second)
+		c.SetWithTTL("token", "renewed", 2*time.Minute)
+		time.Sleep(30 * time.Second)
+		c.DeleteExpired()
+		val, exp, found := c.GetWithExpiration("token")
+		assert.True(t, found)
+		assert.Equal(t, "renewed", val)
+		assert.Equal(t, startedAt.Add(150*time.Second), exp)
+
+		c.SetWithTTL("token", "permanent", NoExpiration)
+		time.Sleep(3 * time.Minute)
+		c.DeleteExpired()
+		val, exp, found = c.GetWithExpiration("token")
+		assert.True(t, found)
+		assert.Equal(t, "permanent", val)
+		assert.True(t, exp.IsZero())
+		assert.Equal(t, 1, c.Len())
+
+		c.SetWithTTL("token", "short", time.Second)
+		time.Sleep(time.Second)
+		val, exp, found = c.GetWithExpiration("token")
+		assert.False(t, found)
+		assert.Empty(t, val)
+		assert.True(t, exp.IsZero())
+		assert.Zero(t, c.Len())
+	})
+}
+
+func TestCacheUpsertPanicPreservesEntry(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := New(&Opts[string, int]{DefaultTTL: time.Minute, CleanupInterval: -1})
+		defer c.Close()
+		expiresAt := time.Now().Add(2 * time.Minute)
+		c.SetWithTTL("counter", 5, 2*time.Minute)
+		time.Sleep(45 * time.Second)
+		assert.Panics(t, func() {
+			c.Upsert("counter", func(val int, found bool) int {
+				assert.True(t, found)
+				assert.Equal(t, 5, val)
+				panic("update failed")
+			})
+		})
+		val, exp, found := c.GetWithExpiration("counter")
+		assert.True(t, found)
+		assert.Equal(t, 5, val)
+		assert.Equal(t, expiresAt, exp)
+
+		assert.Equal(t, 6, c.Upsert("counter", func(val int, found bool) int { return val + 1 }))
+		time.Sleep(75 * time.Second)
+		assert.Panics(t, func() {
+			c.Upsert("counter", func(val int, found bool) int {
+				assert.False(t, found)
+				assert.Zero(t, val)
+				panic("expired update failed")
+			})
+		})
+		_, found = c.Get("counter")
+		assert.False(t, found)
+		c.Set("counter", 7)
+		val, exp, found = c.GetWithExpiration("counter")
+		assert.True(t, found)
+		assert.Equal(t, 7, val)
+		assert.Equal(t, time.Now().Add(time.Minute), exp)
+	})
+}

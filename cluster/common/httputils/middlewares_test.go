@@ -160,3 +160,64 @@ func TestGetDownstreamPublicIP(t *testing.T) {
 		assert.Equal(t, "4.5.6.7", res)
 	}
 }
+
+func TestChainAppendBranches(t *testing.T) {
+	var calls []string
+	middleware := func(name string) Constructor {
+		return func(next http.Handler) (http.Handler, error) {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls = append(calls, name)
+				next.ServeHTTP(w, r)
+			}), nil
+		}
+	}
+	constructors := make([]Constructor, 1, 8)
+	constructors[0] = middleware("base")
+	base := New(constructors...)
+	first := base.Append(middleware("first"))
+	second := base.Extend(New(middleware("second")))
+	for _, tc := range []struct {
+		chain Chain
+		want  []string
+	}{
+		{chain: first, want: []string{"base", "first", "handler"}},
+		{chain: second, want: []string{"base", "second", "handler"}},
+		{chain: base, want: []string{"base", "handler"}},
+		{chain: first, want: []string{"base", "first", "handler"}},
+	} {
+		calls = nil
+		handler, err := tc.chain.ThenFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls = append(calls, "handler")
+		})
+		assert.Nil(t, err)
+		handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/", nil))
+		assert.Equal(t, tc.want, calls)
+	}
+}
+
+func TestChainShortCircuit(t *testing.T) {
+	var calls []string
+	chain := New(
+		func(next http.Handler) (http.Handler, error) {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls = append(calls, "before")
+				next.ServeHTTP(w, r)
+				calls = append(calls, "after")
+			}), nil
+		},
+		func(next http.Handler) (http.Handler, error) {
+			return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls = append(calls, "denied")
+				w.WriteHeader(http.StatusForbidden)
+			}), nil
+		},
+	)
+	handler, err := chain.ThenFunc(func(w http.ResponseWriter, r *http.Request) {
+		t.Error("The denied request reached the handler")
+	})
+	assert.Nil(t, err)
+	w := httptest.NewRecorder()
+	handler.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/private", nil))
+	assert.Equal(t, http.StatusForbidden, w.Code)
+	assert.Equal(t, []string{"before", "denied", "after"}, calls)
+}

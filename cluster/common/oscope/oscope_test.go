@@ -1338,3 +1338,69 @@ func TestDoIsAuthorizedByScopes(t *testing.T) {
 		assert.True(t, doIsAuthorizedByScopes(scopes, svc, nil))
 	}
 }
+
+func TestParsedAPIScopeBoundaries(t *testing.T) {
+	scopes, err := GetScopes([]string{"api:core.MainService/ListUser"})
+	assert.Nil(t, err)
+	svc := tstSvcNS("api", "octelium-api")
+	svc.Spec.Mode = corev1.Service_Spec_GRPC
+	svc.Status.ManagedService = &corev1.Service_Status_ManagedService{Type: "apiserver"}
+	base := &corev1.RequestContext{
+		Service: svc,
+		Session: &corev1.Session{Status: &corev1.Session_Status{Scopes: scopes}},
+		Request: tstGrpcReq("octelium.api.main.core.v1", "MainService", "ListUser"),
+	}
+	for _, tc := range []struct {
+		name   string
+		mutate func(*corev1.RequestContext)
+		allow  bool
+	}{
+		{name: "exact request", allow: true},
+		{name: "other package", mutate: func(r *corev1.RequestContext) { r.Request.GetGrpc().Package = "octelium.api.main.user.v1" }},
+		{name: "package prefix", mutate: func(r *corev1.RequestContext) { r.Request.GetGrpc().Package += ".other" }},
+		{name: "other service", mutate: func(r *corev1.RequestContext) { r.Request.GetGrpc().Service = "OtherService" }},
+		{name: "other method", mutate: func(r *corev1.RequestContext) { r.Request.GetGrpc().Method = "DeleteUser" }},
+		{name: "method prefix", mutate: func(r *corev1.RequestContext) { r.Request.GetGrpc().Method = "ListUsers" }},
+		{name: "non API namespace", mutate: func(r *corev1.RequestContext) { r.Service.Status.NamespaceRef.Name = "default" }},
+		{name: "non managed service", mutate: func(r *corev1.RequestContext) { r.Service.Status.ManagedService = nil }},
+		{name: "other managed service", mutate: func(r *corev1.RequestContext) { r.Service.Status.ManagedService.Type = "portal" }},
+		{name: "non grpc service", mutate: func(r *corev1.RequestContext) { r.Service.Spec.Mode = corev1.Service_Spec_HTTP }},
+		{name: "no request", mutate: func(r *corev1.RequestContext) { r.Request = nil }},
+		{name: "no grpc request", mutate: func(r *corev1.RequestContext) { r.Request = &corev1.RequestContext_Request{} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := pbutils.Clone(base).(*corev1.RequestContext)
+			if tc.mutate != nil {
+				tc.mutate(req)
+			}
+			assert.Equal(t, tc.allow, IsAuthorizedByScopes(req))
+		})
+	}
+	assert.True(t, IsAuthorizedByScopes(base))
+}
+
+func TestParsedServiceScopeNamespaces(t *testing.T) {
+	scopes, err := GetScopes([]string{"service:portal.default", "service:team/*"})
+	assert.Nil(t, err)
+	for _, tc := range []struct {
+		name      string
+		namespace string
+		allow     bool
+	}{
+		{name: "portal", namespace: "default", allow: true},
+		{name: "other", namespace: "default"},
+		{name: "portal", namespace: "other"},
+		{name: "portal", namespace: "team", allow: true},
+		{name: "other", namespace: "team", allow: true},
+		{name: "portal", namespace: "team-other"},
+		{name: "portal", namespace: "default-other"},
+		{name: "portal-other", namespace: "default"},
+	} {
+		t.Run(tc.name+"."+tc.namespace, func(t *testing.T) {
+			assert.Equal(t, tc.allow, IsAuthorizedByScopes(&corev1.RequestContext{
+				Service: tstSvcNS(tc.name, tc.namespace),
+				Session: &corev1.Session{Status: &corev1.Session_Status{Scopes: scopes}},
+			}))
+		})
+	}
+}

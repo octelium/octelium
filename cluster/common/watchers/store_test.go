@@ -17,6 +17,7 @@
 package watchers
 
 import (
+	"sync"
 	"testing"
 	"time"
 
@@ -238,4 +239,102 @@ func TestItemStore(t *testing.T) {
 		_, ok = s.set(md, pbutils.MessageToAnyMust(svc))
 		assert.True(t, ok)
 	}
+}
+
+func TestItemStoreConcurrentVersions(t *testing.T) {
+	s := &itemStore{}
+	uid := vutils.UUIDv4()
+	now := time.Now()
+	var versions []string
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range 64 {
+		rv := newTstUUIDv7(now.Add(time.Duration(i) * time.Millisecond))
+		versions = append(versions, rv)
+		md := &metav1.Metadata{Uid: uid, ResourceVersion: rv, Name: rv}
+		item := pbutils.MessageToAnyMust(&corev1.Service{Metadata: md})
+		wg.Go(func() {
+			<-start
+			s.set(md, item)
+		})
+	}
+	close(start)
+	wg.Wait()
+
+	assert.Len(t, s.items, 1)
+	latest := versions[len(versions)-1]
+	assert.Equal(t, latest, s.items[uid].resourceVersion)
+	stored := &corev1.Service{}
+	assert.Nil(t, pbutils.AnyToMessage(s.items[uid].item, stored))
+	assert.Equal(t, latest, stored.Metadata.ResourceVersion)
+	assert.Equal(t, latest, stored.Metadata.Name)
+	s.forget(uid, versions[0])
+	assert.Len(t, s.items, 1)
+	s.forget(uid, latest)
+	assert.Empty(t, s.items)
+}
+
+func TestItemStoreConcurrentDelete(t *testing.T) {
+	s := &itemStore{}
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for range 64 {
+		md := &metav1.Metadata{Uid: vutils.UUIDv4(), ResourceVersion: vutils.UUIDv7()}
+		item := pbutils.MessageToAnyMust(&corev1.Service{Metadata: md})
+		wg.Go(func() {
+			<-start
+			s.set(md, item)
+		})
+		wg.Go(func() {
+			<-start
+			assert.True(t, s.delete(md))
+		})
+	}
+	close(start)
+	wg.Wait()
+
+	assert.Empty(t, s.items)
+	assert.Len(t, s.tombstones, 64)
+	for uid := range s.tombstones {
+		md := &metav1.Metadata{Uid: uid, ResourceVersion: vutils.UUIDv7()}
+		_, accepted := s.set(md, pbutils.MessageToAnyMust(&corev1.Service{Metadata: md}))
+		assert.False(t, accepted)
+		assert.False(t, s.delete(md))
+	}
+}
+
+func TestItemStoreRecreatedResource(t *testing.T) {
+	s := &itemStore{}
+	now := time.Now()
+	old := &metav1.Metadata{
+		Uid: vutils.UUIDv4(), Name: "service.default", ResourceVersion: newTstUUIDv7(now),
+	}
+	_, accepted := s.set(old, pbutils.MessageToAnyMust(&corev1.Service{Metadata: old}))
+	assert.True(t, accepted)
+	assert.True(t, s.delete(old))
+
+	current := &metav1.Metadata{
+		Uid: vutils.UUIDv4(), Name: old.Name, ResourceVersion: newTstUUIDv7(now.Add(time.Second)),
+	}
+	previous, accepted := s.set(current, pbutils.MessageToAnyMust(&corev1.Service{Metadata: current}))
+	assert.True(t, accepted)
+	assert.Nil(t, previous)
+	replayed := pbutils.Clone(old).(*metav1.Metadata)
+	replayed.ResourceVersion = newTstUUIDv7(now.Add(2 * time.Second))
+	_, accepted = s.set(replayed, pbutils.MessageToAnyMust(&corev1.Service{Metadata: replayed}))
+	assert.False(t, accepted)
+	assert.False(t, s.delete(old))
+	s.forget(old.Uid, old.ResourceVersion)
+	assert.Len(t, s.items, 1)
+	assert.Contains(t, s.tombstones, old.Uid)
+	stored := &corev1.Service{}
+	assert.Nil(t, pbutils.AnyToMessage(s.items[current.Uid].item, stored))
+	assert.True(t, pbutils.IsEqual(current, stored.Metadata))
+
+	s.tombstones[old.Uid] = now.Add(-tombstoneTTL - time.Minute)
+	s.lastPrunedAt = now.Add(-tombstonePruneInterval)
+	s.pruneTombstones(now)
+	assert.Empty(t, s.tombstones)
+	assert.Len(t, s.items, 1)
+	assert.Equal(t, current.ResourceVersion, s.items[current.Uid].resourceVersion)
 }

@@ -288,3 +288,33 @@ func TestSetDisconnected(t *testing.T) {
 		assert.Equal(t, lastConnections[maxLastConnections-2], sess.Status.LastConnections[maxLastConnections-1])
 	}
 }
+
+func TestSetDisconnectedReconnectHistory(t *testing.T) {
+	startedAt := time.Now().Add(-24 * time.Hour)
+	sess := &corev1.Session{
+		Metadata: &metav1.Metadata{Uid: "session", Name: "session"},
+		Status: &corev1.Session_Status{
+			TotalAuthentications: 7,
+			Authentication:       &corev1.Session_Status_Authentication{TokenID: "authentication"},
+		},
+	}
+	for i := range maxLastConnections + 5 {
+		start := startedAt.Add(time.Duration(i) * time.Minute)
+		sess.Status.IsConnected = true
+		sess.Status.Connection = &corev1.Session_Status_Connection{StartedAt: pbutils.Timestamp(start)}
+		SetDisconnected(sess, pbutils.Timestamp(start.Add(30*time.Second)))
+		assert.False(t, sess.Status.IsConnected)
+		assert.Nil(t, sess.Status.Connection)
+		assert.Len(t, sess.Status.LastConnections, min(i+1, maxLastConnections))
+		before := pbutils.Clone(sess)
+		SetDisconnected(sess, pbutils.Timestamp(start.Add(time.Minute)))
+		assert.True(t, pbutils.IsEqual(before, sess))
+	}
+	for i, connection := range sess.Status.LastConnections {
+		start := startedAt.Add(time.Duration(maxLastConnections+4-i) * time.Minute)
+		assert.Equal(t, start.UnixNano(), connection.StartedAt.AsTime().UnixNano())
+		assert.Equal(t, start.Add(30*time.Second).UnixNano(), connection.EndedAt.AsTime().UnixNano())
+	}
+	assert.EqualValues(t, 7, sess.Status.TotalAuthentications)
+	assert.Equal(t, "authentication", sess.Status.Authentication.TokenID)
+}

@@ -575,3 +575,142 @@ func TestPublisherKeyWindow(t *testing.T) {
 		assert.Equal(t, 0, p.keys.Len())
 	})
 }
+
+func TestAttemptFailureClassification(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		err        error
+		reason     Reason
+		wantReason Reason
+		suppressed bool
+	}{
+		{name: "wrapped cancellation", err: errors.Wrap(context.Canceled, "request ended"), suppressed: true},
+		{name: "wrapped grpc cancellation", err: errors.Wrap(status.Error(codes.Canceled, "request ended"), "wrapped"), suppressed: true},
+		{name: "deadline", err: context.DeadlineExceeded, wantReason: ReasonInternalError},
+		{name: "unavailable", err: status.Error(codes.Unavailable, "backend unavailable"), wantReason: ReasonInternalError},
+		{name: "unknown", err: status.Error(codes.Unknown, "backend failure"), wantReason: ReasonInternalError},
+		{name: "permission denied", err: status.Error(codes.PermissionDenied, "denied")},
+		{name: "explicit reason", err: status.Error(codes.Unavailable, "backend unavailable"), reason: ReasonExpiredCredential, wantReason: ReasonExpiredCredential},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, attempt := newVerifiedAttempt(context.Background())
+			attempt.SetReason(tc.reason)
+			failure, verified := attempt.getFailure(tc.err)
+			if tc.suppressed {
+				assert.Nil(t, failure)
+				assert.False(t, verified)
+				return
+			}
+			if !assert.NotNil(t, failure) {
+				return
+			}
+			assert.True(t, verified)
+			assert.Equal(t, tc.wantReason, failure.Reason)
+			attempt.Commit()
+			failure, verified = attempt.getFailure(tc.err)
+			assert.Nil(t, failure)
+			assert.False(t, verified)
+		})
+	}
+}
+
+func TestAttemptFailureSnapshotIsolation(t *testing.T) {
+	_, attempt := NewAttempt(context.Background(), corev1.Session_Status_Authentication_Info_CREDENTIAL,
+		&AttemptOpts{UserAgent: "octelium-cli/1.2.3 linux"})
+	attempt.SetVerified()
+	credential := newObjRef("Credential")
+	attempt.SetCredential(&corev1.Session_Status_Authentication_Info_Credential{CredentialRef: credential})
+	failure, verified := attempt.getFailure(grpcutils.Unauthenticated(""))
+	assert.True(t, verified)
+	if !assert.NotNil(t, failure) {
+		return
+	}
+	before := pbutils.Clone(failure.Info)
+	failure.Info.GetCredential().CredentialRef.Name = "changed"
+	failure.Info.Downstream.UserAgent = "changed"
+
+	current, _ := attempt.getFailure(grpcutils.Unauthenticated(""))
+	if !assert.NotNil(t, current) {
+		return
+	}
+	assert.True(t, pbutils.IsEqual(before, current.Info))
+	assert.Equal(t, credential.Name, current.Info.GetCredential().CredentialRef.Name)
+	attempt.SetCredential(&corev1.Session_Status_Authentication_Info_Credential{CredentialRef: newObjRef("Credential")})
+	assert.True(t, pbutils.IsEqual(before, current.Info))
+	assert.Equal(t, "changed", failure.Info.GetCredential().CredentialRef.Name)
+}
+
+func TestFailureKeyPrincipalPrecedence(t *testing.T) {
+	failure := &Failure{
+		Reason:     ReasonInvalidCredential,
+		SessionRef: &metav1.ObjectReference{Uid: "session"},
+		UserRef:    &metav1.ObjectReference{Uid: "user"},
+		Info: &corev1.Session_Status_Authentication_Info{
+			Details: &corev1.Session_Status_Authentication_Info_Credential_{
+				Credential: &corev1.Session_Status_Authentication_Info_Credential{
+					CredentialRef: &metav1.ObjectReference{Uid: "credential"},
+				},
+			},
+			Downstream: &corev1.Session_Status_Authentication_Info_Downstream{IpAddress: "203.0.113.7"},
+		},
+	}
+	check := func(principal string) {
+		t.Helper()
+		assert.Equal(t, "v:"+string(failure.Reason)+":"+principal, getFailureKey(failure, true))
+		assert.Equal(t, "u:"+string(failure.Reason)+":"+principal+":203.0.113.7", getFailureKey(failure, false))
+	}
+	check("session")
+	failure.SessionRef = nil
+	check("credential")
+	failure.Info.Details = &corev1.Session_Status_Authentication_Info_Authenticator_{
+		Authenticator: &corev1.Session_Status_Authentication_Info_Authenticator{
+			AuthenticatorRef: &metav1.ObjectReference{Uid: "authenticator"},
+		},
+	}
+	check("authenticator")
+	failure.Info.Details = &corev1.Session_Status_Authentication_Info_IdentityProvider_{
+		IdentityProvider: &corev1.Session_Status_Authentication_Info_IdentityProvider{
+			IdentityProviderRef: &metav1.ObjectReference{Uid: "provider"},
+		},
+	}
+	check("user")
+	failure.UserRef = nil
+	check("provider")
+	failure.Info.Details = nil
+	check("")
+}
+
+func TestPublisherIdentityAndReasonIsolation(t *testing.T) {
+	for _, verified := range []bool{false, true} {
+		t.Run(map[bool]string{false: "unverified", true: "verified"}[verified], func(t *testing.T) {
+			p := NewPublisher(&PublisherOpts{})
+			defer p.keys.Close()
+			p.verifiedLimiter = rate.NewLimiter(rate.Inf, 0)
+			p.unverifiedLimiter = rate.NewLimiter(rate.Inf, 0)
+			failure := &Failure{
+				Reason: ReasonInvalidCredential, SessionRef: &metav1.ObjectReference{Uid: "session"},
+				Info: &corev1.Session_Status_Authentication_Info{
+					Downstream: &corev1.Session_Status_Authentication_Info_Downstream{IpAddress: "203.0.113.7"},
+				},
+			}
+			for range keyLimit {
+				assert.True(t, p.emit(failure, verified))
+			}
+			assert.False(t, p.emit(failure, verified))
+			otherAddress := &Failure{
+				Reason: failure.Reason, SessionRef: failure.SessionRef,
+				Info: &corev1.Session_Status_Authentication_Info{
+					Downstream: &corev1.Session_Status_Authentication_Info_Downstream{IpAddress: "203.0.113.8"},
+				},
+			}
+			assert.Equal(t, !verified, p.emit(otherAddress, verified))
+			assert.True(t, p.emit(&Failure{
+				Reason: ReasonExpiredCredential, SessionRef: failure.SessionRef, Info: failure.Info,
+			}, verified))
+			assert.True(t, p.emit(&Failure{
+				Reason: failure.Reason, SessionRef: &metav1.ObjectReference{Uid: "other-session"}, Info: failure.Info,
+			}, verified))
+			assert.Equal(t, keyLimit+2+map[bool]int{false: 1, true: 0}[verified], len(p.ch))
+		})
+	}
+}
