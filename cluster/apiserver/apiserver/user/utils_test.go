@@ -21,6 +21,8 @@ import (
 
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
+	"github.com/octelium/octelium/apis/main/userv1"
+	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -81,4 +83,37 @@ func TestServiceTo(t *testing.T) {
 		assert.Equal(t, "svc1", ret.Status.PrimaryHostname)
 		assert.Equal(t, uint32(8080), ret.Spec.Port)
 	}
+}
+
+func TestServiceProjectionIsolation(t *testing.T) {
+	svc := &corev1.Service{
+		Metadata: &metav1.Metadata{
+			Uid: "service-uid", Name: "service.default", DisplayName: "Service", Description: "Description",
+			Labels: map[string]string{"private": "label"}, Annotations: map[string]string{"private": "annotation"},
+			SpecLabels: map[string]string{"private": "spec-label"}, SystemLabels: map[string]string{"private": "system-label"},
+			ResourceVersion: "private-version", ActorOperation: "private-operation",
+		},
+		Spec: &corev1.Service_Spec{Mode: corev1.Service_Spec_GRPC, Port: 8443, IsTLS: true, IsPublic: true},
+		Status: &corev1.Service_Status{
+			NamespaceRef:    &metav1.ObjectReference{Name: "default", Uid: "namespace-uid"},
+			PrimaryHostname: "service", Port: 8080,
+			Addresses: []*corev1.Service_Status_Address{
+				{DualStackIP: &metav1.DualStackIP{Ipv4: "100.64.1.16", Ipv6: "fdee::100:10"}},
+			},
+		},
+	}
+	before := pbutils.Clone(svc)
+	got := ServiceTo(svc)
+	assert.Equal(t, &metav1.Metadata{
+		Uid: svc.Metadata.Uid, Name: svc.Metadata.Name,
+		DisplayName: svc.Metadata.DisplayName, Description: svc.Metadata.Description,
+	}, got.Metadata)
+	assert.Equal(t, &userv1.Service_Spec{
+		Type: userv1.Service_Spec_GRPC, Port: 8080, IsTLS: true, IsPublic: true,
+	}, got.Spec)
+	assert.Equal(t, []string{"100.64.1.16", "fdee::100:10"}, got.Status.Addresses)
+	got.Metadata.DisplayName = "changed"
+	got.Status.Addresses[0] = "127.0.0.1"
+	got.Spec.Port = 80
+	assert.True(t, pbutils.IsEqual(before, svc))
 }

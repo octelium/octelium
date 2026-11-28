@@ -111,3 +111,85 @@ func TestServiceDiscovery(t *testing.T) {
 	_, err = tst.C.OcteliumC.CoreC().GetService(t.Context(), &rmetav1.GetOptions{Uid: services["http"].Metadata.Uid})
 	assert.Nil(t, err)
 }
+
+func TestServiceDiscoveryPaginationIsolation(t *testing.T) {
+	tst, err := tests.Initialize(nil)
+	require.Nil(t, err)
+	t.Cleanup(func() { tst.Destroy() })
+	s, adminS := newFakeServers(tst.C)
+	namespaces := make([]*corev1.Namespace, 2)
+	for i := range namespaces {
+		namespaces[i], err = adminS.CreateNamespace(t.Context(), &corev1.Namespace{
+			Metadata: &metav1.Metadata{Name: utilrand.GetRandomStringCanonical(8)}, Spec: &corev1.Namespace_Spec{},
+		})
+		require.Nil(t, err)
+	}
+	var expected []string
+	for _, tc := range []struct {
+		name         string
+		mode         corev1.Service_Spec_Mode
+		namespace    int
+		userHidden   bool
+		systemHidden bool
+	}{
+		{name: "svc-a", mode: corev1.Service_Spec_HTTP},
+		{name: "svc-b", mode: corev1.Service_Spec_TCP},
+		{name: "svc-c", mode: corev1.Service_Spec_HTTP},
+		{name: "svc-d", mode: corev1.Service_Spec_HTTP, userHidden: true},
+		{name: "svc-e", mode: corev1.Service_Spec_HTTP},
+		{name: "svc-f", mode: corev1.Service_Spec_HTTP, systemHidden: true},
+		{name: "svc-a", mode: corev1.Service_Spec_HTTP, namespace: 1},
+	} {
+		svc, err := s.octeliumC.CoreC().CreateService(t.Context(), &corev1.Service{
+			Metadata: &metav1.Metadata{
+				Name:         fmt.Sprintf("%s.%s", tc.name, namespaces[tc.namespace].Metadata.Name),
+				IsUserHidden: tc.userHidden, IsSystemHidden: tc.systemHidden,
+			},
+			Spec: &corev1.Service_Spec{Mode: tc.mode, Port: 8080},
+			Status: &corev1.Service_Status{NamespaceRef: &metav1.ObjectReference{
+				Name: namespaces[tc.namespace].Metadata.Name, Uid: namespaces[tc.namespace].Metadata.Uid,
+			}},
+		})
+		require.Nil(t, err)
+		if tc.namespace == 0 && tc.mode == corev1.Service_Spec_HTTP && !tc.userHidden && !tc.systemHidden {
+			expected = append(expected, svc.Metadata.Name)
+		}
+	}
+
+	for _, descending := range []bool{false, true} {
+		t.Run(fmt.Sprint(descending), func(t *testing.T) {
+			mode := metav1.CommonListOptions_OrderBy_ASC
+			if descending {
+				mode = metav1.CommonListOptions_OrderBy_DESC
+			}
+			var got []string
+			for page := uint32(0); page <= uint32(len(expected)); page++ {
+				list, err := s.ListService(t.Context(), &userv1.ListServiceOptions{
+					Namespace: namespaces[0].Metadata.Name, Type: userv1.Service_Spec_HTTP,
+					Common: &metav1.CommonListOptions{Page: page, ItemsPerPage: 1,
+						OrderBy: &metav1.CommonListOptions_OrderBy{Type: metav1.CommonListOptions_OrderBy_NAME, Mode: mode}},
+				})
+				if page == uint32(len(expected)) {
+					assert.Equal(t, codes.NotFound, status.Code(err))
+					assert.Nil(t, list)
+					continue
+				}
+				require.Nil(t, err)
+				require.NotNil(t, list.ListResponseMeta)
+				assert.EqualValues(t, len(expected), list.ListResponseMeta.TotalCount)
+				assert.Equal(t, page, list.ListResponseMeta.Page)
+				assert.EqualValues(t, 1, list.ListResponseMeta.ItemsPerPage)
+				assert.Equal(t, page+1 < uint32(len(expected)), list.ListResponseMeta.HasMore)
+				require.Len(t, list.Items, 1)
+				got = append(got, list.Items[0].Metadata.Name)
+			}
+			want := append([]string(nil), expected...)
+			if descending {
+				for i, j := 0, len(want)-1; i < j; i, j = i+1, j-1 {
+					want[i], want[j] = want[j], want[i]
+				}
+			}
+			assert.Equal(t, want, got)
+		})
+	}
+}

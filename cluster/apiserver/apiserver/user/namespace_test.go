@@ -18,6 +18,7 @@ package user
 
 import (
 	"context"
+	"slices"
 	"testing"
 
 	"github.com/octelium/octelium/apis/main/corev1"
@@ -27,6 +28,7 @@ import (
 	"github.com/octelium/octelium/cluster/common/tests/tstuser"
 	"github.com/octelium/octelium/pkg/utils/utilrand"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestListNamespace(t *testing.T) {
@@ -107,4 +109,64 @@ func TestListNamespace(t *testing.T) {
 			assert.NotEqual(t, ns.Metadata.Uid, itm.Metadata.Uid)
 		}
 	}
+}
+
+func TestNamespaceDiscoveryVisibilityPagination(t *testing.T) {
+	tst, err := tests.Initialize(nil)
+	require.Nil(t, err)
+	t.Cleanup(func() { tst.Destroy() })
+	s, _ := newFakeServers(tst.C)
+	initial, err := s.ListNamespace(t.Context(), &userv1.ListNamespaceOptions{})
+	require.Nil(t, err)
+	var expected []string
+	for _, ns := range initial.Items {
+		expected = append(expected, ns.Metadata.Name)
+	}
+	for _, tc := range []struct {
+		userHidden   bool
+		systemHidden bool
+	}{
+		{}, {}, {}, {userHidden: true}, {systemHidden: true}, {userHidden: true, systemHidden: true},
+	} {
+		ns, err := s.octeliumC.CoreC().CreateNamespace(t.Context(), &corev1.Namespace{
+			Metadata: &metav1.Metadata{
+				Name:         utilrand.GetRandomStringCanonical(8),
+				IsUserHidden: tc.userHidden, IsSystemHidden: tc.systemHidden,
+				Annotations:  map[string]string{"private": "annotation"},
+				SystemLabels: map[string]string{"private": "system-label"},
+				SpecLabels:   map[string]string{"private": "spec-label"},
+			},
+			Spec: &corev1.Namespace_Spec{}, Status: &corev1.Namespace_Status{},
+		})
+		require.Nil(t, err)
+		if !tc.userHidden && !tc.systemHidden {
+			expected = append(expected, ns.Metadata.Name)
+		}
+	}
+	slices.Sort(expected)
+
+	var got []string
+	for page := uint32(0); ; page++ {
+		list, err := s.ListNamespace(t.Context(), &userv1.ListNamespaceOptions{
+			Common: &metav1.CommonListOptions{Page: page, ItemsPerPage: 2,
+				OrderBy: &metav1.CommonListOptions_OrderBy{Type: metav1.CommonListOptions_OrderBy_NAME}},
+		})
+		require.Nil(t, err)
+		require.NotNil(t, list.ListResponseMeta)
+		assert.EqualValues(t, len(expected), list.ListResponseMeta.TotalCount)
+		assert.Equal(t, page, list.ListResponseMeta.Page)
+		for _, ns := range list.Items {
+			got = append(got, ns.Metadata.Name)
+			assert.Empty(t, ns.Metadata.Annotations)
+			assert.Empty(t, ns.Metadata.SpecLabels)
+			assert.Empty(t, ns.Metadata.SystemLabels)
+			assert.NotNil(t, ns.Spec)
+			assert.NotNil(t, ns.Status)
+		}
+		if !list.ListResponseMeta.HasMore {
+			break
+		}
+		require.Less(t, int(page), len(expected))
+	}
+	assert.Equal(t, expected, got)
 }
