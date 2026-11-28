@@ -3934,6 +3934,190 @@ func TestGetReqCtxMapConcurrent(t *testing.T) {
 	writer.Wait()
 }
 
+func TestPolicyAttributesAreScopedPerPolicy(t *testing.T) {
+	for _, engine := range []string{"CEL", "OPA"} {
+		t.Run(engine, func(t *testing.T) {
+			srv, coreC := newAuthorizationService(t)
+			condition := &corev1.Condition{Type: &corev1.Condition_Match{
+				Match: `ctx.request.http.headers["x-tenant"] == attrs.tenant`,
+			}}
+			if engine == "OPA" {
+				condition = &corev1.Condition{Type: &corev1.Condition_Opa{Opa: &corev1.Condition_OPA{
+					Type: &corev1.Condition_OPA_Inline{
+						Inline: "package octelium.condition\nmatch if { input.ctx.request.http.headers[\"x-tenant\"] == input.attrs.tenant }",
+					},
+				}}}
+			}
+			var policies []*corev1.Policy
+			for _, tenant := range []string{"tenant-a", "tenant-b"} {
+				attrs, err := structpb.NewStruct(map[string]any{"tenant": tenant})
+				assert.Nil(t, err)
+				policy := &corev1.Policy{
+					Metadata: &metav1.Metadata{Name: tenant, Uid: tenant + "-uid"},
+					Spec: &corev1.Policy_Spec{
+						Attrs: attrs,
+						EnforcementRules: []*corev1.Policy_Spec_EnforcementRule{
+							{Effect: corev1.Policy_Spec_EnforcementRule_ENFORCE, Condition: condition},
+							{Effect: corev1.Policy_Spec_EnforcementRule_IGNORE, Condition: &corev1.Condition{Type: &corev1.Condition_MatchAny{MatchAny: true}}},
+						},
+						Rules: []*corev1.Policy_Spec_Rule{
+							{Name: "allow-" + tenant, Effect: corev1.Policy_Spec_Rule_ALLOW, Condition: condition},
+						},
+					},
+				}
+				coreC.policies[tenant] = policy
+				policies = append(policies, policy)
+			}
+			coreC.service.Spec.Authorization = &corev1.Service_Spec_Authorization{Policies: []string{"tenant-a", "tenant-b"}}
+			before := []*corev1.Policy{proto.Clone(policies[0]).(*corev1.Policy), proto.Clone(policies[1]).(*corev1.Policy)}
+			for _, tenant := range []string{"tenant-a", "tenant-b", "unknown", "tenant-b", "tenant-a"} {
+				resp, err := srv.AuthenticateAndAuthorize(t.Context(), &coctovigilv1.AuthenticateAndAuthorizeRequest{
+					ServiceUID: "service",
+					Request: &coctovigilv1.DownstreamRequest{
+						Source: &coctovigilv1.DownstreamRequest_Source{Address: "100.64.0.2"},
+						Request: &corev1.RequestContext_Request{Type: &corev1.RequestContext_Request_Http{
+							Http: &corev1.RequestContext_Request_HTTP{Method: "GET", Path: "/", Headers: map[string]string{"x-tenant": tenant}},
+						}},
+					},
+				})
+				if !assert.Nil(t, err) || !assert.NotNil(t, resp) {
+					return
+				}
+				assert.True(t, resp.IsAuthenticated)
+				assert.Equal(t, tenant != "unknown", resp.IsAuthorized)
+				if tenant == "unknown" {
+					assert.Equal(t, corev1.AccessLog_Entry_Common_Reason_NO_POLICY_MATCH, resp.AuthorizationDecisionReason.Type)
+				} else {
+					match := resp.AuthorizationDecisionReason.Details.GetPolicyMatch()
+					assert.Equal(t, tenant+"-uid", match.GetPolicy().PolicyRef.Uid)
+					assert.Equal(t, "allow-"+tenant, match.RuleName)
+				}
+			}
+			for i, policy := range policies {
+				assert.True(t, proto.Equal(before[i], policy))
+			}
+		})
+	}
+}
+
+func TestPolicyDecisionReasonIdentifiesRuleOwner(t *testing.T) {
+	for _, source := range []string{"service", "namespace", "user", "group", "session", "device", "additional", "trigger", "named"} {
+		t.Run(source, func(t *testing.T) {
+			srv, coreC := newAuthorizationService(t)
+			policy := &corev1.InlinePolicy{
+				Name: "access",
+				Spec: &corev1.Policy_Spec{Rules: []*corev1.Policy_Spec_Rule{{
+					Name: "deny-request", Priority: -2, Effect: corev1.Policy_Spec_Rule_DENY,
+					Condition: &corev1.Condition{Type: &corev1.Condition_MatchAny{MatchAny: true}},
+				}}},
+			}
+			di, err := srv.s.GetDownstreamInfo(t.Context(), "100.64.0.2")
+			if !assert.Nil(t, err) {
+				return
+			}
+			var owner string
+			var additional *coctovigilv1.Authorization
+			switch source {
+			case "service":
+				coreC.service.Spec.Authorization.InlinePolicies = append(coreC.service.Spec.Authorization.InlinePolicies, policy)
+				owner = coreC.service.Metadata.Uid
+			case "namespace":
+				coreC.namespace.Spec.Authorization = &corev1.Namespace_Spec_Authorization{InlinePolicies: []*corev1.InlinePolicy{policy}}
+				owner = coreC.namespace.Metadata.Uid
+			case "user":
+				di.User.Spec.Authorization = &corev1.User_Spec_Authorization{InlinePolicies: []*corev1.InlinePolicy{policy}}
+				owner = di.User.Metadata.Uid
+			case "group":
+				di.Groups[0].Spec.Authorization = &corev1.Group_Spec_Authorization{InlinePolicies: []*corev1.InlinePolicy{policy}}
+				owner = di.Groups[0].Metadata.Uid
+			case "session":
+				di.Session.Spec.Authorization = &corev1.Session_Spec_Authorization{InlinePolicies: []*corev1.InlinePolicy{policy}}
+				owner = di.Session.Metadata.Uid
+			case "device":
+				di.Device.Spec.Authorization = &corev1.Device_Spec_Authorization{InlinePolicies: []*corev1.InlinePolicy{policy}}
+				owner = di.Device.Metadata.Uid
+			case "additional":
+				additional = &coctovigilv1.Authorization{InlinePolicies: []*corev1.InlinePolicy{policy}}
+			case "trigger":
+				owner = "trigger-owner"
+				assert.Nil(t, srv.s.policyTriggerCtl.SetPolicyTrigger(&corev1.PolicyTrigger{
+					Metadata: &metav1.Metadata{Uid: "trigger"},
+					Status: &corev1.PolicyTrigger_Status{
+						OwnerRef:       &metav1.ObjectReference{Uid: owner},
+						InlinePolicies: []*corev1.InlinePolicy{policy},
+						PreCondition:   &corev1.PolicyTrigger_Status_PreCondition{Type: &corev1.PolicyTrigger_Status_PreCondition_MatchAny{MatchAny: true}},
+					},
+				}))
+			case "named":
+				coreC.policies["access"] = &corev1.Policy{Metadata: &metav1.Metadata{Name: "access", Uid: "named-policy"}, Spec: policy.Spec}
+				coreC.service.Spec.Authorization.Policies = []string{"access"}
+			}
+			resp, err := srv.AuthenticateAndAuthorize(t.Context(), &coctovigilv1.AuthenticateAndAuthorizeRequest{
+				ServiceUID: "service", Additional: additional,
+				Request: &coctovigilv1.DownstreamRequest{Source: &coctovigilv1.DownstreamRequest_Source{Address: "100.64.0.2"}},
+			})
+			if !assert.Nil(t, err) || !assert.NotNil(t, resp) {
+				return
+			}
+			assert.True(t, resp.IsAuthenticated)
+			assert.False(t, resp.IsAuthorized)
+			assert.Equal(t, corev1.AccessLog_Entry_Common_Reason_POLICY_MATCH, resp.AuthorizationDecisionReason.Type)
+			match := resp.AuthorizationDecisionReason.Details.GetPolicyMatch()
+			assert.Equal(t, "deny-request", match.RuleName)
+			assert.Equal(t, int32(-2), match.Priority)
+			if source == "named" {
+				assert.Equal(t, "named-policy", match.GetPolicy().PolicyRef.Uid)
+				assert.Nil(t, match.GetInlinePolicy())
+			} else {
+				assert.Equal(t, "access", match.GetInlinePolicy().Name)
+				assert.Equal(t, owner, match.GetInlinePolicy().ResourceRef.GetUid())
+				assert.Nil(t, match.GetPolicy())
+				if source == "additional" {
+					assert.Nil(t, match.GetInlinePolicy().ResourceRef)
+				}
+			}
+		})
+	}
+}
+
+func TestPolicyDecisionSkipsLowerPriorityConditionErrors(t *testing.T) {
+	srv, _ := newAuthorizationService(t)
+	reqCtxMap := map[string]any{
+		"request": map[string]any{
+			"http": map[string]any{"headers": map[string]any{"x-count": "not-a-number"}},
+		},
+	}
+	for _, effect := range []corev1.Policy_Spec_Rule_Effect{corev1.Policy_Spec_Rule_ALLOW, corev1.Policy_Spec_Rule_DENY} {
+		for _, reverse := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/Reverse%t", effect, reverse), func(t *testing.T) {
+				decisive := &policyRule{rule: &corev1.Policy_Spec_Rule{
+					Name: "decisive", Priority: -1, Effect: effect,
+					Condition: &corev1.Condition{Type: &corev1.Condition_MatchAny{MatchAny: true}},
+				}}
+				invalid := &policyRule{rule: &corev1.Policy_Spec_Rule{
+					Name: "invalid", Priority: 1, Effect: corev1.Policy_Spec_Rule_DENY,
+					Condition: &corev1.Condition{Type: &corev1.Condition_Match{Match: `int(ctx.request.http.headers["x-count"]) > 0`}},
+				}}
+				rules := []*policyRule{decisive, invalid}
+				if reverse {
+					rules[0], rules[1] = rules[1], rules[0]
+				}
+				resp, err := srv.s.doGetDecision(t.Context(), reqCtxMap, rules, false)
+				if !assert.Nil(t, err) || !assert.NotNil(t, resp) {
+					return
+				}
+				assert.Equal(t, matchDecisionMATCH_YES, resp.decision)
+				assert.Equal(t, effect, resp.effect)
+				assert.Equal(t, "decisive", resp.reason.Details.GetPolicyMatch().RuleName)
+				decisive.rule.Condition = &corev1.Condition{Type: &corev1.Condition_MatchAny{MatchAny: false}}
+				resp, err = srv.s.doGetDecision(t.Context(), reqCtxMap, rules, false)
+				assert.NotNil(t, err)
+				assert.Nil(t, resp)
+			})
+		}
+	}
+}
+
 func BenchmarkGetReqCtxMap(b *testing.B) {
 	c, err := acache.NewCache()
 	assert.Nil(b, err)

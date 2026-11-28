@@ -22,8 +22,10 @@ import (
 	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
+	"github.com/octelium/octelium/apis/cluster/coctovigilv1"
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
@@ -964,6 +966,63 @@ func TestPolicyTriggerConcurrentUpdates(t *testing.T) {
 	readers.Wait()
 	cancel()
 	writer.Wait()
+}
+
+func TestPolicyTriggerAuthorizationWindow(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		srv, _ := newAuthorizationService(t)
+		startedAt := time.Now()
+		starts := startedAt.Add(time.Minute)
+		ends := startedAt.Add(2 * time.Minute)
+		assert.Nil(t, srv.s.policyTriggerCtl.SetPolicyTrigger(&corev1.PolicyTrigger{
+			Metadata: &metav1.Metadata{Uid: "temporary-deny"},
+			Status: &corev1.PolicyTrigger_Status{
+				OwnerRef: &metav1.ObjectReference{Uid: "trigger-owner"},
+				PreCondition: &corev1.PolicyTrigger_Status_PreCondition{Type: &corev1.PolicyTrigger_Status_PreCondition_All_{
+					All: &corev1.PolicyTrigger_Status_PreCondition_All{Of: []*corev1.PolicyTrigger_Status_PreCondition{
+						{Type: &corev1.PolicyTrigger_Status_PreCondition_NotBefore{NotBefore: timestamppb.New(starts)}},
+						{Type: &corev1.PolicyTrigger_Status_PreCondition_NotAfter{NotAfter: timestamppb.New(ends)}},
+					}},
+				}},
+				InlinePolicies: []*corev1.InlinePolicy{{
+					Name: "temporary-deny",
+					Spec: &corev1.Policy_Spec{Rules: []*corev1.Policy_Spec_Rule{{
+						Name: "deny-during-window", Priority: -1, Effect: corev1.Policy_Spec_Rule_DENY,
+						Condition: &corev1.Condition{Type: &corev1.Condition_MatchAny{MatchAny: true}},
+					}}},
+				}},
+			},
+		}))
+		for _, tt := range []struct {
+			name    string
+			after   time.Duration
+			allowed bool
+		}{
+			{name: "BeforeStart", after: time.Minute - time.Nanosecond, allowed: true},
+			{name: "AtStart", after: time.Minute},
+			{name: "InsideWindow", after: 90 * time.Second},
+			{name: "AtEnd", after: 2 * time.Minute},
+			{name: "AfterEnd", after: 2*time.Minute + time.Nanosecond, allowed: true},
+		} {
+			time.Sleep(startedAt.Add(tt.after).Sub(time.Now()))
+			resp, err := srv.AuthenticateAndAuthorize(t.Context(), &coctovigilv1.AuthenticateAndAuthorizeRequest{
+				ServiceUID: "service",
+				Request:    &coctovigilv1.DownstreamRequest{Source: &coctovigilv1.DownstreamRequest_Source{Address: "100.64.0.2"}},
+			})
+			if !assert.Nil(t, err, tt.name) || !assert.NotNil(t, resp, tt.name) {
+				return
+			}
+			assert.True(t, resp.IsAuthenticated, tt.name)
+			assert.Equal(t, tt.allowed, resp.IsAuthorized, tt.name)
+			match := resp.AuthorizationDecisionReason.Details.GetPolicyMatch()
+			if tt.allowed {
+				assert.Equal(t, "allow", match.RuleName, tt.name)
+			} else {
+				assert.Equal(t, "deny-during-window", match.RuleName, tt.name)
+				assert.Equal(t, "trigger-owner", match.GetInlinePolicy().ResourceRef.Uid, tt.name)
+			}
+		}
+	})
 }
 
 func BenchmarkGetRulesFromPolicyTriggers(b *testing.B) {

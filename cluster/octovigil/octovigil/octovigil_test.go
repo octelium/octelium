@@ -3300,3 +3300,130 @@ func TestAuthorizeNilRequestContext(t *testing.T) {
 	})
 	assert.Empty(t, coreC.calls)
 }
+
+func TestSessionScopesCannotBeExpandedByPolicies(t *testing.T) {
+	for _, tt := range []struct {
+		name    string
+		filters []*corev1.Scope_Service_Filter
+		allowed bool
+	}{
+		{name: "MatchingServiceAndNamespace", filters: []*corev1.Scope_Service_Filter{{Names: []string{"service.namespace"}, Namespaces: []string{"namespace"}}}, allowed: true},
+		{name: "DifferentService", filters: []*corev1.Scope_Service_Filter{{Names: []string{"other.namespace"}}}},
+		{name: "DifferentNamespace", filters: []*corev1.Scope_Service_Filter{{Names: []string{"service.namespace"}, Namespaces: []string{"other"}}}},
+		{name: "EmptyFilter", filters: []*corev1.Scope_Service_Filter{{}}},
+		{name: "MatchingAlternative", filters: []*corev1.Scope_Service_Filter{{Names: []string{"other.namespace"}}, {Names: []string{"service.namespace"}}}, allowed: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			srv, _ := newAuthorizationService(t)
+			di, err := srv.s.GetDownstreamInfo(t.Context(), "100.64.0.2")
+			if !assert.Nil(t, err) {
+				return
+			}
+			sess := proto.Clone(di.Session).(*corev1.Session)
+			for _, filter := range tt.filters {
+				sess.Status.Scopes = append(sess.Status.Scopes, &corev1.Scope{Type: &corev1.Scope_Service_{
+					Service: &corev1.Scope_Service{Type: &corev1.Scope_Service_Filter_{Filter: filter}},
+				}})
+			}
+			assert.Nil(t, srv.s.cache.SetSession(sess))
+			before := proto.Clone(sess)
+			allow := &corev1.InlinePolicy{
+				Name: "scope-override",
+				Spec: &corev1.Policy_Spec{Rules: []*corev1.Policy_Spec_Rule{{
+					Name: "allow-everything", Priority: -4, Effect: corev1.Policy_Spec_Rule_ALLOW,
+					Condition: &corev1.Condition{Type: &corev1.Condition_MatchAny{MatchAny: true}},
+				}}},
+			}
+			assert.Nil(t, srv.s.policyTriggerCtl.SetPolicyTrigger(&corev1.PolicyTrigger{
+				Metadata: &metav1.Metadata{Uid: "override-trigger"},
+				Status: &corev1.PolicyTrigger_Status{
+					PreCondition:   &corev1.PolicyTrigger_Status_PreCondition{Type: &corev1.PolicyTrigger_Status_PreCondition_MatchAny{MatchAny: true}},
+					InlinePolicies: []*corev1.InlinePolicy{allow},
+				},
+			}))
+			resp, err := srv.AuthenticateAndAuthorize(t.Context(), &coctovigilv1.AuthenticateAndAuthorizeRequest{
+				ServiceUID: "service",
+				Additional: &coctovigilv1.Authorization{InlinePolicies: []*corev1.InlinePolicy{allow}},
+				Request:    &coctovigilv1.DownstreamRequest{Source: &coctovigilv1.DownstreamRequest_Source{Address: "100.64.0.2"}},
+			})
+			if !assert.Nil(t, err) || !assert.NotNil(t, resp) {
+				return
+			}
+			assert.True(t, resp.IsAuthenticated)
+			assert.Equal(t, tt.allowed, resp.IsAuthorized)
+			if tt.allowed {
+				assert.Equal(t, "allow-everything", resp.AuthorizationDecisionReason.Details.GetPolicyMatch().RuleName)
+			} else {
+				assert.Equal(t, corev1.AccessLog_Entry_Common_Reason_SCOPE_UNAUTHORIZED, resp.AuthorizationDecisionReason.Type)
+			}
+			assert.True(t, proto.Equal(before, sess))
+		})
+	}
+}
+
+func TestDynamicConfigFirstMatchAndInheritance(t *testing.T) {
+	for _, engine := range []string{"CEL", "OPA"} {
+		t.Run(engine, func(t *testing.T) {
+			srv, coreC := newAuthorizationService(t)
+			coreC.service.Spec.Config.Type = &corev1.Service_Spec_Config_Http{Http: &corev1.Service_Spec_Config_HTTP{
+				EnableRequestBuffering: true,
+				Header:                 &corev1.Service_Spec_Config_HTTP_Header{RemoveRequestHeaders: []string{"X-Internal"}},
+			}}
+			computed := `{"name":"computed","parent":"default","upstream":{"url":"http://selected.example.com:8080"},"http":{"header":{"addRequestHeaders":[{"key":"X-Tenant","value":"selected"}]}}}`
+			first := &corev1.Service_Spec_DynamicConfig_Rule{
+				Condition: &corev1.Condition{Type: &corev1.Condition_Match{Match: `ctx.request.http.path == "/selected"`}},
+				Type:      &corev1.Service_Spec_DynamicConfig_Rule_Eval{Eval: computed},
+			}
+			if engine == "OPA" {
+				first.Type = &corev1.Service_Spec_DynamicConfig_Rule_Opa{Opa: "package octelium.eval\nresult := " + computed}
+			}
+			coreC.service.Spec.DynamicConfig = &corev1.Service_Spec_DynamicConfig{
+				Configs: []*corev1.Service_Spec_Config{{Name: "fallback", Parent: "default"}},
+				Rules: []*corev1.Service_Spec_DynamicConfig_Rule{
+					first,
+					{
+						Condition: &corev1.Condition{Type: &corev1.Condition_MatchAny{MatchAny: true}},
+						Type:      &corev1.Service_Spec_DynamicConfig_Rule_ConfigName{ConfigName: "fallback"},
+					},
+					{
+						Condition: &corev1.Condition{Type: &corev1.Condition_Match{Match: "("}},
+						Type:      &corev1.Service_Spec_DynamicConfig_Rule_ConfigName{ConfigName: "unreachable"},
+					},
+				},
+			}
+			before := proto.Clone(coreC.service)
+			for _, path := range []string{"/selected", "/other", "/selected"} {
+				resp, err := srv.AuthenticateAndAuthorize(t.Context(), &coctovigilv1.AuthenticateAndAuthorizeRequest{
+					ServiceUID: "service",
+					Request: &coctovigilv1.DownstreamRequest{
+						Source: &coctovigilv1.DownstreamRequest_Source{Address: "100.64.0.2"},
+						Request: &corev1.RequestContext_Request{Type: &corev1.RequestContext_Request_Http{
+							Http: &corev1.RequestContext_Request_HTTP{Path: path, Method: "GET"},
+						}},
+					},
+				})
+				if !assert.Nil(t, err) || !assert.NotNil(t, resp) {
+					return
+				}
+				assert.True(t, resp.IsAuthorized)
+				if path == "/selected" {
+					if !assert.NotNil(t, resp.Config) {
+						return
+					}
+					assert.Empty(t, resp.ServiceConfigName)
+					assert.Equal(t, "http://selected.example.com:8080", resp.Config.GetUpstream().GetUrl())
+					assert.True(t, resp.Config.GetHttp().EnableRequestBuffering)
+					assert.Equal(t, []string{"X-Internal"}, resp.Config.GetHttp().Header.RemoveRequestHeaders)
+					if assert.Len(t, resp.Config.GetHttp().Header.AddRequestHeaders, 1) {
+						assert.Equal(t, "X-Tenant", resp.Config.GetHttp().Header.AddRequestHeaders[0].Key)
+						assert.Equal(t, "selected", resp.Config.GetHttp().Header.AddRequestHeaders[0].GetValue())
+					}
+				} else {
+					assert.Equal(t, "fallback", resp.ServiceConfigName)
+					assert.Nil(t, resp.Config)
+				}
+				assert.True(t, proto.Equal(before, coreC.service))
+			}
+		})
+	}
+}

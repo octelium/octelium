@@ -2301,3 +2301,102 @@ func TestGetIdentityFingerprintBoundaries(t *testing.T) {
 		})
 	}
 }
+
+func TestUnchangedIdentityStillReevaluatesAuthorization(t *testing.T) {
+	for _, change := range []string{"NamedPolicy", "PolicyTrigger", "AdditionalPolicy", "RequestPath"} {
+		t.Run(change, func(t *testing.T) {
+			srv, coreC, _ := newIdentityService(t)
+			deny := &corev1.InlinePolicy{
+				Name: "revoked",
+				Spec: &corev1.Policy_Spec{Rules: []*corev1.Policy_Spec_Rule{{
+					Name: "deny-revoked", Priority: -1, Effect: corev1.Policy_Spec_Rule_DENY,
+					Condition: &corev1.Condition{Type: &corev1.Condition_MatchAny{MatchAny: true}},
+				}}},
+			}
+			var originalPolicy *corev1.Policy
+			if change == "NamedPolicy" {
+				originalPolicy = &corev1.Policy{
+					Metadata: &metav1.Metadata{Uid: "guard-policy", Name: "guard", ResourceVersion: "original"},
+					Spec:     pbutils.Clone(coreC.service.Spec.Authorization.InlinePolicies[0].Spec).(*corev1.Policy_Spec),
+				}
+				coreC.policies["guard"] = originalPolicy
+				coreC.service.Spec.Authorization.Policies = []string{"guard"}
+			}
+			if change == "RequestPath" {
+				deny.Spec.Rules[0].Condition = &corev1.Condition{Type: &corev1.Condition_Match{Match: `ctx.request.http.path == "/blocked"`}}
+				coreC.service.Spec.Authorization.InlinePolicies = append(coreC.service.Spec.Authorization.InlinePolicies, deny)
+			}
+			req := &coctovigilv1.AuthenticateAndAuthorizeRequest{
+				ServiceUID:             "service",
+				ServiceResourceVersion: coreC.service.Metadata.ResourceVersion,
+				OmitRequest:            true,
+				OmitUnchangedIdentity:  true,
+				Request: &coctovigilv1.DownstreamRequest{
+					Source: &coctovigilv1.DownstreamRequest_Source{Address: "100.64.0.2"},
+					Request: &corev1.RequestContext_Request{Type: &corev1.RequestContext_Request_Http{
+						Http: &corev1.RequestContext_Request_HTTP{Path: "/allowed", Method: "GET"},
+					}},
+				},
+			}
+			first, err := srv.AuthenticateAndAuthorize(t.Context(), req)
+			if !assert.Nil(t, err) || !assert.NotNil(t, first) {
+				return
+			}
+			assert.True(t, first.IsAuthorized)
+			assert.False(t, first.IsIdentityOmitted)
+			assert.Len(t, first.IdentityFingerprint, sha256.Size)
+			req.IdentityFingerprint = first.IdentityFingerprint
+			trigger := &corev1.PolicyTrigger{
+				Metadata: &metav1.Metadata{Uid: "temporary-revocation"},
+				Status: &corev1.PolicyTrigger_Status{
+					InlinePolicies: []*corev1.InlinePolicy{deny},
+					PreCondition:   &corev1.PolicyTrigger_Status_PreCondition{Type: &corev1.PolicyTrigger_Status_PreCondition_MatchAny{MatchAny: true}},
+				},
+			}
+			switch change {
+			case "NamedPolicy":
+				updated := pbutils.Clone(originalPolicy).(*corev1.Policy)
+				updated.Metadata.ResourceVersion = "revoked"
+				updated.Spec = deny.Spec
+				assert.Nil(t, srv.s.cache.SetPolicy(updated))
+			case "PolicyTrigger":
+				assert.Nil(t, srv.s.policyTriggerCtl.SetPolicyTrigger(trigger))
+			case "AdditionalPolicy":
+				req.Additional = &coctovigilv1.Authorization{InlinePolicies: []*corev1.InlinePolicy{deny}}
+			case "RequestPath":
+				req.Request.Request.GetHttp().Path = "/blocked"
+			}
+			for range 2 {
+				resp, err := srv.AuthenticateAndAuthorize(t.Context(), req)
+				if !assert.Nil(t, err) || !assert.NotNil(t, resp) {
+					return
+				}
+				assert.True(t, resp.IsAuthenticated)
+				assert.False(t, resp.IsAuthorized)
+				assert.True(t, resp.IsIdentityOmitted)
+				assert.Equal(t, first.IdentityFingerprint, resp.IdentityFingerprint)
+				assert.Equal(t, "deny-revoked", resp.AuthorizationDecisionReason.Details.GetPolicyMatch().RuleName)
+				assert.Nil(t, resp.RequestContext.Service)
+				assert.Nil(t, resp.RequestContext.Request)
+				assert.Nil(t, resp.RequestContext.Session)
+			}
+			switch change {
+			case "NamedPolicy":
+				assert.Nil(t, srv.s.cache.SetPolicy(originalPolicy))
+			case "PolicyTrigger":
+				assert.Nil(t, srv.s.policyTriggerCtl.DeletePolicyTrigger(trigger))
+			case "AdditionalPolicy":
+				req.Additional = nil
+			case "RequestPath":
+				req.Request.Request.GetHttp().Path = "/allowed"
+			}
+			restored, err := srv.AuthenticateAndAuthorize(t.Context(), req)
+			if !assert.Nil(t, err) || !assert.NotNil(t, restored) {
+				return
+			}
+			assert.True(t, restored.IsAuthorized)
+			assert.True(t, restored.IsIdentityOmitted)
+			assert.Equal(t, first.IdentityFingerprint, restored.IdentityFingerprint)
+		})
+	}
+}
