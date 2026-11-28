@@ -582,3 +582,52 @@ func TestSessionPeriodicReconcile(t *testing.T) {
 		assert.ErrorIs(t, c.reconcile(context.Background()), errTst)
 	})
 }
+
+func TestSessionIndexesProtocolMigration(t *testing.T) {
+	ctx := context.Background()
+	c := NewController(nil)
+	sess := newConnectedSession(corev1.Session_Status_Connection_WIREGUARD,
+		&metav1.DualStackNetwork{V4: "10.10.1.2/32", V6: "fdee::1:102/128"},
+		&metav1.DualStackNetwork{V4: "10.10.1.3/32", V6: "fdee::1:103/128"})
+	assert.Nil(t, c.OnAdd(ctx, sess))
+	assert.Len(t, c.getWatchedIndexes()[sess.Metadata.Uid], 2)
+
+	current := proto.Clone(sess).(*corev1.Session)
+	current.Status.Connection.Type = corev1.Session_Status_Connection_QUICV0
+	current.Status.Connection.Addresses = []*metav1.DualStackNetwork{{V4: "10.10.1.2/32"}}
+	assert.Nil(t, c.OnUpdate(ctx, current, sess))
+	assert.Equal(t, map[string][]upstream.ConnIndex{
+		sess.Metadata.Uid: {{Type: corev1.Session_Status_Connection_QUICV0, Index: 0x0102}},
+	}, c.getWatchedIndexes())
+
+	current.Status.Connection.Addresses = nil
+	assert.Nil(t, c.OnUpdate(ctx, current, sess))
+	assert.Empty(t, c.getWatchedIndexes())
+	assert.Nil(t, c.OnAdd(ctx, sess))
+	assert.Len(t, c.getWatchedIndexes()[sess.Metadata.Uid], 2)
+}
+
+func TestSelectOrphansOwnershipRecovery(t *testing.T) {
+	for _, protocol := range []corev1.Session_Status_Connection_Type{
+		corev1.Session_Status_Connection_WIREGUARD,
+		corev1.Session_Status_Connection_QUICV0,
+	} {
+		t.Run(protocol.String(), func(t *testing.T) {
+			c := NewController(nil)
+			idx := upstream.ConnIndex{Type: protocol, Index: 42}
+			active := []upstream.ConnIndex{idx, idx}
+			for range orphanReleaseRounds - 1 {
+				assert.Empty(t, c.selectOrphans(active, nil))
+			}
+			assert.Empty(t, c.selectOrphans(active, map[upstream.ConnIndex]bool{idx: true}))
+			assert.Empty(t, c.orphans)
+
+			for round := 1; round < orphanReleaseRounds; round++ {
+				assert.Empty(t, c.selectOrphans(active, nil))
+				assert.Equal(t, round, c.orphans[idx])
+			}
+			assert.Equal(t, []upstream.ConnIndex{idx}, c.selectOrphans(active, nil))
+			assert.Empty(t, c.orphans)
+		})
+	}
+}

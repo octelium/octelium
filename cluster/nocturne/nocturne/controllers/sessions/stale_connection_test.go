@@ -555,3 +555,43 @@ func TestDisconnectStaleConnectionErrors(t *testing.T) {
 	c.disconnectStaleConnections(ctx, sessList, now.Add(staleConnectionGrace))
 	assert.Zero(t, coreC.updates)
 }
+
+func TestStaleConnectionGraceAfterReconnect(t *testing.T) {
+	now := time.Now()
+	c := NewController(nil)
+	sess := newConnectedSession(corev1.Session_Status_Connection_WIREGUARD)
+	sess.Status.Connection.StartedAt = pbutils.Timestamp(now.Add(-4 * time.Hour))
+	sess.Status.Connection.LastSeenAt = pbutils.Timestamp(now.Add(-2 * time.Hour))
+	assert.Empty(t, c.selectStaleConnections([]*corev1.Session{sess}, now))
+	assert.Equal(t, []*corev1.Session{sess},
+		c.selectStaleConnections([]*corev1.Session{sess}, now.Add(staleConnectionGrace)))
+
+	reconnected := proto.Clone(sess).(*corev1.Session)
+	reconnected.Status.Connection.StartedAt = pbutils.Timestamp(now.Add(-90 * time.Minute))
+	assert.Empty(t, c.selectStaleConnections([]*corev1.Session{reconnected}, now.Add(staleConnectionGrace)))
+	assert.Empty(t, c.selectStaleConnections([]*corev1.Session{reconnected}, now.Add(2*staleConnectionGrace-time.Nanosecond)))
+	assert.Equal(t, []*corev1.Session{reconnected},
+		c.selectStaleConnections([]*corev1.Session{reconnected}, now.Add(2*staleConnectionGrace)))
+	assert.True(t, pbutils.IsEqual(reconnected.Status.Connection.StartedAt,
+		getConnectionLastSeenAt(reconnected.Status.Connection)))
+}
+
+func TestConnectionStaleDurationBoundary(t *testing.T) {
+	now := time.Now()
+	sess := newConnectedSession(corev1.Session_Status_Connection_QUICV0)
+	sess.Status.Connection.StartedAt = pbutils.Timestamp(now.Add(-2 * staleConnectionDuration))
+	for _, tc := range []struct {
+		name    string
+		age     time.Duration
+		isStale bool
+	}{
+		{name: "exact duration", age: staleConnectionDuration},
+		{name: "just expired", age: staleConnectionDuration + time.Nanosecond, isStale: true},
+		{name: "future heartbeat", age: -time.Hour},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sess.Status.Connection.LastSeenAt = pbutils.Timestamp(now.Add(-tc.age))
+			assert.Equal(t, tc.isStale, isConnectionStale(sess, now))
+		})
+	}
+}
