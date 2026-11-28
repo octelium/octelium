@@ -678,3 +678,97 @@ func TestUpstreamGetPath(t *testing.T) {
 	assert.Equal(t, "/api/v1", (&Upstream{Path: "/api/v1/"}).GetPath())
 	assert.Equal(t, "/mcp", (&Upstream{Path: "/mcp"}).GetPath())
 }
+
+func TestGetUpstreamUsesAuthorizedConfiguration(t *testing.T) {
+	config := func(name, target string) *corev1.Service_Spec_Config {
+		return &corev1.Service_Spec_Config{
+			Name: name,
+			Upstream: &corev1.Service_Spec_Config_Upstream{
+				Type: &corev1.Service_Spec_Config_Upstream_Url{Url: target},
+			},
+		}
+	}
+	svc := &corev1.Service{
+		Metadata: &metav1.Metadata{Uid: "service"},
+		Spec: &corev1.Service_Spec{
+			Mode:   corev1.Service_Spec_HTTP,
+			Config: config("default", "https://default.example.com/base"),
+			DynamicConfig: &corev1.Service_Spec_DynamicConfig{
+				Configs: []*corev1.Service_Spec_Config{
+					config("blue", "https://blue.example.com:8443/blue"),
+					{Name: "inherited", Parent: "default"},
+				},
+			},
+		},
+		Status: &corev1.Service_Status{},
+	}
+	before := pbutils.Clone(svc)
+	lb := NewLbManager(nil, nil)
+	for _, tt := range []struct {
+		name   string
+		config *corev1.Service_Spec_Config
+		addr   string
+		path   string
+	}{
+		{name: "default", addr: "default.example.com:443", path: "/base"},
+		{name: "blue", addr: "blue.example.com:8443", path: "/blue"},
+		{name: "inherited", addr: "default.example.com:443", path: "/base"},
+		{name: "missing", addr: "default.example.com:443", path: "/base"},
+		{name: "blue", config: config("computed", "http://computed.example.com:8080/computed"), addr: "computed.example.com:8080", path: "/computed"},
+	} {
+		t.Run(tt.name+tt.path, func(t *testing.T) {
+			got, err := lb.GetUpstream(t.Context(), &coctovigilv1.AuthenticateAndAuthorizeResponse{
+				RequestContext:    &corev1.RequestContext{Service: svc},
+				ServiceConfigName: tt.name,
+				Config:            tt.config,
+			})
+			require.Nil(t, err)
+			assert.Equal(t, tt.addr, got.HostPort)
+			assert.Equal(t, tt.path, got.GetPath())
+			assert.False(t, got.IsUser)
+			assert.True(t, pbutils.IsEqual(before, svc))
+		})
+	}
+}
+
+func TestUpstreamReconnectUsesNewConnection(t *testing.T) {
+	vc, err := vcache.NewCache(t.Context())
+	require.Nil(t, err)
+	svc := &corev1.Service{
+		Metadata: &metav1.Metadata{Uid: "service"},
+		Spec:     &corev1.Service_Spec{},
+	}
+	vc.SetService(svc)
+	lb := NewLbManager(nil, vc)
+	old := newTestSession("session", "user", "service", 8080)
+	old.Status.Connection.Ed25519PublicKey = []byte("old-key")
+	lb.SetSession(old)
+	endpoint := &corev1.Service_Spec_Config_Upstream_Loadbalance_Endpoint{
+		Url: "https://virtual.example.com/base", User: "user",
+	}
+	initial, err := lb.doGetUpstream(endpoint, svc)
+	require.Nil(t, err)
+	assert.Equal(t, "192.0.2.1:8080", initial.HostPort)
+	assert.Equal(t, []byte("old-key"), initial.Ed25519PublicKey)
+
+	updated := pbutils.Clone(old).(*corev1.Session)
+	updated.Status.Connection.Addresses = []*metav1.DualStackNetwork{{V4: "192.0.2.2/32"}}
+	updated.Status.Connection.Upstreams[0].Port = 9090
+	updated.Status.Connection.Ed25519PublicKey = []byte("new-key")
+	require.Nil(t, lb.OnUpdate(t.Context(), updated, old))
+	current, err := lb.doGetUpstream(endpoint, svc)
+	require.Nil(t, err)
+	assert.Equal(t, "192.0.2.2:9090", current.HostPort)
+	assert.Equal(t, []byte("new-key"), current.Ed25519PublicKey)
+	assert.Equal(t, "session", current.SessionRef.Uid)
+	assert.Equal(t, "virtual.example.com", current.SNIHost)
+	assert.Equal(t, "/base", current.GetPath())
+	assert.Len(t, lb.cache.sMap["user"], 1)
+	assert.Equal(t, "192.0.2.1:8080", initial.HostPort)
+	assert.Equal(t, []byte("old-key"), initial.Ed25519PublicKey)
+
+	require.Nil(t, lb.onDelete(t.Context(), updated))
+	got, err := lb.doGetUpstream(endpoint, svc)
+	assert.Nil(t, got)
+	assert.ErrorIs(t, err, ErrNoUpstream)
+}

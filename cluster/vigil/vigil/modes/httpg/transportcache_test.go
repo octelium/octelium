@@ -820,3 +820,77 @@ func TestKubeconfigTransportRejectsInvalidRotation(t *testing.T) {
 		})
 	}
 }
+
+func TestTransportCacheConcurrentBuildClosesLoser(t *testing.T) {
+	c := newTransportCache()
+	started := make(chan struct{})
+	release := make(chan struct{})
+	loser := &tstRoundTripper{id: 1}
+	winner := &tstRoundTripper{id: 2}
+	type result struct {
+		rt  http.RoundTripper
+		err error
+	}
+	completed := make(chan result, 1)
+	go func() {
+		rt, err := c.getOrCreate("shared", func() (http.RoundTripper, func(), error) {
+			close(started)
+			<-release
+			return loser, loser.doCloseIdle, nil
+		})
+		completed <- result{rt: rt, err: err}
+	}()
+	select {
+	case <-started:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Timed out waiting for the first transport builder")
+	}
+	rt, err := c.getOrCreate("shared", func() (http.RoundTripper, func(), error) {
+		return winner, winner.doCloseIdle, nil
+	})
+	require.Nil(t, err)
+	assert.Same(t, winner, rt)
+	close(release)
+	select {
+	case res := <-completed:
+		require.Nil(t, res.err)
+		assert.Same(t, winner, res.rt)
+	case <-time.After(5 * time.Second):
+		t.Fatal("Timed out waiting for the losing transport builder")
+	}
+	assert.Equal(t, 1, c.Len())
+	assert.Equal(t, 1, loser.closedCount())
+	assert.Zero(t, winner.closedCount())
+	c.closeAll()
+	assert.Equal(t, 1, loser.closedCount())
+	assert.Equal(t, 1, winner.closedCount())
+}
+
+func TestTransportCacheConcurrentCapacity(t *testing.T) {
+	c := newTransportCache()
+	b := &tstTransportBuilder{}
+	for i := range transportCacheMaxEntries {
+		_, err := c.getOrCreate(fmt.Sprintf("initial-%d", i), b.build)
+		require.Nil(t, err)
+	}
+	var wg sync.WaitGroup
+	for i := range 32 {
+		wg.Go(func() {
+			rt, err := c.getOrCreate(fmt.Sprintf("new-%d", i), b.build)
+			assert.Nil(t, err)
+			assert.NotNil(t, rt)
+			assert.LessOrEqual(t, c.Len(), transportCacheMaxEntries)
+		})
+	}
+	wg.Wait()
+	assert.Equal(t, transportCacheMaxEntries, c.Len())
+	assert.Equal(t, transportCacheMaxEntries+32, b.callCount())
+	c.closeAll()
+	assert.Zero(t, c.Len())
+	assert.Eventually(t, func() bool {
+		return b.totalClosed() == b.callCount()
+	}, 5*time.Second, time.Millisecond)
+	for _, rt := range b.allBuilt() {
+		assert.Equal(t, 1, rt.closedCount())
+	}
+}

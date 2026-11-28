@@ -18,6 +18,7 @@ package ratelimit
 
 import (
 	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -25,13 +26,17 @@ import (
 
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
+	"github.com/octelium/octelium/apis/rsc/rratelimitv1"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/admin"
 	"github.com/octelium/octelium/cluster/common/celengine"
+	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/octelium/octelium/cluster/common/tests/tstuser"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares"
 	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 )
 
 func TestMiddleware(t *testing.T) {
@@ -280,6 +285,166 @@ func TestMiddleware(t *testing.T) {
 
 	}
 
+}
+
+type testRateLimitClient struct {
+	rratelimitv1.MainServiceClient
+	check func(context.Context, *rratelimitv1.CheckSlidingWindowRequest) (*rratelimitv1.CheckSlidingWindowResponse, error)
+}
+
+func (c *testRateLimitClient) CheckSlidingWindow(ctx context.Context,
+	req *rratelimitv1.CheckSlidingWindowRequest, opts ...grpc.CallOption) (*rratelimitv1.CheckSlidingWindowResponse, error) {
+	return c.check(ctx, req)
+}
+
+type testOcteliumClient struct {
+	octeliumc.ClientInterface
+	rateLimit *testRateLimitClient
+}
+
+func (c *testOcteliumClient) RateLimitC() rratelimitv1.MainServiceClient {
+	return c.rateLimit
+}
+
+func newRateLimitTestPlugin() *corev1.Service_Spec_Config_HTTP_Plugin {
+	return &corev1.Service_Spec_Config_HTTP_Plugin{
+		Name:      "quota",
+		Condition: &corev1.Condition{Type: &corev1.Condition_MatchAny{MatchAny: true}},
+		Type: &corev1.Service_Spec_Config_HTTP_Plugin_RateLimit_{
+			RateLimit: &corev1.Service_Spec_Config_HTTP_Plugin_RateLimit{
+				Limit:  1,
+				Window: &metav1.Duration{Type: &metav1.Duration_Minutes{Minutes: 1}},
+			},
+		},
+	}
+}
+
+func newRateLimitTestRequest(t *testing.T, user, session string,
+	plugins ...*corev1.Service_Spec_Config_HTTP_Plugin) *http.Request {
+	t.Helper()
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	return req.WithContext(context.WithValue(t.Context(), middlewares.CtxRequestContext, &middlewares.RequestContext{
+		DownstreamInfo: &corev1.RequestContext{
+			User:    &corev1.User{Metadata: &metav1.Metadata{Uid: user}},
+			Session: &corev1.Session{Metadata: &metav1.Metadata{Uid: session}},
+		},
+		ServiceConfig: &corev1.Service_Spec_Config{
+			Type: &corev1.Service_Spec_Config_Http{Http: &corev1.Service_Spec_Config_HTTP{Plugins: plugins}},
+		},
+	}))
+}
+
+func TestRateLimitPrincipalScopes(t *testing.T) {
+	engine, err := celengine.New(t.Context(), nil)
+	require.Nil(t, err)
+	for _, tt := range []struct {
+		name    string
+		key     *corev1.Service_Spec_Config_HTTP_Plugin_RateLimit_Key
+		perUser bool
+	}{
+		{name: "DefaultSession"},
+		{name: "ExplicitSession", key: &corev1.Service_Spec_Config_HTTP_Plugin_RateLimit_Key{
+			Type: &corev1.Service_Spec_Config_HTTP_Plugin_RateLimit_Key_PerSession{PerSession: true},
+		}},
+		{name: "UserAcrossSessions", key: &corev1.Service_Spec_Config_HTTP_Plugin_RateLimit_Key{
+			Type: &corev1.Service_Spec_Config_HTTP_Plugin_RateLimit_Key_PerUser{PerUser: true},
+		}, perUser: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			plugin := newRateLimitTestPlugin()
+			plugin.GetRateLimit().Key = tt.key
+			counts := map[string]int64{}
+			var requests []*rratelimitv1.CheckSlidingWindowRequest
+			client := &testOcteliumClient{rateLimit: &testRateLimitClient{
+				check: func(ctx context.Context, req *rratelimitv1.CheckSlidingWindowRequest) (*rratelimitv1.CheckSlidingWindowResponse, error) {
+					requests = append(requests, req)
+					counts[string(req.Key)]++
+					return &rratelimitv1.CheckSlidingWindowResponse{IsAllowed: counts[string(req.Key)] <= req.Limit}, nil
+				},
+			}}
+			calls := 0
+			h, err := New(t.Context(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				calls++
+				w.WriteHeader(http.StatusNoContent)
+			}), engine, client, corev1.Service_Spec_Config_HTTP_Plugin_POST_AUTH)
+			require.Nil(t, err)
+			for i, principal := range []struct{ user, session string }{
+				{user: "user-1", session: "session-1"},
+				{user: "user-1", session: "session-2"},
+				{user: "user-2", session: "session-3"},
+				{user: "user-1", session: "session-1"},
+			} {
+				rw := httptest.NewRecorder()
+				h.ServeHTTP(rw, newRateLimitTestRequest(t, principal.user, principal.session, plugin))
+				want := http.StatusNoContent
+				if i == 3 || (i == 1 && tt.perUser) {
+					want = http.StatusTooManyRequests
+				}
+				assert.Equal(t, want, rw.Code, "%d", i)
+			}
+			require.Len(t, requests, 4)
+			for _, req := range requests {
+				assert.Len(t, req.Key, 32)
+				assert.Equal(t, int64(1), req.Limit)
+				assert.True(t, pbutils.IsEqual(plugin.GetRateLimit().Window, req.Window))
+			}
+			assert.Equal(t, requests[0].Key, requests[3].Key)
+			assert.NotEqual(t, requests[0].Key, requests[2].Key)
+			if tt.perUser {
+				assert.Equal(t, requests[0].Key, requests[1].Key)
+				assert.Equal(t, 2, calls)
+			} else {
+				assert.NotEqual(t, requests[0].Key, requests[1].Key)
+				assert.Equal(t, 3, calls)
+			}
+		})
+	}
+}
+
+func TestRateLimitDenialResponse(t *testing.T) {
+	engine, err := celengine.New(t.Context(), nil)
+	require.Nil(t, err)
+	for _, code := range []int32{0, 199, http.StatusForbidden, 600} {
+		t.Run(fmt.Sprintf("Status%d", code), func(t *testing.T) {
+			for _, binary := range []bool{false, true} {
+				t.Run(fmt.Sprintf("Binary%t", binary), func(t *testing.T) {
+					plugin := newRateLimitTestPlugin()
+					cfg := plugin.GetRateLimit()
+					cfg.StatusCode = code
+					cfg.Headers = []*corev1.Service_Spec_Config_HTTP_Plugin_RateLimit_KeyValue{{Key: "Retry-After", Value: "60"}}
+					body := []byte("quota exceeded")
+					cfg.Body = &corev1.Service_Spec_Config_HTTP_Plugin_RateLimit_Body{
+						Type: &corev1.Service_Spec_Config_HTTP_Plugin_RateLimit_Body_Inline{Inline: string(body)},
+					}
+					if binary {
+						body = []byte{0, 1, 2, 255}
+						cfg.Body.Type = &corev1.Service_Spec_Config_HTTP_Plugin_RateLimit_Body_InlineBytes{InlineBytes: body}
+					}
+					client := &testOcteliumClient{rateLimit: &testRateLimitClient{
+						check: func(ctx context.Context, req *rratelimitv1.CheckSlidingWindowRequest) (*rratelimitv1.CheckSlidingWindowResponse, error) {
+							return &rratelimitv1.CheckSlidingWindowResponse{IsAllowed: false}, nil
+						},
+					}}
+					called := false
+					h, err := New(t.Context(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+						called = true
+					}), engine, client, corev1.Service_Spec_Config_HTTP_Plugin_POST_AUTH)
+					require.Nil(t, err)
+					rw := httptest.NewRecorder()
+					h.ServeHTTP(rw, newRateLimitTestRequest(t, "user", "session", plugin))
+					want := http.StatusTooManyRequests
+					if code == http.StatusForbidden {
+						want = http.StatusForbidden
+					}
+					assert.Equal(t, want, rw.Code)
+					assert.False(t, called)
+					assert.Equal(t, body, rw.Body.Bytes())
+					assert.Equal(t, "60", rw.Result().Header.Get("Retry-After"))
+					assert.Equal(t, "octelium", rw.Result().Header.Get("Server"))
+				})
+			}
+		})
+	}
 }
 
 func TestGetKeyEval(t *testing.T) {
