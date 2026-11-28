@@ -428,3 +428,73 @@ func TestRemoveQUICConnection(t *testing.T) {
 		})
 	}
 }
+
+func TestDctxAddressReuseAcrossSessions(t *testing.T) {
+	ctl := &QUICController{
+		mtu:       1280,
+		dctxMap:   dctxMap{dctxMap: make(map[string]*dctx)},
+		lookupMap: lookupMap{lookupMap: make(map[string]*dctx)},
+	}
+	addrs := []netip.Prefix{
+		netip.MustParsePrefix("100.66.0.10/32"),
+		netip.MustParsePrefix("fdee::2:0:0:10/128"),
+	}
+	old := &dctx{id: "old-session", addrs: addrs, sendCh: make(chan []byte, 2)}
+	current := &dctx{id: "current-session", addrs: addrs, sendCh: make(chan []byte, 2)}
+	require.Nil(t, ctl.addDctx(old))
+	require.Nil(t, ctl.addDctx(current))
+	ctl.removeDctx(old)
+	assert.NotContains(t, ctl.dctxMap.dctxMap, old.id)
+	assert.Same(t, current, ctl.dctxMap.dctxMap[current.id])
+
+	packets := [][]byte{
+		genTstIPPacketV4(netip.MustParseAddr("100.64.1.16"), addrs[0].Addr(), 60),
+		genTstIPPacketV6(netip.MustParseAddr("fdee::100:10"), addrs[1].Addr(), 60),
+	}
+	for _, pkt := range packets {
+		assert.Same(t, current, ctl.getDctxFromTunPacket(pkt))
+		ctl.doProcessTunPacket(pkt)
+	}
+	assert.Empty(t, old.sendCh)
+	require.Len(t, current.sendCh, len(packets))
+	for _, pkt := range packets {
+		assert.Equal(t, pkt, <-current.sendCh)
+	}
+	ctl.removeDctx(current)
+	assert.Empty(t, ctl.dctxMap.dctxMap)
+	assert.Empty(t, ctl.lookupMap.lookupMap)
+}
+
+func TestDctxReplacementWithChangedAddresses(t *testing.T) {
+	ctl := &QUICController{
+		mtu:       1280,
+		dctxMap:   dctxMap{dctxMap: make(map[string]*dctx)},
+		lookupMap: lookupMap{lookupMap: make(map[string]*dctx)},
+	}
+	sess := newTstQUICSession()
+	sess.Status.Connection.Addresses = append(sess.Status.Connection.Addresses,
+		&metav1.DualStackNetwork{V4: "100.66.0.11/32", V6: "fdee::2:0:0:11/128"})
+	server, _ := newTstQUICPair(t)
+	old := newDctx(sess, server, nil, nil, 1280)
+	require.Nil(t, ctl.addDctx(old))
+
+	sess.Status.Connection.StartedAt = pbutils.Timestamp(old.connStartedAt.Add(time.Second))
+	sess.Status.Connection.Addresses = sess.Status.Connection.Addresses[1:]
+	currentServer, _ := newTstQUICPair(t)
+	current := newDctx(sess, currentServer, nil, nil, 1280)
+	require.Nil(t, ctl.addDctx(current))
+	assert.True(t, old.isClosed)
+	ctl.removeDctx(old)
+	assert.Same(t, current, ctl.dctxMap.dctxMap[current.id])
+	assert.Len(t, ctl.lookupMap.lookupMap, len(current.addrs))
+	for _, addr := range current.addrs {
+		assert.Same(t, current, ctl.lookupMap.lookupMap[addr.Addr().String()])
+	}
+	assert.Nil(t, ctl.getDctxFromTunPacket(genTstIPPacketV4(
+		netip.MustParseAddr("100.64.1.16"), netip.MustParseAddr("100.66.0.10"), 60)))
+	assert.Nil(t, ctl.getDctxFromTunPacket(genTstIPPacketV6(
+		netip.MustParseAddr("fdee::100:10"), netip.MustParseAddr("fdee::2:0:0:10"), 60)))
+	require.Nil(t, current.close())
+	ctl.removeDctx(current)
+	assert.Empty(t, ctl.lookupMap.lookupMap)
+}
