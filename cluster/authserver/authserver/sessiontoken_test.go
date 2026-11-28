@@ -46,6 +46,7 @@ import (
 	"github.com/pquerna/otp"
 	"github.com/pquerna/otp/totp"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/grpc/status"
@@ -215,6 +216,154 @@ func TestAuthenticateWithAuthenticationToken(t *testing.T) {
 			AuthenticationToken: tknResp.GetAuthenticationToken().AuthenticationToken,
 		})
 		assert.Nil(t, err)
+	}
+}
+
+func TestAuthenticateWithAuthenticationTokenFailedRedemption(t *testing.T) {
+	ctx := context.Background()
+	tst, err := tests.Initialize(nil)
+	require.Nil(t, err)
+	t.Cleanup(func() {
+		tst.Destroy()
+	})
+	cc, err := tst.C.OcteliumC.CoreV1Utils().GetClusterConfig(ctx)
+	require.Nil(t, err)
+	srv, err := initServer(ctx, tst.C.OcteliumC, cc)
+	require.Nil(t, err)
+	adminSrv := admin.NewServer(&admin.Opts{OcteliumC: tst.C.OcteliumC, IsEmbedded: true})
+	usrT, err := tstuser.NewUser(srv.octeliumC, adminSrv, nil, nil)
+	require.Nil(t, err)
+	verifier, err := opkce.NewVerifier()
+	require.Nil(t, err)
+	callback, err := srv.generateClientCallbackURL(ctx, usrT.Session,
+		"http://localhost:12345/callback/success/abcdefgh", opkce.GetChallenge(verifier))
+	require.Nil(t, err)
+	token := decodeLoginResp(t, callback).AuthenticationToken
+	claims, err := srv.jwkCtl.VerifyCredential(token)
+	require.Nil(t, err)
+	cred, err := srv.octeliumC.CoreC().GetCredential(ctx, &rmetav1.GetOptions{Uid: claims.UID})
+	require.Nil(t, err)
+	before, err := srv.octeliumC.CoreC().ListSession(ctx, &rmetav1.ListOptions{})
+	require.Nil(t, err)
+	wrongVerifier, err := opkce.NewVerifier()
+	require.Nil(t, err)
+	tests := []struct {
+		name     string
+		verifier []byte
+		scopes   []string
+		disabled bool
+		locked   bool
+		code     codes.Code
+	}{
+		{name: "MissingVerifier", code: codes.Unauthenticated},
+		{name: "WrongVerifier", verifier: wrongVerifier, code: codes.Unauthenticated},
+		{name: "InvalidScope", verifier: verifier, scopes: []string{"invalid-scope"}, code: codes.InvalidArgument},
+		{name: "DisabledUser", verifier: verifier, disabled: true, code: codes.PermissionDenied},
+		{name: "LockedUser", verifier: verifier, locked: true, code: codes.PermissionDenied},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			usrT.Usr.Spec.IsDisabled = tt.disabled
+			usrT.Usr.Status.IsLocked = tt.locked
+			usrT.Usr, err = srv.octeliumC.CoreC().UpdateUser(ctx, usrT.Usr)
+			require.Nil(t, err)
+			resp, err := srv.doAuthenticateWithAuthenticationToken(ctx, &authv1.AuthenticateWithAuthenticationTokenRequest{
+				AuthenticationToken: token,
+				CodeVerifier:        tt.verifier,
+				Scopes:              tt.scopes,
+			})
+			assert.Nil(t, resp)
+			assert.Equal(t, tt.code, status.Code(err))
+			stored, err := srv.octeliumC.CoreC().GetCredential(ctx, &rmetav1.GetOptions{Uid: cred.Metadata.Uid})
+			require.Nil(t, err)
+			assert.True(t, pbutils.IsEqual(cred, stored))
+			sessions, err := srv.octeliumC.CoreC().ListSession(ctx, &rmetav1.ListOptions{})
+			require.Nil(t, err)
+			assert.Len(t, sessions.Items, len(before.Items))
+		})
+	}
+
+	usrT.Usr.Spec.IsDisabled = false
+	usrT.Usr.Status.IsLocked = false
+	usrT.Usr, err = srv.octeliumC.CoreC().UpdateUser(ctx, usrT.Usr)
+	require.Nil(t, err)
+	req := &authv1.AuthenticateWithAuthenticationTokenRequest{AuthenticationToken: token, CodeVerifier: verifier}
+	resp, err := srv.doAuthenticateWithAuthenticationToken(ctx, req)
+	require.Nil(t, err)
+	assert.NotEmpty(t, resp.AccessToken)
+	assert.NotEmpty(t, resp.RefreshToken)
+	_, err = srv.octeliumC.CoreC().GetCredential(ctx, &rmetav1.GetOptions{Uid: cred.Metadata.Uid})
+	assert.True(t, grpcerr.IsNotFound(err))
+	sessions, err := srv.octeliumC.CoreC().ListSession(ctx, &rmetav1.ListOptions{})
+	require.Nil(t, err)
+	assert.Len(t, sessions.Items, len(before.Items)+1)
+
+	resp, err = srv.doAuthenticateWithAuthenticationToken(ctx, req)
+	assert.Nil(t, resp)
+	assert.Equal(t, codes.Unauthenticated, status.Code(err))
+	afterReplay, err := srv.octeliumC.CoreC().ListSession(ctx, &rmetav1.ListOptions{})
+	require.Nil(t, err)
+	assert.Len(t, afterReplay.Items, len(sessions.Items))
+}
+
+func TestAuthenticateWithAuthenticationTokenUsageAccounting(t *testing.T) {
+	ctx := context.Background()
+	tst, err := tests.Initialize(nil)
+	require.Nil(t, err)
+	t.Cleanup(func() {
+		tst.Destroy()
+	})
+	cc, err := tst.C.OcteliumC.CoreV1Utils().GetClusterConfig(ctx)
+	require.Nil(t, err)
+	srv, err := initServer(ctx, tst.C.OcteliumC, cc)
+	require.Nil(t, err)
+	adminSrv := admin.NewServer(&admin.Opts{OcteliumC: tst.C.OcteliumC, IsEmbedded: true})
+	usrT, err := tstuser.NewUser(srv.octeliumC, adminSrv, nil, nil)
+	require.Nil(t, err)
+
+	for _, autoDelete := range []bool{false, true} {
+		t.Run(fmt.Sprintf("AutoDelete%t", autoDelete), func(t *testing.T) {
+			cred, err := adminSrv.CreateCredential(ctx, &corev1.Credential{
+				Metadata: &metav1.Metadata{Name: utilrand.GetRandomStringCanonical(8)},
+				Spec: &corev1.Credential_Spec{
+					User:               usrT.Usr.Metadata.Name,
+					Type:               corev1.Credential_Spec_AUTH_TOKEN,
+					SessionType:        corev1.Session_Status_CLIENT,
+					MaxAuthentications: 3,
+					AutoDelete:         autoDelete,
+				},
+			})
+			require.Nil(t, err)
+			token, err := adminSrv.GenerateCredentialToken(ctx, &corev1.GenerateCredentialTokenRequest{
+				CredentialRef: umetav1.GetObjectReference(cred),
+			})
+			require.Nil(t, err)
+			req := &authv1.AuthenticateWithAuthenticationTokenRequest{
+				AuthenticationToken: token.GetAuthenticationToken().AuthenticationToken,
+			}
+			for i := uint32(1); i <= 3; i++ {
+				resp, err := srv.doAuthenticateWithAuthenticationToken(ctx, req)
+				require.Nil(t, err)
+				assert.NotEmpty(t, resp.AccessToken)
+				stored, err := srv.octeliumC.CoreC().GetCredential(ctx, &rmetav1.GetOptions{Uid: cred.Metadata.Uid})
+				if autoDelete && i == 3 {
+					assert.True(t, grpcerr.IsNotFound(err))
+					assert.Nil(t, stored)
+				} else {
+					require.Nil(t, err)
+					assert.Equal(t, i, stored.Status.TotalAuthentications)
+				}
+			}
+			before, err := srv.octeliumC.CoreC().ListSession(ctx, &rmetav1.ListOptions{})
+			require.Nil(t, err)
+			resp, err := srv.doAuthenticateWithAuthenticationToken(ctx, req)
+			assert.Nil(t, resp)
+			assert.Equal(t, codes.Unauthenticated, status.Code(err))
+			after, err := srv.octeliumC.CoreC().ListSession(ctx, &rmetav1.ListOptions{})
+			require.Nil(t, err)
+			assert.Len(t, after.Items, len(before.Items))
+		})
 	}
 }
 
