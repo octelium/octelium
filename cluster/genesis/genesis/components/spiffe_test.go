@@ -152,3 +152,27 @@ func TestSetDeploymentSPIFFE(t *testing.T) {
 		assert.Equal(t, "octelium.local", envOf(c)["OCTELIUM_SPIFFE_TRUST_DOMAIN"])
 	})
 }
+
+func TestSetSPIFFEEnvPreservesSources(t *testing.T) {
+	opts := optsWithInstallation(spiffeInstallation(true, "csi.example.com", "example.com"))
+	env := []k8scorev1.EnvVar{
+		{Name: "OTHER", Value: "keep"},
+		{Name: "OCTELIUM_SPIFFE_CSI_DRIVER", ValueFrom: &k8scorev1.EnvVarSource{
+			SecretKeyRef: &k8scorev1.SecretKeySelector{
+				LocalObjectReference: k8scorev1.LocalObjectReference{Name: "custom-driver"}, Key: "name",
+			},
+		}},
+		{Name: "OCTELIUM_SPIFFE_TRUST_DOMAIN", Value: "custom.example.com"},
+	}
+	original := newDeployment(env...).DeepCopy().Spec.Template.Spec.Containers[0].Env
+	got := SetSPIFFEEnv(env, opts)
+	assert.Len(t, got, len(original)+1)
+	assert.Equal(t, original, got[:len(original)])
+	assert.Equal(t, k8scorev1.EnvVar{Name: "OCTELIUM_ENABLE_SPIFFE_CSI", Value: "true"}, got[len(original)])
+	assert.Equal(t, got, SetSPIFFEEnv(got, opts))
+	assert.Equal(t, original, env)
+
+	for _, disabled := range []*CommonOpts{nil, optsWithInstallation(spiffeInstallation(false, "ignored", "ignored"))} {
+		assert.Equal(t, original, SetSPIFFEEnv(env, disabled))
+	}
+}
