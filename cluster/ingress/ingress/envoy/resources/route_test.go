@@ -353,3 +353,35 @@ func TestGetRoutesMainConnect(t *testing.T) {
 		assert.Equal(t, "/octelium.api.main.auth", routes[0].Match.GetPrefix())
 	}
 }
+
+func TestRouteConfigurationServiceRemoval(t *testing.T) {
+	api := newAPIServerService("default.octelium-api", "/octelium.api.main.user")
+	portal := newIngressService("portal", "default")
+	portal.Metadata.IsSystem = true
+	portal.Status.ManagedService = &corev1.Service_Status_ManagedService{HasSubdomain: true}
+	req := &GetListenersReq{Domain: "example.com", ServiceList: []*corev1.Service{api, portal}}
+	before, err := getRouteConfigMain(t.Context(), req)
+	require.Nil(t, err)
+	require.Len(t, before.VirtualHosts, 2)
+
+	req.ServiceList = []*corev1.Service{api}
+	after, err := getRouteConfigMain(t.Context(), req)
+	require.Nil(t, err)
+	require.Len(t, after.VirtualHosts, 1)
+	assert.Nil(t, after.ValidateAll())
+	var cors corsv3.CorsPolicy
+	require.Nil(t, after.VirtualHosts[0].TypedPerFilterConfig["envoy.filters.http.cors"].UnmarshalTo(&cors))
+	for _, matcher := range cors.AllowOriginStringMatch {
+		assert.NotContains(t, matcher.GetExact(), "portal")
+		assert.NotContains(t, matcher.GetSafeRegex().GetRegex(), "portal")
+	}
+	assert.NotContains(t, after.String(), getClusterNameFromService(portal))
+	assert.Contains(t, before.String(), getClusterNameFromService(portal))
+	require.Nil(t, before.VirtualHosts[0].TypedPerFilterConfig["envoy.filters.http.cors"].UnmarshalTo(&cors))
+	assert.NotEmpty(t, cors.AllowOriginStringMatch)
+
+	req.ServiceList = nil
+	empty, err := getRouteConfigMain(t.Context(), req)
+	require.Nil(t, err)
+	assert.Empty(t, empty.VirtualHosts)
+}

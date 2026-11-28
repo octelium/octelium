@@ -312,3 +312,50 @@ func TestGetClustersCircuitBreakers(t *testing.T) {
 		assertThresholds(clstr.CircuitBreakers.Thresholds[0], core.RoutingPriority_DEFAULT, maxRequestsDefault)
 	}
 }
+
+func TestIngressServiceRoutingIsolation(t *testing.T) {
+	for _, domain := range []string{"example.com", "other.example.com"} {
+		t.Run(domain, func(t *testing.T) {
+			services := []*corev1.Service{
+				newIngressService("app", "team-a"),
+				newIngressService("app", "team-b"),
+				newIngressService("default", "default"),
+			}
+			for _, svc := range services {
+				svc.Spec.IsTLS = true
+			}
+			clusters, err := GetClusters(domain, services)
+			require.Nil(t, err)
+			require.Len(t, clusters, len(services)+1)
+			byName := make(map[string]*clusterv3.Cluster)
+			for _, resource := range clusters {
+				cluster := resource.(*clusterv3.Cluster)
+				assert.NotContains(t, byName, cluster.Name)
+				byName[cluster.Name] = cluster
+			}
+
+			routes, err := getRouteConfigMain(t.Context(), &GetListenersReq{
+				Domain: domain, ServiceList: services,
+			})
+			require.Nil(t, err)
+			require.Len(t, routes.VirtualHosts, len(services))
+			for i, vh := range routes.VirtualHosts {
+				require.Len(t, vh.Routes, 1)
+				action := vh.Routes[0].GetRoute()
+				assert.Equal(t, getClusterNameFromService(services[i]), action.GetCluster())
+				cluster := byName[action.GetCluster()]
+				require.NotNil(t, cluster)
+				var tlsCtx tlsv3.UpstreamTlsContext
+				require.Nil(t, cluster.TransportSocket.GetTypedConfig().UnmarshalTo(&tlsCtx))
+				assert.Equal(t, vh.Domains[0], tlsCtx.Sni)
+				assert.Equal(t, vh.Domains[0], action.GetHostRewriteLiteral())
+				assert.Equal(t, getSvcFQDNs(services[i], domain), vh.Domains)
+				assert.Nil(t, cluster.ValidateAll())
+				assert.Nil(t, vh.ValidateAll())
+			}
+			assert.NotEqual(t, routes.VirtualHosts[0].Routes[0].GetRoute().GetCluster(),
+				routes.VirtualHosts[1].Routes[0].GetRoute().GetCluster())
+			assert.Nil(t, byName[healthCheckCluster].TransportSocket)
+		})
+	}
+}
