@@ -16,6 +16,7 @@ package apply
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 	"strings"
 	"testing"
@@ -26,7 +27,10 @@ import (
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 func TestGetResourceKinds(t *testing.T) {
@@ -308,6 +312,103 @@ func TestSupportedResourceKindsAreUsable(t *testing.T) {
 		for _, verb := range []string{"List", "Create", "Update", "Delete"} {
 			assert.True(t, client.MethodByName(verb+kind).IsValid(),
 				"the Cluster API has no %s%s method", verb, kind)
+		}
+	}
+}
+
+type clusterConfigMainServiceClient struct {
+	corev1.MainServiceClient
+	get    func(context.Context, *corev1.GetClusterConfigRequest) (*corev1.ClusterConfig, error)
+	update func(context.Context, *corev1.ClusterConfig) (*corev1.ClusterConfig, error)
+}
+
+func (c *clusterConfigMainServiceClient) GetClusterConfig(ctx context.Context, req *corev1.GetClusterConfigRequest, opts ...grpc.CallOption) (*corev1.ClusterConfig, error) {
+	return c.get(ctx, req)
+}
+
+func (c *clusterConfigMainServiceClient) UpdateClusterConfig(ctx context.Context, req *corev1.ClusterConfig, opts ...grpc.CallOption) (*corev1.ClusterConfig, error) {
+	return c.update(ctx, req)
+}
+
+func TestApplyClusterConfigRPCFailures(t *testing.T) {
+	previous := cmdArgs
+	t.Cleanup(func() { cmdArgs = previous })
+	cmdArgs.DryRun = false
+	for _, operation := range []string{"get", "update"} {
+		t.Run(operation, func(t *testing.T) {
+			ctx := t.Context()
+			current := &corev1.ClusterConfig{Spec: &corev1.ClusterConfig_Spec{}}
+			desired := &corev1.ClusterConfig{Spec: &corev1.ClusterConfig_Spec{
+				Ingress: &corev1.ClusterConfig_Spec_Ingress{UseForwardedForHeader: true, XffNumTrustedHops: 2},
+			}}
+			before := pbutils.Clone(desired)
+			wantErr := status.Error(codes.PermissionDenied, "configuration denied")
+			var calls []string
+			client := &clusterConfigMainServiceClient{
+				get: func(requestCtx context.Context, req *corev1.GetClusterConfigRequest) (*corev1.ClusterConfig, error) {
+					assert.Equal(t, ctx, requestCtx)
+					calls = append(calls, "get")
+					if operation == "get" {
+						return nil, wantErr
+					}
+					return current, nil
+				},
+				update: func(requestCtx context.Context, req *corev1.ClusterConfig) (*corev1.ClusterConfig, error) {
+					assert.Equal(t, ctx, requestCtx)
+					assert.Same(t, desired, req)
+					calls = append(calls, "update")
+					return nil, wantErr
+				},
+			}
+			err := applyClusterConfig(ctx, client, desired)
+			assert.ErrorIs(t, err, wantErr)
+			assert.True(t, pbutils.IsEqual(before, desired))
+			assert.Nil(t, current.Spec.Ingress)
+			if operation == "get" {
+				assert.Equal(t, []string{"get"}, calls)
+			} else {
+				assert.Equal(t, []string{"get", "update"}, calls)
+			}
+		})
+	}
+}
+
+func TestApplyClusterConfigSpecChangesAndMetadataRemoval(t *testing.T) {
+	previous := cmdArgs
+	t.Cleanup(func() { cmdArgs = previous })
+	for _, dryRun := range []bool{false, true} {
+		for _, operation := range []string{"spec", "remove-metadata"} {
+			t.Run(fmt.Sprintf("%s/dry-run=%t", operation, dryRun), func(t *testing.T) {
+				cmdArgs.DryRun = dryRun
+				current := &corev1.ClusterConfig{
+					Metadata: &metav1.Metadata{
+						Name: "default", Uid: "server-uid", ResourceVersion: "42",
+						Labels: map[string]string{"team": "platform"}, Annotations: map[string]string{"owner": "ops"},
+						Tags: []string{"production"}, Description: "old description",
+					},
+					Spec: &corev1.ClusterConfig_Spec{},
+				}
+				desired := pbutils.Clone(current).(*corev1.ClusterConfig)
+				if operation == "spec" {
+					desired.Spec.Ingress = &corev1.ClusterConfig_Spec_Ingress{UseForwardedForHeader: true}
+				} else {
+					desired.Metadata = &metav1.Metadata{Name: "default"}
+				}
+				currentBefore, desiredBefore := pbutils.Clone(current), pbutils.Clone(desired)
+				client := &fakeMainServiceClient{cc: current}
+				require.NoError(t, applyClusterConfig(t.Context(), client, desired))
+				assert.True(t, pbutils.IsEqual(currentBefore, current))
+				assert.True(t, pbutils.IsEqual(desiredBefore, desired))
+				if dryRun {
+					assert.Zero(t, client.updateCount)
+					assert.Same(t, current, client.cc)
+				} else {
+					assert.Equal(t, 1, client.updateCount)
+					assert.Same(t, desired, client.cc)
+					require.NoError(t, applyClusterConfig(t.Context(), client, desired))
+					assert.Equal(t, 1, client.updateCount)
+				}
+			})
 		}
 	}
 }
