@@ -200,3 +200,59 @@ func TestClientGRPCE2E(t *testing.T) {
 		})
 	}
 }
+
+func TestAuthInterceptorsUseRotatedCredentialsAndStopOnReadFailure(t *testing.T) {
+	for _, stream := range []bool{false, true} {
+		name := "unary"
+		if stream {
+			name = "stream"
+		}
+		t.Run(name, func(t *testing.T) {
+			filePath := filepath.Join(t.TempDir(), "access-token")
+			t.Setenv("OCTELIUM_ACCESS_TOKEN", "")
+			t.Setenv("OCTELIUM_ACCESS_TOKEN_FILE", filePath)
+			t.Setenv("OCTELIUM_AUTH_PROXY_SOCKET", "")
+			ctx := metadata.NewOutgoingContext(t.Context(), metadata.Pairs("request-id", "credential-rotation"))
+			unaryInterceptor := authmiddleware.UnaryClientInterceptor("example.com")
+			streamInterceptor := authmiddleware.StreamClientInterceptor("example.com")
+			var tokens []string
+			check := func(requestCtx context.Context) {
+				md, _ := metadata.FromOutgoingContext(requestCtx)
+				assert.Equal(t, []string{"credential-rotation"}, md.Get("request-id"))
+				values := md.Get("x-octelium-auth")
+				require.Len(t, values, 1)
+				tokens = append(tokens, values[0])
+			}
+			invoke := func() error {
+				if stream {
+					_, err := streamInterceptor(ctx, &grpc.StreamDesc{}, nil, "/test/Watch",
+						func(requestCtx context.Context, desc *grpc.StreamDesc, cc *grpc.ClientConn, method string, opts ...grpc.CallOption) (grpc.ClientStream, error) {
+							check(requestCtx)
+							return nil, nil
+						})
+					return err
+				}
+				return unaryInterceptor(ctx, "/test/Check", nil, nil, nil,
+					func(requestCtx context.Context, method string, req, reply any, cc *grpc.ClientConn, opts ...grpc.CallOption) error {
+						check(requestCtx)
+						return nil
+					})
+			}
+			require.NoError(t, os.WriteFile(filePath, []byte("first\n"), 0600))
+			require.NoError(t, invoke())
+			replacement := filePath + ".new"
+			require.NoError(t, os.WriteFile(replacement, []byte("second\r\n"), 0600))
+			require.NoError(t, os.Rename(replacement, filePath))
+			require.NoError(t, invoke())
+			require.NoError(t, os.Remove(filePath))
+			require.ErrorContains(t, invoke(), "Could not open the secret file")
+			assert.Equal(t, []string{"first", "second"}, tokens)
+			require.NoError(t, os.WriteFile(filePath, []byte("third\n"), 0600))
+			require.NoError(t, invoke())
+			assert.Equal(t, []string{"first", "second", "third"}, tokens)
+			md, _ := metadata.FromOutgoingContext(ctx)
+			assert.Empty(t, md.Get("x-octelium-auth"))
+			assert.Equal(t, []string{"credential-rotation"}, md.Get("request-id"))
+		})
+	}
+}

@@ -549,3 +549,105 @@ func TestDiffCoreResourcesE2E(t *testing.T) {
 		}
 	}
 }
+
+type pagedMainServiceClient struct {
+	corev1.MainServiceClient
+	list func(context.Context, *corev1.ListUserOptions) (*corev1.UserList, error)
+}
+
+func (c *pagedMainServiceClient) ListUser(ctx context.Context, req *corev1.ListUserOptions, opts ...grpc.CallOption) (*corev1.UserList, error) {
+	return c.list(ctx, req)
+}
+
+func TestDiffLoadsPastEmptyAndSystemOnlyPages(t *testing.T) {
+	var pages []uint32
+	client := &pagedMainServiceClient{list: func(ctx context.Context, opts *corev1.ListUserOptions) (*corev1.UserList, error) {
+		page := opts.GetCommon().GetPage()
+		pages = append(pages, page)
+		switch page {
+		case 0:
+			return &corev1.UserList{
+				Items:            []*corev1.User{{Kind: ucorev1.KindUser, Metadata: &metav1.Metadata{Name: "system", IsSystem: true}}},
+				ListResponseMeta: &metav1.ListResponseMeta{HasMore: true},
+			}, nil
+		case 1:
+			return &corev1.UserList{ListResponseMeta: &metav1.ListResponseMeta{HasMore: true}}, nil
+		case 2:
+			return &corev1.UserList{Items: []*corev1.User{
+				{Kind: ucorev1.KindUser, Metadata: &metav1.Metadata{Name: "retained", Uid: "retained-uid"}},
+				{Kind: ucorev1.KindUser, Metadata: &metav1.Metadata{Name: "obsolete", Uid: "obsolete-uid"}},
+			}}, nil
+		default:
+			t.Fatalf("unexpected page: %d", page)
+			return nil, nil
+		}
+	}}
+	desired := &corev1.User{Kind: ucorev1.KindUser, Metadata: &metav1.Metadata{Name: "retained"}}
+	c, err := NewDiffCtl(ucorev1.API, ucorev1.KindUser, client,
+		func() (umetav1.ResourceObjectI, error) { return &corev1.User{}, nil },
+		func() (protoreflect.ProtoMessage, error) { return &corev1.ListUserOptions{}, nil },
+		[]umetav1.ResourceObjectI{desired}, true, false)
+	require.NoError(t, err)
+	require.NoError(t, c.Load(t.Context()))
+	assert.Equal(t, []uint32{0, 1, 2}, pages)
+	require.Len(t, c.currentItems, 2)
+	assert.Empty(t, c.createItems)
+	assert.Empty(t, c.updateItems)
+	require.Len(t, c.deleteItems, 1)
+	assert.Equal(t, "obsolete-uid", c.deleteItems[0].GetMetadata().Uid)
+	assert.Empty(t, desired.Metadata.Uid)
+}
+
+func TestDiffCoreResourcesFailureDoesNotPrune(t *testing.T) {
+	for _, failingMethod := range []string{"ListService", "CreateNamespace", "UpdateService"} {
+		t.Run(failingMethod, func(t *testing.T) {
+			var mu sync.Mutex
+			var events []string
+			lis := bufconn.Listen(1 << 20)
+			srv := grpc.NewServer(grpc.UnaryInterceptor(func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+				method := info.FullMethod[strings.LastIndex(info.FullMethod, "/")+1:]
+				mu.Lock()
+				events = append(events, method)
+				mu.Unlock()
+				if method == failingMethod {
+					return nil, status.Error(codes.PermissionDenied, "apply denied")
+				}
+				switch method {
+				case "ListNamespace":
+					return &corev1.NamespaceList{Items: []*corev1.Namespace{
+						{Kind: ucorev1.KindNamespace, Metadata: &metav1.Metadata{Name: "obsolete", Uid: "obsolete-ns"}},
+					}}, nil
+				case "ListService":
+					return &corev1.ServiceList{Items: []*corev1.Service{
+						{Kind: ucorev1.KindService, Metadata: &metav1.Metadata{Name: "api.default"}, Spec: &corev1.Service_Spec{Port: 80}},
+						{Kind: ucorev1.KindService, Metadata: &metav1.Metadata{Name: "obsolete.default", Uid: "obsolete-svc"}},
+					}}, nil
+				case "CreateNamespace":
+					return req.(*corev1.Namespace), nil
+				default:
+					return handler(ctx, req)
+				}
+			}))
+			corev1.RegisterMainServiceServer(srv, &corev1.UnimplementedMainServiceServer{})
+			go srv.Serve(lis)
+			t.Cleanup(srv.Stop)
+			conn, err := grpc.NewClient("passthrough:///bufconn", grpc.WithTransportCredentials(insecure.NewCredentials()),
+				grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) { return lis.DialContext(ctx) }))
+			require.NoError(t, err)
+			t.Cleanup(func() { conn.Close() })
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			ret, err := DiffCoreResources(ctx, []string{ucorev1.KindNamespace, ucorev1.KindService}, conn,
+				[]umetav1.ResourceObjectI{
+					&corev1.Namespace{Kind: ucorev1.KindNamespace, Metadata: &metav1.Metadata{Name: "new"}},
+					&corev1.Service{Kind: ucorev1.KindService, Metadata: &metav1.Metadata{Name: "api"}, Spec: &corev1.Service_Spec{Port: 443}},
+				}, true, false)
+			assert.Equal(t, codes.PermissionDenied, status.Code(err))
+			assert.Nil(t, ret)
+			want := []string{"ListNamespace", "ListService", "CreateNamespace", "UpdateService"}
+			mu.Lock()
+			defer mu.Unlock()
+			assert.Equal(t, want[:slices.Index(want, failingMethod)+1], events)
+		})
+	}
+}
