@@ -19,6 +19,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -421,5 +422,150 @@ func TestCreateRequiresStableIdentity(t *testing.T) {
 				return &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "foreign"}}, nil
 			})
 		require.ErrorContains(t, err, "identity differs")
+	}
+}
+
+func TestRetryRequestContextsAreReleasedBetweenAttempts(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	var requests []context.Context
+	err := Retry(ctx, wait.Backoff{Steps: 3}, func(requestCtx context.Context) error {
+		for _, previous := range requests {
+			assert.ErrorIs(t, previous.Err(), context.Canceled)
+		}
+		requestDeadline, ok := requestCtx.Deadline()
+		require.True(t, ok)
+		assert.True(t, requestDeadline.Before(deadline))
+		assert.NoError(t, requestCtx.Err())
+		requests = append(requests, requestCtx)
+		if len(requests) < 3 {
+			return io.ErrUnexpectedEOF
+		}
+		return nil
+	})
+	require.NoError(t, err)
+	require.Len(t, requests, 3)
+	for _, requestCtx := range requests {
+		assert.ErrorIs(t, requestCtx.Err(), context.Canceled)
+	}
+	assert.NoError(t, ctx.Err())
+}
+
+func TestRetryPreservesParentDeadline(t *testing.T) {
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	deadline, _ := ctx.Deadline()
+	err := Retry(ctx, wait.Backoff{Steps: 1}, func(requestCtx context.Context) error {
+		requestDeadline, ok := requestCtx.Deadline()
+		require.True(t, ok)
+		assert.Equal(t, deadline, requestDeadline)
+		return nil
+	})
+	require.NoError(t, err)
+}
+
+func TestRetryNonpositiveStepsStillAttemptOnce(t *testing.T) {
+	for _, steps := range []int{-1, 0} {
+		t.Run(fmt.Sprintf("steps=%d", steps), func(t *testing.T) {
+			calls := 0
+			err := Retry(t.Context(), wait.Backoff{Steps: steps}, func(context.Context) error {
+				calls++
+				return io.ErrUnexpectedEOF
+			})
+			assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+			assert.Equal(t, 1, calls)
+		})
+	}
+}
+
+func TestWaitDoesNotAcceptReadyWithAnError(t *testing.T) {
+	var requests []context.Context
+	err := Wait(t.Context(), time.Millisecond, time.Second, func(ctx context.Context) (bool, error) {
+		for _, previous := range requests {
+			assert.ErrorIs(t, previous.Err(), context.Canceled)
+		}
+		requests = append(requests, ctx)
+		if len(requests) == 1 {
+			return true, k8serr.NewConflict(schema.GroupResource{Resource: "jobs"}, "bootstrap", io.EOF)
+		}
+		return true, nil
+	})
+	require.NoError(t, err)
+	require.Len(t, requests, 2)
+	assert.ErrorIs(t, requests[1].Err(), context.Canceled)
+}
+
+func TestWaitInvalidTimingDoesNotCallCheck(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		interval time.Duration
+		timeout  time.Duration
+	}{
+		{"zero-interval", 0, time.Second},
+		{"negative-interval", -time.Millisecond, time.Second},
+		{"zero-timeout", time.Millisecond, 0},
+		{"negative-timeout", time.Millisecond, -time.Second},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			calls := 0
+			err := Wait(t.Context(), tc.interval, tc.timeout, func(context.Context) (bool, error) {
+				calls++
+				return true, nil
+			})
+			require.ErrorContains(t, err, "must be positive")
+			assert.Zero(t, calls)
+		})
+	}
+}
+
+func TestDeleteConflictReadbackDoesNotDeleteReplacement(t *testing.T) {
+	original := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+		Name: "bootstrap", Namespace: "octelium", UID: "original", ResourceVersion: "7",
+	}}
+	replacement := original.DeepCopy()
+	replacement.UID = "replacement"
+	replacement.DeletionTimestamp = new(metav1.Now())
+	var trace []string
+	err := Delete(t.Context(), original, func(context.Context) (*corev1.Secret, error) {
+		trace = append(trace, "get")
+		return replacement, nil
+	}, func(_ context.Context, opts metav1.DeleteOptions) error {
+		trace = append(trace, "delete")
+		require.NotNil(t, opts.Preconditions)
+		assert.Equal(t, original.UID, *opts.Preconditions.UID)
+		assert.Equal(t, original.ResourceVersion, *opts.Preconditions.ResourceVersion)
+		return k8serr.NewConflict(schema.GroupResource{Resource: "secrets"}, original.Name, io.EOF)
+	})
+	require.ErrorContains(t, err, "resource was replaced")
+	assert.Equal(t, []string{"delete", "get"}, trace)
+}
+
+func TestCreateRejectsResourceFromAnotherNamespace(t *testing.T) {
+	for _, readback := range []bool{false, true} {
+		t.Run(fmt.Sprintf("readback=%t", readback), func(t *testing.T) {
+			original := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "bootstrap", Namespace: "octelium"}}
+			foreign := original.DeepCopy()
+			foreign.Namespace = "other"
+			var trace []string
+			_, err := Create(t.Context(), original, func(context.Context) (*corev1.Secret, error) {
+				trace = append(trace, "create")
+				if readback {
+					return nil, io.ErrUnexpectedEOF
+				}
+				return foreign, nil
+			}, func(context.Context) (*corev1.Secret, error) {
+				trace = append(trace, "get")
+				return foreign, nil
+			})
+			require.ErrorContains(t, err, "identity differs")
+			if readback {
+				assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
+				assert.Equal(t, []string{"create", "get"}, trace)
+			} else {
+				assert.Equal(t, []string{"create"}, trace)
+			}
+			assert.Equal(t, "octelium", original.Namespace)
+		})
 	}
 }
