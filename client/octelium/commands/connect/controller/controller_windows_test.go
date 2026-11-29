@@ -474,3 +474,70 @@ func TestWindowsGatewayEndpointHostRoutes(t *testing.T) {
 func TestWindowsGatewayAddrRoutableLoopback(t *testing.T) {
 	assert.True(t, isGatewayAddrRoutable(netip.MustParseAddr("127.0.0.1")))
 }
+
+func TestWindowsWireGuardReconfigurationKeepsIndependentSnapshots(t *testing.T) {
+	for _, mode := range testControllerIPModes {
+		t.Run(mode.name, func(t *testing.T) {
+			c := newTestPlatformController(t, mode.mode)
+			c.checkGatewayRoute = func(netip.Addr) bool { return true }
+			otherKey, err := wgtypes.GeneratePrivateKey()
+			require.NoError(t, err)
+			c.c.Connection.Gateways = []*userv1.Gateway{
+				{
+					Id: "retained", Addresses: []string{"192.0.2.1"}, CIDRs: []string{"100.64.1.0/24", "fd00:1::/64"},
+					Wireguard: &userv1.Gateway_WireGuard{PublicKey: c.wgPrivateKey.PublicKey().String(), Port: 51820},
+				},
+				{
+					Id: "removed", Addresses: []string{"192.0.2.2"}, CIDRs: []string{"100.64.2.0/24", "fd00:2::/64"},
+					Wireguard: &userv1.Gateway_WireGuard{PublicKey: otherKey.PublicKey().String(), Port: 51821},
+				},
+			}
+			first, err := c.getWgConf()
+			require.NoError(t, err)
+			c.c.Connection.Gateways = c.c.Connection.Gateways[:1]
+			c.c.Connection.Gateways[0].Addresses[0] = "198.51.100.1"
+			c.c.Connection.Gateways[0].CIDRs = []string{"100.64.3.0/24", "fd00:3::/64"}
+			c.c.Connection.Addresses[0].V4 = "100.64.0.9/32"
+			c.c.Connection.Addresses[0].V6 = "fd00::9/128"
+			c.c.Connection.Dns.Servers = []string{"100.64.0.54", "fd00::54"}
+			second, err := c.getWgConf()
+			require.NoError(t, err)
+			require.Len(t, first.Peers, 2)
+			require.Len(t, second.Peers, 1)
+			assert.Equal(t, "192.0.2.1", first.Peers[0].Endpoint.Host)
+			assert.Equal(t, "192.0.2.2", first.Peers[1].Endpoint.Host)
+			assert.Equal(t, "198.51.100.1", second.Peers[0].Endpoint.Host)
+			assert.Equal(t, first.Peers[0].PublicKey, second.Peers[0].PublicKey)
+			var oldAllowed, newAllowed, oldAddrs, newAddrs []netip.Prefix
+			var oldDNS, newDNS []netip.Addr
+			if mode.v4 {
+				oldAllowed = append(oldAllowed, netip.MustParsePrefix("100.64.1.0/24"))
+				newAllowed = append(newAllowed, netip.MustParsePrefix("100.64.3.0/24"))
+				oldAddrs = append(oldAddrs, netip.MustParsePrefix("100.64.0.2/32"))
+				newAddrs = append(newAddrs, netip.MustParsePrefix("100.64.0.9/32"))
+				oldDNS = append(oldDNS, netip.MustParseAddr("100.64.0.53"))
+				newDNS = append(newDNS, netip.MustParseAddr("100.64.0.54"))
+			}
+			if mode.v6 {
+				oldAllowed = append(oldAllowed, netip.MustParsePrefix("fd00:1::/64"))
+				newAllowed = append(newAllowed, netip.MustParsePrefix("fd00:3::/64"))
+				oldAddrs = append(oldAddrs, netip.MustParsePrefix("fd00::2/128"))
+				newAddrs = append(newAddrs, netip.MustParsePrefix("fd00::9/128"))
+				oldDNS = append(oldDNS, netip.MustParseAddr("fd00::53"))
+				newDNS = append(newDNS, netip.MustParseAddr("fd00::54"))
+			}
+			assert.Equal(t, oldAllowed, first.Peers[0].AllowedIPs)
+			assert.Equal(t, newAllowed, second.Peers[0].AllowedIPs)
+			assert.Equal(t, oldAddrs, first.Interface.Addresses)
+			assert.Equal(t, newAddrs, second.Interface.Addresses)
+			assert.Equal(t, oldDNS, first.Interface.DNS)
+			assert.Equal(t, newDNS, second.Interface.DNS)
+			c.c.Connection.Gateways = nil
+			empty, err := c.getWgConf()
+			require.NoError(t, err)
+			assert.Empty(t, empty.Peers)
+			assert.Len(t, first.Peers, 2)
+			assert.Len(t, second.Peers, 1)
+		})
+	}
+}

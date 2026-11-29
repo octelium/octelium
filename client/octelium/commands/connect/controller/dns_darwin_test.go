@@ -23,8 +23,11 @@ import (
 	"github.com/asaskevich/govalidator"
 	pbconfig "github.com/octelium/octelium/apis/client/cliconfigv1"
 	"github.com/octelium/octelium/apis/main/userv1"
+	"github.com/octelium/octelium/client/common/db"
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestParseNetworkSetupValues(t *testing.T) {
@@ -325,4 +328,124 @@ func TestDarwinNetworkSetupPartialReadCanBeRetried(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Len(t, cfg.Services, 2)
 	assert.Equal(t, []string{"192.0.2.53"}, getNetworkSetupService(cfg, "Wi-Fi").DnsServers)
+}
+
+func TestDarwinReconcileDNSRestoresOwnedService(t *testing.T) {
+	commands := newTestOSCommands(t, map[string]string{
+		"scutil": "/bin/cat > \"$OCTELIUM_TEST_COMMAND_LOG.stdin\"",
+		"networksetup": `case "$1" in
+-getdnsservers) printf '100.64.0.53\nfd00::53\n' ;;
+-getsearchdomains) printf 'local.example.com\ncorp.example\n' ;;
+esac`,
+	})
+	cfg := &pbconfig.ConnectionCleanup_DNS_MacOS{
+		ScutilKey: "State:/Network/Service/octelium-example-com/DNS",
+		Services: []*pbconfig.ConnectionCleanup_DNS_MacOS_Service{{
+			Name: "USB 10/100 LAN", DnsServers: []string{"192.0.2.53", "2001:db8::53"},
+			DnsDomains: []string{"corp.example"}, InstalledDNSServers: []string{"100.64.0.53", "fd00::53"},
+			InstalledDNSDomains: []string{"local.example.com", "corp.example"},
+		}},
+	}
+	before := proto.Clone(cfg)
+	require.NoError(t, reconcileMacOSDNS(cfg))
+	assert.Equal(t, [][]string{
+		{"scutil"},
+		{"networksetup", "-getdnsservers", "USB 10/100 LAN"},
+		{"networksetup", "-getsearchdomains", "USB 10/100 LAN"},
+		{"networksetup", "-setdnsservers", "USB 10/100 LAN", "192.0.2.53", "2001:db8::53"},
+		{"networksetup", "-setsearchdomains", "USB 10/100 LAN", "corp.example"},
+	}, commands.calls(t))
+	input, err := os.ReadFile(commands.log + ".stdin")
+	require.NoError(t, err)
+	assert.Equal(t, "open\nremove "+cfg.ScutilKey+"\nquit\n", string(input))
+	assert.True(t, proto.Equal(before, cfg))
+}
+
+func TestDarwinReconcileDNSPreservesExternallyReplacedSettings(t *testing.T) {
+	commands := newTestOSCommands(t, map[string]string{
+		"networksetup": `case "$1" in
+-getdnsservers) printf '9.9.9.9\n' ;;
+-getsearchdomains) printf 'new.corp.example\n' ;;
+esac`,
+	})
+	cfg := &pbconfig.ConnectionCleanup_DNS_MacOS{
+		Services: []*pbconfig.ConnectionCleanup_DNS_MacOS_Service{{
+			Name: "Wi-Fi", DnsServers: []string{networkSetupEmpty}, DnsDomains: []string{networkSetupEmpty},
+			InstalledDNSServers: []string{"100.64.0.53"}, InstalledDNSDomains: []string{"local.example.com"},
+		}},
+	}
+	require.NoError(t, reconcileMacOSDNS(cfg))
+	assert.Equal(t, [][]string{
+		{"networksetup", "-getdnsservers", "Wi-Fi"},
+		{"networksetup", "-getsearchdomains", "Wi-Fi"},
+	}, commands.calls(t))
+}
+
+func TestDarwinReconcileDNSContinuesAfterServiceFailure(t *testing.T) {
+	for _, operation := range []string{"-getdnsservers", "-setdnsservers", "-setsearchdomains"} {
+		t.Run(operation, func(t *testing.T) {
+			t.Setenv("OCTELIUM_TEST_FAILED_DNS_OPERATION", operation)
+			commands := newTestOSCommands(t, map[string]string{
+				"scutil": "/bin/cat > /dev/null; exit 9",
+				"networksetup": `if [ "$1" = "$OCTELIUM_TEST_FAILED_DNS_OPERATION" ] && [ "$2" = Wi-Fi ]; then
+printf 'Wi-Fi unavailable' >&2
+exit 7
+fi
+case "$1" in
+-getdnsservers) printf '100.64.0.53\n' ;;
+-getsearchdomains) printf 'local.example.com\n' ;;
+esac`,
+			})
+			cfg := &pbconfig.ConnectionCleanup_DNS_MacOS{ScutilKey: "State:/Network/Service/octelium-example-com/DNS"}
+			for _, name := range []string{"Wi-Fi", "Ethernet"} {
+				cfg.Services = append(cfg.Services, &pbconfig.ConnectionCleanup_DNS_MacOS_Service{
+					Name: name, DnsServers: []string{networkSetupEmpty}, DnsDomains: []string{networkSetupEmpty},
+					InstalledDNSServers: []string{"100.64.0.53"}, InstalledDNSDomains: []string{"local.example.com"},
+				})
+			}
+			err := reconcileMacOSDNS(cfg)
+			require.Error(t, err)
+			assert.Contains(t, err.Error(), "exit status 9")
+			assert.Contains(t, err.Error(), "Wi-Fi unavailable")
+			calls := commands.calls(t)
+			require.GreaterOrEqual(t, len(calls), 6)
+			assert.Equal(t, [][]string{
+				{"networksetup", "-getdnsservers", "Ethernet"},
+				{"networksetup", "-getsearchdomains", "Ethernet"},
+				{"networksetup", "-setdnsservers", "Ethernet", networkSetupEmpty},
+				{"networksetup", "-setsearchdomains", "Ethernet", networkSetupEmpty},
+			}, calls[len(calls)-4:])
+		})
+	}
+}
+
+func TestDarwinSearchOnlyDNSCleanupJournal(t *testing.T) {
+	newTestOSCommands(t, map[string]string{
+		"scutil": "/bin/cat > /dev/null", "networksetup": testDarwinNetworkSetup,
+	})
+	c := newTestPlatformController(t, userv1.ConnectionState_BOTH)
+	dbC, err := db.Open("memory")
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, dbC.Close()) })
+	c.dbC = dbC
+	c.cleanupStore = &cleanupStore{dbC: dbC}
+	c.prepareCleanup()
+	require.NotNil(t, c.cleanup)
+	require.NoError(t, c.doSetDNSScutil())
+	require.NoError(t, c.doSetDNSSearchDomains())
+	for range 2 {
+		cleanup, err := dbC.GetConnectionCleanup("example.com")
+		require.NoError(t, err)
+		cfg := cleanup.GetDns().GetMacos()
+		require.NotNil(t, cfg)
+		assert.Equal(t, c.getScutilServiceKey(), cfg.ScutilKey)
+		require.Len(t, cfg.Services, 2)
+		for _, svc := range cfg.Services {
+			assert.Equal(t, []string{"192.0.2.53"}, svc.DnsServers)
+			assert.Equal(t, svc.DnsServers, svc.InstalledDNSServers)
+			assert.Equal(t, []string{"corp.example"}, svc.DnsDomains)
+			assert.Equal(t, []string{"local.example.com", "corp.example"}, svc.InstalledDNSDomains)
+		}
+		require.NoError(t, c.doSetDNSSearchDomains())
+	}
 }
