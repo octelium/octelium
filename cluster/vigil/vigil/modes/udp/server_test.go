@@ -20,6 +20,7 @@ import (
 	"bytes"
 	"fmt"
 	"net"
+	"net/netip"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -217,9 +218,9 @@ func TestPacketServiceUnavailable(t *testing.T) {
 	vc, err := vcache.NewCache(t.Context())
 	require.Nil(t, err)
 	srv := &Server{vCache: vc}
-	assert.NotNil(t, srv.handlePacket(t.Context(), nil, 0, &net.UDPAddr{}))
+	assert.NotNil(t, srv.handlePacket(t.Context(), nil, netip.AddrPort{}))
 	vc.SetService(&corev1.Service{Spec: &corev1.Service_Spec{IsDisabled: true}})
-	assert.Nil(t, srv.handlePacket(t.Context(), []byte("disabled"), 8, &net.UDPAddr{}))
+	assert.Nil(t, srv.handlePacket(t.Context(), []byte("disabled"), netip.AddrPort{}))
 }
 
 func findSumDataPointByState(t *testing.T, rm *metricdata.ResourceMetrics, name, state string) (metricdata.DataPoint[int64], bool) {
@@ -560,7 +561,7 @@ func TestUDPLargeDatagrams(t *testing.T) {
 						}
 						exchange(request, reply)
 						srv.dctxMap.mu.Lock()
-						dctx := srv.dctxMap.dctxMap[client.LocalAddr().String()]
+						dctx := srv.dctxMap.dctxMap[netip.MustParseAddrPort(client.LocalAddr().String())]
 						srv.dctxMap.mu.Unlock()
 						require.NotNil(t, dctx)
 						exchange([]byte("small request"), []byte("small reply"))
@@ -596,7 +597,7 @@ func TestUDPOversizedIPv6ReplyIsDropped(t *testing.T) {
 	require.Nil(t, err)
 	require.Equal(t, request, buf[:n])
 	srv.dctxMap.mu.Lock()
-	dctx := srv.dctxMap.dctxMap[client.LocalAddr().String()]
+	dctx := srv.dctxMap.dctxMap[netip.MustParseAddrPort(client.LocalAddr().String())]
 	srv.dctxMap.mu.Unlock()
 	require.NotNil(t, dctx)
 	_, err = upstream.WriteToUDP(utilrand.GetRandomBytesMust(65527), source)
@@ -870,7 +871,7 @@ func TestUDPEmptyDatagramSequences(t *testing.T) {
 			for i, message := range messages {
 				peer := exchangeUDPTestDatagram(t, client, upstream, message.request, message.reply)
 				srv.dctxMap.mu.Lock()
-				active := srv.dctxMap.dctxMap[client.LocalAddr().String()]
+				active := srv.dctxMap.dctxMap[netip.MustParseAddrPort(client.LocalAddr().String())]
 				srv.dctxMap.mu.Unlock()
 				require.NotNil(t, active)
 				if current == nil {
@@ -996,7 +997,7 @@ func TestUDPEmptyDatagramsConcurrentClients(t *testing.T) {
 						}
 					}
 					srv.dctxMap.mu.Lock()
-					current := srv.dctxMap.dctxMap[client.LocalAddr().String()]
+					current := srv.dctxMap.dctxMap[netip.MustParseAddrPort(client.LocalAddr().String())]
 					srv.dctxMap.mu.Unlock()
 					results <- current
 				})
@@ -1032,7 +1033,7 @@ func TestUDPEmptyDatagramWriteFailures(t *testing.T) {
 			defer client.Close()
 			source := exchangeUDPTestDatagram(t, client, upstream, []byte("request"), []byte("reply"))
 			srv.dctxMap.mu.Lock()
-			current := srv.dctxMap.dctxMap[client.LocalAddr().String()]
+			current := srv.dctxMap.dctxMap[netip.MustParseAddrPort(client.LocalAddr().String())]
 			srv.dctxMap.mu.Unlock()
 			require.NotNil(t, current)
 			require.Eventually(t, func() bool {
@@ -1040,7 +1041,7 @@ func TestUDPEmptyDatagramWriteFailures(t *testing.T) {
 			}, time.Second, time.Millisecond)
 			if direction == "Request" {
 				require.Nil(t, current.connUpstream.SetWriteDeadline(time.Now().Add(-time.Second)))
-				err := srv.handlePacket(t.Context(), nil, 0, client.LocalAddr().(*net.UDPAddr))
+				err := srv.handlePacket(t.Context(), nil, netip.MustParseAddrPort(client.LocalAddr().String()))
 				var netErr net.Error
 				require.ErrorAs(t, err, &netErr)
 				assert.True(t, netErr.Timeout())
@@ -1054,7 +1055,7 @@ func TestUDPEmptyDatagramWriteFailures(t *testing.T) {
 				require.Eventually(t, func() bool {
 					srv.dctxMap.mu.Lock()
 					defer srv.dctxMap.mu.Unlock()
-					return srv.dctxMap.dctxMap[client.LocalAddr().String()] == nil
+					return srv.dctxMap.dctxMap[netip.MustParseAddrPort(client.LocalAddr().String())] == nil
 				}, time.Second, time.Millisecond)
 				assert.Equal(t, int64(1), current.packetsToClient.Load())
 				assert.Equal(t, int64(len("reply")), current.bytesToClient.Load())
@@ -1062,7 +1063,7 @@ func TestUDPEmptyDatagramWriteFailures(t *testing.T) {
 			}
 			exchangeUDPTestDatagram(t, client, upstream, nil, nil)
 			srv.dctxMap.mu.Lock()
-			active := srv.dctxMap.dctxMap[client.LocalAddr().String()]
+			active := srv.dctxMap.dctxMap[netip.MustParseAddrPort(client.LocalAddr().String())]
 			srv.dctxMap.mu.Unlock()
 			require.NotNil(t, active)
 			if direction == "Request" {
@@ -1127,11 +1128,12 @@ func TestUDPEmptyDatagramAuthorization(t *testing.T) {
 			svc, err = srv.octeliumC.CoreC().UpdateService(t.Context(), svc)
 			require.Nil(t, err)
 			srv.vCache.SetService(svc)
-			require.Nil(t, srv.handlePacket(t.Context(), nil, 0, client.LocalAddr().(*net.UDPAddr)))
-			srv.dctxMap.mu.Lock()
-			count := len(srv.dctxMap.dctxMap)
-			srv.dctxMap.mu.Unlock()
-			assert.Zero(t, count)
+			require.Nil(t, srv.handlePacket(t.Context(), nil, netip.MustParseAddrPort(client.LocalAddr().String())))
+			require.Eventually(t, func() bool {
+				srv.dctxMap.mu.Lock()
+				defer srv.dctxMap.mu.Unlock()
+				return len(srv.dctxMap.dctxMap) == 0
+			}, time.Second, time.Millisecond)
 			require.Nil(t, upstream.SetReadDeadline(time.Now().Add(30*time.Millisecond)))
 			_, _, err = upstream.ReadFromUDP(make([]byte, 65535))
 			var netErr net.Error
@@ -1160,7 +1162,7 @@ func TestUDPDatagramsReusedClientAddress(t *testing.T) {
 			source := exchangeUDPTestDatagram(t, client, upstream, []byte("request"), []byte("reply"))
 			local := client.LocalAddr().(*net.UDPAddr)
 			srv.dctxMap.mu.Lock()
-			current := srv.dctxMap.dctxMap[local.String()]
+			current := srv.dctxMap.dctxMap[netip.MustParseAddrPort(local.String())]
 			srv.dctxMap.mu.Unlock()
 			require.NotNil(t, current)
 			require.Nil(t, client.Close())
@@ -1189,7 +1191,7 @@ func TestUDPDatagramsReusedClientAddress(t *testing.T) {
 				sent += int64(len(message.reply))
 			}
 			srv.dctxMap.mu.Lock()
-			active := srv.dctxMap.dctxMap[local.String()]
+			active := srv.dctxMap.dctxMap[netip.MustParseAddrPort(local.String())]
 			srv.dctxMap.mu.Unlock()
 			assert.Same(t, current, active)
 			require.Eventually(t, func() bool {

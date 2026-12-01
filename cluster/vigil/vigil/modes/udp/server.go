@@ -17,9 +17,9 @@
 package udp
 
 import (
-	"bytes"
 	"context"
 	"net"
+	"net/netip"
 	"sync"
 	"syscall"
 	"time"
@@ -47,7 +47,17 @@ import (
 
 const udpReadBufferSize = 64 * 1024
 
+const (
+	udpMaxPendingDatagrams = 64
+	udpMaxPendingBytes     = 256 * 1024
+)
+
 var udpConnTrackTimeout = 30 * time.Second
+
+var (
+	udpAuthorizationRefresh = 10 * time.Second
+	udpAuthorizationTimeout = 30 * time.Second
+)
 
 type Server struct {
 	octovigilC *octovigilc.Client
@@ -72,7 +82,7 @@ type Server struct {
 
 	dctxMap struct {
 		mu      sync.Mutex
-		dctxMap map[string]*dctx
+		dctxMap map[netip.AddrPort]*dctx
 	}
 	svcRef *metav1.ObjectReference
 
@@ -101,7 +111,7 @@ func New(ctx context.Context, opts *modes.Opts) (*Server, error) {
 		return nil, err
 	}
 
-	ret.dctxMap.dctxMap = make(map[string]*dctx)
+	ret.dctxMap.dctxMap = make(map[netip.AddrPort]*dctx)
 
 	return ret, nil
 }
@@ -165,10 +175,32 @@ func (s *Server) closeDctx(dctx *dctx) {
 	s.metricsStore.AddPacketsTransferred(
 		dctx.packetsToClient.Load(), dctx.packetsFromClient.Load())
 
-	s.dctxMap.mu.Lock()
-	delete(s.dctxMap.dctxMap, dctx.addr.String())
-	s.dctxMap.mu.Unlock()
+	s.removeDctx(dctx)
+}
+
+func (s *Server) removeDctx(dctx *dctx) {
 	dctx.close()
+
+	s.dctxMap.mu.Lock()
+	if s.dctxMap.dctxMap[dctx.key] == dctx {
+		delete(s.dctxMap.dctxMap, dctx.key)
+	}
+	s.dctxMap.mu.Unlock()
+}
+
+func (s *Server) getDctx(addr netip.AddrPort) *dctx {
+	key := netip.AddrPortFrom(addr.Addr().Unmap(), addr.Port())
+
+	s.dctxMap.mu.Lock()
+	defer s.dctxMap.mu.Unlock()
+
+	ret, ok := s.dctxMap.dctxMap[key]
+	if !ok {
+		ret = newDctx(key, net.UDPAddrFromAddrPort(addr))
+		s.dctxMap.dctxMap[key] = ret
+	}
+
+	return ret
 }
 
 func (s *Server) replyLoop(dctx *dctx) {
@@ -180,21 +212,6 @@ func (s *Server) replyLoop(dctx *dctx) {
 	defer s.metricsStore.AtRequestEnd(dctx.createdAt, metric.WithAttributes(attribute.String("state", "ALLOWED")))
 	defer s.metricsStore.AtSessionEnd(dctx.createdAt,
 		metric.WithAttributes(attribute.String("state", "ALLOWED")))
-
-	logE := logentry.InitializeLogEntry(&logentry.InitializeLogEntryOpts{
-		StartTime:       dctx.createdAt,
-		IsAuthenticated: true,
-		IsAuthorized:    true,
-		ReqCtx:          dctx.i,
-		ConnectionID:    dctx.id,
-		Network:         dctx.network,
-	})
-	logE.Entry.Info.Type = &corev1.AccessLog_Entry_Info_Udp{
-		Udp: &corev1.AccessLog_Entry_Info_UDP{
-			Type: corev1.AccessLog_Entry_Info_UDP_START,
-		},
-	}
-	otelutils.EmitAccessLog(logE)
 
 	readBuf := make([]byte, udpReadBufferSize)
 	for {
@@ -226,22 +243,18 @@ func (s *Server) doRun(ctx context.Context) {
 				continue
 			}
 
-			go func(buf []byte, length int, source *net.UDPAddr) {
-				defer modes.Recover()
-
-				if err := s.handlePacket(ctx, buf, length, source); err != nil {
-					zap.L().Warn("Could not handle packet", zap.Error(err))
-				}
-			}(bytes.Clone(readBuf[:n]), n, addr)
+			if err := s.handlePacket(ctx, readBuf[:n], addr); err != nil {
+				zap.L().Warn("Could not handle packet", zap.Error(err))
+			}
 		}
 	}
 }
 
-func readUDPDatagram(conn *net.UDPConn, buf []byte) (int, *net.UDPAddr, error) {
+func readUDPDatagram(conn *net.UDPConn, buf []byte) (int, netip.AddrPort, error) {
 	for {
-		n, _, flags, addr, err := conn.ReadMsgUDP(buf, nil)
+		n, _, flags, addr, err := conn.ReadMsgUDPAddrPort(buf, nil)
 		if err != nil {
-			return 0, nil, err
+			return 0, netip.AddrPort{}, err
 		}
 		if flags&syscall.MSG_TRUNC == 0 {
 			return n, addr, nil
@@ -249,7 +262,9 @@ func readUDPDatagram(conn *net.UDPConn, buf []byte) (int, *net.UDPAddr, error) {
 	}
 }
 
-func (s *Server) handlePacket(ctx context.Context, buf []byte, n int, addr *net.UDPAddr) error {
+func (s *Server) handlePacket(ctx context.Context, buf []byte, addr netip.AddrPort) error {
+	defer modes.Recover()
+
 	svc := s.vCache.GetServiceReadOnly()
 	if svc == nil {
 		zap.L().Warn("Could not get the Service from cache")
@@ -260,97 +275,18 @@ func (s *Server) handlePacket(ctx context.Context, buf []byte, n int, addr *net.
 		return nil
 	}
 
-	req := &coctovigilv1.DownstreamRequest{
-		Source: &coctovigilv1.DownstreamRequest_Source{
-			Address: addr.IP.String(),
-			Port:    int32(addr.Port),
-		},
+	dctx := s.getDctx(addr)
+
+	connUpstream, doAuthorize := dctx.route(buf, svc, time.Now())
+	if doAuthorize {
+		go s.authorize(ctx, dctx)
 	}
 
-	zap.L().Debug("Authenticating downstream", zap.Any("req", req))
-
-	startTime := time.Now()
-
-	authResp, err := s.octovigilC.AuthenticateAndAuthorize(ctx, &octovigilc.AuthenticateAndAuthorizeRequest{
-		Request: req,
-		Service: svc,
-	})
-	if err != nil {
-		s.metricsStore.AtRequestStart()
-		s.metricsStore.AtRequestEnd(startTime, metric.WithAttributes(attribute.String("state", "DENIED")))
-		return err
-	}
-
-	if !authResp.IsAuthenticated {
-		s.metricsStore.AtRequestStart()
-		s.metricsStore.AtRequestEnd(startTime, metric.WithAttributes(attribute.String("state", "DENIED")))
+	if connUpstream == nil {
 		return nil
 	}
 
-	logE := logentry.InitializeLogEntry(&logentry.InitializeLogEntryOpts{
-		StartTime:       time.Now(),
-		IsAuthenticated: authResp.IsAuthenticated,
-		IsAuthorized:    authResp.IsAuthorized,
-		ReqCtx:          authResp.RequestContext,
-		Reason:          authResp.AuthorizationDecisionReason,
-		Network:         logentry.GetNetwork(addr),
-	})
-	logE.Entry.Info.Type = &corev1.AccessLog_Entry_Info_Udp{
-		Udp: &corev1.AccessLog_Entry_Info_UDP{
-			Type: corev1.AccessLog_Entry_Info_UDP_START,
-		},
-	}
-
-	otelutils.EmitAccessLog(logE)
-	if !authResp.IsAuthorized {
-		s.metricsStore.AtRequestStart()
-		s.metricsStore.AtRequestEnd(startTime, metric.WithAttributeSet(attribute.NewSet(
-			attribute.String("state", "DENIED"),
-			attribute.String("reason", authResp.AuthorizationDecisionReason.GetType().String()),
-		)))
-		return nil
-	}
-
-	i := authResp.RequestContext
-	var isNewlyCreated bool
-
-	s.dctxMap.mu.Lock()
-	dctx, ok := s.dctxMap.dctxMap[addr.String()]
-	if !ok {
-		dctx = newDctx(addr, authResp.RequestContext)
-		s.dctxMap.dctxMap[addr.String()] = dctx
-		isNewlyCreated = true
-	} else {
-		if dctx.sessUID != i.Session.Metadata.Uid {
-			s.dctxMap.mu.Unlock()
-			return errors.Errorf("stored dctx and Session UID do not match")
-		}
-	}
-	s.dctxMap.mu.Unlock()
-
-	if isNewlyCreated {
-		dctx.connUpstream, dctx.err = s.getUpstreamConn(ctx, authResp)
-		if dctx.err == nil {
-			dctx.network = logentry.WithUpstream(dctx.network, dctx.connUpstream)
-		}
-		close(dctx.ready)
-
-		if dctx.err != nil {
-			s.closeDctx(dctx)
-			return dctx.err
-		}
-
-		go s.replyLoop(dctx)
-		zap.L().Debug("Successfully built new dctx", zap.String("addr", dctx.addr.String()))
-	} else {
-		<-dctx.ready
-		if dctx.err != nil {
-			return dctx.err
-		}
-		zap.L().Debug("Got stored dctx", zap.String("addr", dctx.addr.String()))
-	}
-
-	written, err := dctx.connUpstream.Write(buf[:n])
+	written, err := connUpstream.Write(buf)
 	if err != nil {
 		return err
 	}
@@ -358,6 +294,196 @@ func (s *Server) handlePacket(ctx context.Context, buf []byte, n int, addr *net.
 	dctx.packetsFromClient.Add(1)
 
 	return nil
+}
+
+func (s *Server) authorize(ctx context.Context, dctx *dctx) {
+	defer modes.Recover(func(any) {
+		s.removeDctx(dctx)
+	})
+
+	if s.doAuthorize(ctx, dctx) {
+		s.flushPending(dctx)
+	}
+}
+
+func (s *Server) doAuthorize(ctx context.Context, dctx *dctx) bool {
+	svc := s.vCache.GetServiceReadOnly()
+	if svc == nil || svc.Spec.IsDisabled {
+		s.stopAuthorizing(dctx)
+		return false
+	}
+
+	startTime := time.Now()
+
+	authResp, err := s.octovigilC.AuthenticateAndAuthorize(ctx, &octovigilc.AuthenticateAndAuthorizeRequest{
+		Request: dctx.getDownstreamRequest(),
+		Service: svc,
+	})
+
+	dctx.mu.Lock()
+	isEstablished := dctx.connUpstream != nil
+	sessUID := dctx.sessUID
+	dctx.refreshedAt = startTime
+	dctx.mu.Unlock()
+
+	if err != nil {
+		zap.L().Warn("Could not authorize downstream", zap.Error(err))
+		if !isEstablished {
+			s.metricsStore.AtRequestStart()
+			s.metricsStore.AtRequestEnd(startTime, metric.WithAttributes(attribute.String("state", "DENIED")))
+		}
+		s.stopAuthorizing(dctx)
+		return false
+	}
+
+	if !authResp.IsAuthenticated {
+		s.metricsStore.AtRequestStart()
+		s.metricsStore.AtRequestEnd(startTime, metric.WithAttributes(attribute.String("state", "DENIED")))
+		s.removeDctx(dctx)
+		return false
+	}
+
+	if !authResp.IsAuthorized {
+		logE := logentry.InitializeLogEntry(&logentry.InitializeLogEntryOpts{
+			StartTime:       time.Now(),
+			IsAuthenticated: authResp.IsAuthenticated,
+			IsAuthorized:    authResp.IsAuthorized,
+			ReqCtx:          authResp.RequestContext,
+			Reason:          authResp.AuthorizationDecisionReason,
+			Network:         logentry.GetNetwork(dctx.addr),
+		})
+		logE.Entry.Info.Type = &corev1.AccessLog_Entry_Info_Udp{
+			Udp: &corev1.AccessLog_Entry_Info_UDP{
+				Type: corev1.AccessLog_Entry_Info_UDP_START,
+			},
+		}
+		otelutils.EmitAccessLog(logE)
+
+		s.metricsStore.AtRequestStart()
+		s.metricsStore.AtRequestEnd(startTime, metric.WithAttributeSet(attribute.NewSet(
+			attribute.String("state", "DENIED"),
+			attribute.String("reason", authResp.AuthorizationDecisionReason.GetType().String()),
+		)))
+		s.removeDctx(dctx)
+		return false
+	}
+
+	if !isEstablished {
+		return s.establish(ctx, dctx, svc, startTime, authResp)
+	}
+
+	if authResp.RequestContext.GetSession().GetMetadata().GetUid() != sessUID {
+		zap.L().Warn("Could not reauthorize downstream",
+			zap.Error(errors.Errorf("stored dctx and Session UID do not match")))
+		s.removeDctx(dctx)
+		return false
+	}
+
+	dctx.mu.Lock()
+	dctx.svc = svc
+	dctx.authorizedAt = startTime
+	dctx.mu.Unlock()
+
+	return true
+}
+
+func (s *Server) establish(ctx context.Context, dctx *dctx, svc *corev1.Service, startTime time.Time,
+	authResp *coctovigilv1.AuthenticateAndAuthorizeResponse) bool {
+	i := authResp.RequestContext
+	createdAt := time.Now()
+
+	connUpstream, err := s.getUpstreamConn(ctx, authResp)
+
+	dctx.mu.Lock()
+	isClosed := dctx.isClosed || ctx.Err() != nil
+	if !isClosed {
+		dctx.sessUID = i.Session.Metadata.Uid
+		dctx.createdAt = createdAt
+		dctx.i = i
+		dctx.network = logentry.GetNetwork(dctx.addr)
+		if err == nil {
+			dctx.connUpstream = connUpstream
+			dctx.network = logentry.WithUpstream(dctx.network, connUpstream)
+			dctx.svc = svc
+			dctx.authorizedAt = startTime
+		}
+	}
+	dctx.mu.Unlock()
+
+	if isClosed {
+		if connUpstream != nil {
+			connUpstream.Close()
+		}
+		s.removeDctx(dctx)
+		return false
+	}
+
+	logE := logentry.InitializeLogEntry(&logentry.InitializeLogEntryOpts{
+		StartTime:       dctx.createdAt,
+		IsAuthenticated: true,
+		IsAuthorized:    true,
+		ReqCtx:          dctx.i,
+		ConnectionID:    dctx.id,
+		Reason:          authResp.AuthorizationDecisionReason,
+		Network:         dctx.network,
+	})
+	logE.Entry.Info.Type = &corev1.AccessLog_Entry_Info_Udp{
+		Udp: &corev1.AccessLog_Entry_Info_UDP{
+			Type: corev1.AccessLog_Entry_Info_UDP_START,
+		},
+	}
+	otelutils.EmitAccessLog(logE)
+
+	if err != nil {
+		zap.L().Warn("Could not get upstream conn", zap.Error(err))
+		s.closeDctx(dctx)
+		return false
+	}
+
+	go s.replyLoop(dctx)
+	zap.L().Debug("Successfully built new dctx", zap.String("addr", dctx.addr.String()))
+
+	return true
+}
+
+func (s *Server) stopAuthorizing(dctx *dctx) {
+	dctx.mu.Lock()
+	if dctx.connUpstream == nil {
+		dctx.mu.Unlock()
+		s.removeDctx(dctx)
+		return
+	}
+	dctx.isAuthorizing = false
+	dctx.isQueueing = false
+	dctx.pending, dctx.pendingSize = nil, 0
+	dctx.mu.Unlock()
+}
+
+func (s *Server) flushPending(dctx *dctx) {
+	for {
+		dctx.mu.Lock()
+		if dctx.isClosed || len(dctx.pending) == 0 {
+			dctx.isAuthorizing = false
+			dctx.isQueueing = false
+			dctx.mu.Unlock()
+			return
+		}
+
+		pending := dctx.pending
+		dctx.pending, dctx.pendingSize = nil, 0
+		connUpstream := dctx.connUpstream
+		dctx.mu.Unlock()
+
+		for _, buf := range pending {
+			written, err := connUpstream.Write(buf)
+			if err != nil {
+				zap.L().Warn("Could not handle packet", zap.Error(err))
+				continue
+			}
+			dctx.bytesFromClient.Add(int64(written))
+			dctx.packetsFromClient.Add(1)
+		}
+	}
 }
 
 func (s *Server) getUpstreamConn(ctx context.Context, authResp *coctovigilv1.AuthenticateAndAuthorizeResponse) (*net.UDPConn, error) {
@@ -388,7 +514,7 @@ func (s *Server) Close() error {
 
 	s.dctxMap.mu.Lock()
 	oldMap := s.dctxMap.dctxMap
-	s.dctxMap.dctxMap = make(map[string]*dctx)
+	s.dctxMap.dctxMap = make(map[netip.AddrPort]*dctx)
 	s.dctxMap.mu.Unlock()
 
 	for _, dctx := range oldMap {

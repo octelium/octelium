@@ -18,6 +18,7 @@ package udp
 
 import (
 	"net"
+	"net/netip"
 	"testing"
 	"time"
 
@@ -52,10 +53,12 @@ func TestUDPNetwork(t *testing.T) {
 			require.Nil(t, err)
 			assert.Equal(t, "request", string(buf[:n]))
 			srv.dctxMap.mu.Lock()
-			active := srv.dctxMap.dctxMap[client.LocalAddr().String()]
+			active := srv.dctxMap.dctxMap[netip.MustParseAddrPort(client.LocalAddr().String())]
 			srv.dctxMap.mu.Unlock()
 			require.NotNil(t, active)
-			<-active.ready
+			require.Eventually(t, func() bool {
+				return active.packetsFromClient.Load() == 1
+			}, time.Second, time.Millisecond)
 			snapshot := active.network
 			check := func() {
 				assert.True(t, proto.Equal(logentry.GetEndpoint(client.LocalAddr()), snapshot.Downstream))
@@ -72,7 +75,7 @@ func TestUDPNetwork(t *testing.T) {
 			require.Eventually(t, func() bool {
 				srv.dctxMap.mu.Lock()
 				defer srv.dctxMap.mu.Unlock()
-				return srv.dctxMap.dctxMap[client.LocalAddr().String()] == nil
+				return srv.dctxMap.dctxMap[netip.MustParseAddrPort(client.LocalAddr().String())] == nil
 			}, time.Second, time.Millisecond)
 			check()
 		})

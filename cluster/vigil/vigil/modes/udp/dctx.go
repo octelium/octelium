@@ -17,13 +17,16 @@
 package udp
 
 import (
+	"bytes"
 	"net"
+	"net/netip"
+	"sync"
 	"sync/atomic"
 	"time"
 
+	"github.com/octelium/octelium/apis/cluster/coctovigilv1"
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/cluster/common/vutils"
-	"github.com/octelium/octelium/cluster/vigil/vigil/logentry"
 	"go.uber.org/zap"
 )
 
@@ -31,6 +34,7 @@ type dctx struct {
 	network *corev1.AccessLog_Entry_Common_Network
 
 	id           string
+	key          netip.AddrPort
 	sessUID      string
 	addr         *net.UDPAddr
 	connUpstream *net.UDPConn
@@ -38,8 +42,15 @@ type dctx struct {
 	createdAt time.Time
 	i         *corev1.RequestContext
 
-	ready chan struct{}
-	err   error
+	mu            sync.Mutex
+	svc           *corev1.Service
+	authorizedAt  time.Time
+	refreshedAt   time.Time
+	isAuthorizing bool
+	isQueueing    bool
+	isClosed      bool
+	pending       [][]byte
+	pendingSize   int
 
 	bytesToClient   atomic.Int64
 	bytesFromClient atomic.Int64
@@ -48,22 +59,69 @@ type dctx struct {
 	packetsFromClient atomic.Int64
 }
 
-func newDctx(addr *net.UDPAddr, i *corev1.RequestContext) *dctx {
+func newDctx(key netip.AddrPort, addr *net.UDPAddr) *dctx {
 	return &dctx{
-		network:   logentry.GetNetwork(addr),
-		id:        vutils.GenerateLogID(),
-		sessUID:   i.Session.Metadata.Uid,
-		addr:      addr,
-		createdAt: time.Now(),
-		i:         i,
-		ready:     make(chan struct{}),
+		id:   vutils.GenerateLogID(),
+		key:  key,
+		addr: addr,
 	}
+}
+
+func (c *dctx) getDownstreamRequest() *coctovigilv1.DownstreamRequest {
+	return &coctovigilv1.DownstreamRequest{
+		Source: &coctovigilv1.DownstreamRequest_Source{
+			Address: c.addr.IP.String(),
+			Port:    int32(c.addr.Port),
+		},
+	}
+}
+
+func (c *dctx) isAuthorized(svc *corev1.Service, now time.Time) bool {
+	return c.connUpstream != nil && c.svc == svc && now.Sub(c.authorizedAt) < udpAuthorizationTimeout
+}
+
+func (c *dctx) route(buf []byte, svc *corev1.Service, now time.Time) (*net.UDPConn, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	if c.isClosed {
+		return nil, false
+	}
+
+	if !c.isQueueing && c.isAuthorized(svc, now) {
+		if c.isAuthorizing || now.Sub(c.refreshedAt) < udpAuthorizationRefresh {
+			return c.connUpstream, false
+		}
+
+		c.isAuthorizing = true
+		return c.connUpstream, true
+	}
+
+	c.isQueueing = true
+	if len(c.pending) < udpMaxPendingDatagrams && c.pendingSize+len(buf) <= udpMaxPendingBytes {
+		c.pending = append(c.pending, bytes.Clone(buf))
+		c.pendingSize += len(buf)
+	}
+
+	if c.isAuthorizing {
+		return nil, false
+	}
+
+	c.isAuthorizing = true
+	return nil, true
 }
 
 func (c *dctx) close() error {
 	zap.L().Debug("Closing dctx", zap.String("id", c.id))
-	if c.connUpstream != nil {
-		c.connUpstream.Close()
+
+	c.mu.Lock()
+	c.isClosed = true
+	c.pending, c.pendingSize = nil, 0
+	connUpstream := c.connUpstream
+	c.mu.Unlock()
+
+	if connUpstream != nil {
+		connUpstream.Close()
 	}
 
 	zap.L().Debug("dctx closed", zap.String("id", c.id))
