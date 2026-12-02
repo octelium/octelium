@@ -330,6 +330,15 @@ func (s *Server) doUpdate(ctx context.Context, req umetav1.ResourceObjectI, api,
 	mdNew.ActorRef = getActorRef(ctx)
 	mdNew.ActorOperation = getActorOp(ctx)
 
+	var tx *sql.Tx
+	if s.hasSecretManager && s.isTypeSecret(kind) {
+		tx, err = s.lockResourceVersion(ctx, old, curResourceVersion, api, version, kind)
+		if err != nil {
+			return nil, nil, err
+		}
+		defer tx.Rollback()
+	}
+
 	req, err = s.handleSecretManagerSet(ctx, req, api, version, kind)
 	if err != nil {
 		return nil, nil, err
@@ -358,7 +367,12 @@ func (s *Server) doUpdate(ctx context.Context, req umetav1.ResourceObjectI, api,
 		}
 	}
 
-	res, err := s.db.ExecContext(ctx, sqln, sqlargs...)
+	var res sql.Result
+	if tx != nil {
+		res, err = tx.ExecContext(ctx, sqln, sqlargs...)
+	} else {
+		res, err = s.db.ExecContext(ctx, sqln, sqlargs...)
+	}
 	if err != nil {
 		if postgresutils.IsUniqueViolation(err) {
 			return nil, nil, rerr.AlreadyExistsWithErr(
@@ -374,6 +388,12 @@ func (s *Server) doUpdate(ctx context.Context, req umetav1.ResourceObjectI, api,
 
 	if rowsAffected == 0 {
 		return nil, nil, s.getUpdateConflictErr(ctx, old, api, version, kind)
+	}
+
+	if tx != nil {
+		if err := tx.Commit(); err != nil {
+			return nil, nil, rerr.InternalWithErr(err)
+		}
 	}
 
 	if s.isTypeSecret(kind) {
@@ -396,6 +416,35 @@ func (s *Server) doUpdate(ctx context.Context, req umetav1.ResourceObjectI, api,
 	}
 
 	return req, old, nil
+}
+
+func (s *Server) lockResourceVersion(ctx context.Context,
+	old umetav1.ResourceObjectI, resourceVersion, api, version, kind string) (*sql.Tx, error) {
+	ds := goqu.From(tableName).Where(
+		goqu.C("uid").Eq(old.GetMetadata().Uid),
+		goqu.L(`COALESCE(resource->'metadata'->>'resourceVersion', '')`).Eq(resourceVersion),
+	).Select(goqu.L("1")).ForUpdate(exp.Wait)
+
+	sqln, sqlargs, err := ds.ToSQL()
+	if err != nil {
+		return nil, rerr.InternalWithErr(err)
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, rerr.InternalWithErr(err)
+	}
+
+	var one int
+	if err := tx.QueryRowContext(ctx, sqln, sqlargs...).Scan(&one); err != nil {
+		tx.Rollback()
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, s.getUpdateConflictErr(ctx, old, api, version, kind)
+		}
+		return nil, rerr.InternalWithErr(err)
+	}
+
+	return tx, nil
 }
 
 func getResourceChangedErr(old umetav1.ResourceObjectI, api, version, kind string) error {

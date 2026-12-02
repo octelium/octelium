@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"net"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -34,6 +35,7 @@ import (
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	"github.com/octelium/octelium/pkg/common/pbutils"
+	"github.com/octelium/octelium/pkg/grpcerr"
 	"github.com/octelium/octelium/pkg/utils/utilrand"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -501,6 +503,179 @@ func TestSecretManagerConcurrentCreate(t *testing.T) {
 	require.Nil(t, err)
 	require.Len(t, items, 1)
 	assert.True(t, pbutils.IsEqual(winners[0], items[0]))
+}
+
+type tstVersionedSecretMan struct {
+	mu    sync.Mutex
+	items map[string]*csecretmanv1.SetSecretRequest
+}
+
+func (s *tstVersionedSecretMan) get(_ context.Context, req *csecretmanv1.GetSecretRequest) (*csecretmanv1.GetSecretResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	itm, ok := s.items[req.SecretRef.Uid]
+	if !ok || itm.SecretRef.ResourceVersion != req.SecretRef.ResourceVersion {
+		return nil, rerr.NotFound("")
+	}
+
+	return &csecretmanv1.GetSecretResponse{Data: itm.Data}, nil
+}
+
+func (s *tstVersionedSecretMan) set(_ context.Context, req *csecretmanv1.SetSecretRequest) (*csecretmanv1.SetSecretResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	s.items[req.SecretRef.Uid] = req
+	return &csecretmanv1.SetSecretResponse{}, nil
+}
+
+func newTstVersionedSecretManServer(t *testing.T) (*Server, *tstVersionedSecretMan, *testSecretManClient) {
+	t.Helper()
+	srv := newTestServer(t, nil)
+	backend := &tstVersionedSecretMan{items: make(map[string]*csecretmanv1.SetSecretRequest)}
+	client := &testSecretManClient{get: backend.get, set: backend.set}
+	srv.hasSecretManager = true
+	srv.secretmanC = client
+	return srv, backend, client
+}
+
+func newTstSecretUpdate(created *corev1.Secret, value string) *corev1.Secret {
+	ret := proto.Clone(created).(*corev1.Secret)
+	ret.Data = &corev1.Secret_Data{Type: &corev1.Secret_Data_Value{Value: value}}
+	return ret
+}
+
+func TestSecretManagerUpdateAfterConcurrentCommit(t *testing.T) {
+	srv, backend, client := newTstVersionedSecretManServer(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	created, err := srv.doCreate(ctx, &corev1.Secret{
+		Metadata: &metav1.Metadata{Name: utilrand.GetRandomStringCanonical(12)},
+		Data:     &corev1.Secret_Data{Type: &corev1.Secret_Data_Value{Value: "initial"}},
+	}, "core", "v1", ucorev1.KindSecret)
+	require.Nil(t, err)
+
+	read := make(chan struct{})
+	committed := make(chan struct{})
+	var armed atomic.Bool
+	armed.Store(true)
+	client.get = func(ctx context.Context, req *csecretmanv1.GetSecretRequest) (*csecretmanv1.GetSecretResponse, error) {
+		resp, err := backend.get(ctx, req)
+		if armed.CompareAndSwap(true, false) {
+			close(read)
+			<-committed
+		}
+		return resp, err
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, _, err := srv.doUpdate(ctx, newTstSecretUpdate(created.(*corev1.Secret), "stale"),
+			"core", "v1", ucorev1.KindSecret)
+		errCh <- err
+	}()
+
+	select {
+	case <-read:
+	case <-ctx.Done():
+		require.FailNow(t, "Timed out waiting for the stale update")
+	}
+
+	winner, _, err := srv.doUpdate(ctx, newTstSecretUpdate(created.(*corev1.Secret), "winner"),
+		"core", "v1", ucorev1.KindSecret)
+	require.Nil(t, err)
+	close(committed)
+
+	err = <-errCh
+	assert.True(t, grpcerr.IsResourceChanged(err), "%+v", err)
+
+	got, err := srv.doGet(ctx, &rmetav1.GetOptions{Uid: created.GetMetadata().Uid}, "core", "v1", ucorev1.KindSecret)
+	require.Nil(t, err, "%+v", err)
+	assert.Equal(t, winner.GetMetadata().ResourceVersion, got.GetMetadata().ResourceVersion)
+	assert.Equal(t, "winner", got.(*corev1.Secret).Data.GetValue())
+}
+
+func TestSecretManagerConcurrentUpdateWaitsForLock(t *testing.T) {
+	srv, backend, client := newTstVersionedSecretManServer(t)
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+
+	created, err := srv.doCreate(ctx, &corev1.Secret{
+		Metadata: &metav1.Metadata{Name: utilrand.GetRandomStringCanonical(12)},
+		Data:     &corev1.Secret_Data{Type: &corev1.Secret_Data_Value{Value: "initial"}},
+	}, "core", "v1", ucorev1.KindSecret)
+	require.Nil(t, err)
+
+	read := make(chan struct{})
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	var armedGet, armedSet atomic.Bool
+	armedGet.Store(true)
+	armedSet.Store(true)
+	client.get = func(ctx context.Context, req *csecretmanv1.GetSecretRequest) (*csecretmanv1.GetSecretResponse, error) {
+		resp, err := backend.get(ctx, req)
+		if armedGet.CompareAndSwap(true, false) {
+			close(read)
+			<-entered
+		}
+		return resp, err
+	}
+	client.set = func(ctx context.Context, req *csecretmanv1.SetSecretRequest) (*csecretmanv1.SetSecretResponse, error) {
+		resp, err := backend.set(ctx, req)
+		if armedSet.CompareAndSwap(true, false) {
+			close(entered)
+			<-release
+		}
+		return resp, err
+	}
+
+	secondCh := make(chan error, 1)
+	go func() {
+		_, _, err := srv.doUpdate(ctx, newTstSecretUpdate(created.(*corev1.Secret), "second"),
+			"core", "v1", ucorev1.KindSecret)
+		secondCh <- err
+	}()
+
+	select {
+	case <-read:
+	case <-ctx.Done():
+		require.FailNow(t, "Timed out waiting for the second update to read")
+	}
+
+	type result struct {
+		itm umetav1.ResourceObjectI
+		err error
+	}
+
+	firstCh := make(chan result, 1)
+	go func() {
+		itm, _, err := srv.doUpdate(ctx, newTstSecretUpdate(created.(*corev1.Secret), "first"),
+			"core", "v1", ucorev1.KindSecret)
+		firstCh <- result{itm: itm, err: err}
+	}()
+
+	require.Eventually(t, func() bool {
+		var count int
+		err := srv.db.QueryRowContext(ctx, `
+SELECT count(*) FROM pg_stat_activity
+WHERE datname = current_database() AND wait_event_type = 'Lock'
+`).Scan(&count)
+		return err == nil && count == 1
+	}, 10*time.Second, 20*time.Millisecond)
+
+	close(release)
+
+	first := <-firstCh
+	require.Nil(t, first.err, "%+v", first.err)
+	err = <-secondCh
+	assert.True(t, grpcerr.IsResourceChanged(err), "%+v", err)
+
+	got, err := srv.doGet(ctx, &rmetav1.GetOptions{Uid: created.GetMetadata().Uid}, "core", "v1", ucorev1.KindSecret)
+	require.Nil(t, err, "%+v", err)
+	assert.Equal(t, first.itm.GetMetadata().ResourceVersion, got.GetMetadata().ResourceVersion)
+	assert.Equal(t, "first", got.(*corev1.Secret).Data.GetValue())
 }
 
 func newSecretMsg() proto.Message {
