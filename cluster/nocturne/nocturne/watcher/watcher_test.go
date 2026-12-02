@@ -433,6 +433,50 @@ func TestWatcherRunCancelled(t *testing.T) {
 	})
 }
 
+func TestWatcherRunJWKSecretOnlyInDefaultRegion(t *testing.T) {
+	for _, tc := range []struct {
+		region string
+		lists  int
+	}{
+		{"default", 1},
+		{"eu", 0},
+	} {
+		t.Run(tc.region, func(t *testing.T) {
+			t.Setenv("OCTELIUM_REGION_NAME", tc.region)
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(context.Background())
+				defer cancel()
+				var mu sync.Mutex
+				lists := 0
+				coreC := &fakeCoreC{
+					listSession: func(*rmetav1.ListOptions) (*corev1.SessionList, error) {
+						return &corev1.SessionList{}, nil
+					},
+					listCredential: func(*rmetav1.ListOptions) (*corev1.CredentialList, error) {
+						return &corev1.CredentialList{}, nil
+					},
+					listAuthenticator: func(*rmetav1.ListOptions) (*corev1.AuthenticatorList, error) {
+						return &corev1.AuthenticatorList{}, nil
+					},
+					listSecret: func(*rmetav1.ListOptions) (*corev1.SecretList, error) {
+						mu.Lock()
+						defer mu.Unlock()
+						lists++
+						return &corev1.SecretList{}, nil
+					},
+				}
+				InitWatcher(&fakeOcteliumC{coreC: coreC}).Run(ctx)
+				time.Sleep(10 * time.Minute)
+				synctest.Wait()
+				mu.Lock()
+				assert.Equal(t, tc.lists, lists)
+				mu.Unlock()
+				cancel()
+			})
+		})
+	}
+}
+
 func TestAuthenticatorCleanupErrors(t *testing.T) {
 	ctx := context.Background()
 	authn := &corev1.Authenticator{

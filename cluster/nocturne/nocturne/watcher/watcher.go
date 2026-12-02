@@ -23,6 +23,7 @@ import (
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
+	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	"github.com/octelium/octelium/pkg/grpcerr"
 	"go.uber.org/zap"
@@ -246,6 +247,8 @@ func (w *Watcher) doCheckAuthenticator(ctx context.Context, authn *corev1.Authen
 func (w *Watcher) Run(ctx context.Context) {
 	go w.runSessions(ctx)
 	go w.runCredentials(ctx)
-	go w.runJWKSecret(ctx)
+	if vutils.IsDefaultRegion() {
+		go w.runJWKSecret(ctx)
+	}
 	go w.runAuthenticator(ctx)
 }
