@@ -148,7 +148,7 @@ func newTestUDPServer(t *testing.T, upstream string) *Server {
 	oc, err := octovigilc.NewClient(ctx, &octovigilc.Opts{OcteliumC: tst.C.OcteliumC, VCache: vc})
 	require.Nil(t, err)
 	srv, err := New(ctx, &modes.Opts{OcteliumC: tst.C.OcteliumC, VCache: vc, OctovigilC: oc,
-		LBManager: loadbalancer.NewLbManager(tst.C.OcteliumC, vc)})
+		LBManager: loadbalancer.NewLbManager(tst.C.OcteliumC, vc, nil)})
 	require.Nil(t, err)
 	usr, err := tstuser.NewUser(tst.C.OcteliumC, adminSrv, user.NewServer(tst.C.OcteliumC), nil)
 	require.Nil(t, err)
@@ -410,7 +410,7 @@ func TestServer(t *testing.T) {
 		OctovigilC: octovigilC,
 		SecretMan:  secretMan,
 		// LogManager:   logman,
-		LBManager: loadbalancer.NewLbManager(fakeC.OcteliumC, vCache),
+		LBManager: loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, nil),
 		// MetricsStore: metricsStore,
 	})
 	assert.Nil(t, err)

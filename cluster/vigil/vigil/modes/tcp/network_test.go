@@ -83,7 +83,7 @@ func TestTCPNetwork(t *testing.T) {
 				})
 				if dialFailure {
 					require.Nil(t, upstream.Close())
-					d.serve(ctx, loadbalancer.NewLbManager(nil, vc), svc, nil, startTime)
+					d.serve(ctx, loadbalancer.NewLbManager(nil, vc, nil), svc, nil, startTime)
 					assert.NotNil(t, d.proxy.upstreamErr)
 					assert.Same(t, start.Entry.Common.Network, d.network)
 					assert.Nil(t, d.network.UpstreamLocal)
@@ -98,7 +98,7 @@ func TestTCPNetwork(t *testing.T) {
 				done := make(chan struct{})
 				go func() {
 					defer close(done)
-					d.serve(ctx, loadbalancer.NewLbManager(nil, vc), svc, nil, startTime)
+					d.serve(ctx, loadbalancer.NewLbManager(nil, vc, nil), svc, nil, startTime)
 				}()
 				backend, err := upstream.AcceptTCP()
 				require.Nil(t, err)

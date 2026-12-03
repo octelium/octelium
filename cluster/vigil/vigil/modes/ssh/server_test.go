@@ -644,7 +644,7 @@ func TestServer(t *testing.T) {
 		VCache:     vCache,
 		SecretMan:  secretMan,
 		// LogManager:   logMan,
-		LBManager: loadbalancer.NewLbManager(fakeC.OcteliumC, vCache),
+		LBManager: loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, nil),
 		// MetricsStore: metricsStore,
 	})
 	assert.Nil(t, err)
@@ -1033,7 +1033,7 @@ func TestServer(t *testing.T) {
 			VCache:     vCache,
 			SecretMan:  secretMan,
 			// LogManager:   logMan,
-			LBManager: loadbalancer.NewLbManager(fakeC.OcteliumC, vCache),
+			LBManager: loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, nil),
 			// MetricsStore: metricsStore,
 		})
 		assert.Nil(t, err)

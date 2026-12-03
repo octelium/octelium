@@ -136,7 +136,7 @@ func TestProxySigV4EscapedPaths(t *testing.T) {
 			secrets, err := secretman.New(t.Context(), client, cache)
 			require.Nil(t, err)
 			require.Nil(t, secrets.ApplyService(t.Context()))
-			s := &Server{secretMan: secrets, lbManager: loadbalancer.NewLbManager(client, cache), transports: newTransportCache()}
+			s := &Server{secretMan: secrets, lbManager: loadbalancer.NewLbManager(client, cache, nil), transports: newTransportCache()}
 			defer s.transports.closeAll()
 			reqCtx := &middlewares.RequestContext{
 				Service: svc, ServiceConfig: cfg, Body: body,
@@ -185,7 +185,7 @@ func TestProxySigV4SecretFailureAborts(t *testing.T) {
 	secrets, err := secretman.New(t.Context(), client, cache)
 	require.Nil(t, err)
 	require.Nil(t, secrets.ApplyService(t.Context()))
-	s := &Server{secretMan: secrets, lbManager: loadbalancer.NewLbManager(client, cache), transports: newTransportCache()}
+	s := &Server{secretMan: secrets, lbManager: loadbalancer.NewLbManager(client, cache, nil), transports: newTransportCache()}
 	defer s.transports.closeAll()
 	reqCtx := &middlewares.RequestContext{
 		Service: svc, ServiceConfig: cfg,

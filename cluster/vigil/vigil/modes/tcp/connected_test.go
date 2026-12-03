@@ -138,7 +138,7 @@ func TestTCPConnectedLogTLS(t *testing.T) {
 			done := make(chan struct{})
 			go func() {
 				defer close(done)
-				d.serve(ctx, loadbalancer.NewLbManager(nil, vc), svc, nil, startTime)
+				d.serve(ctx, loadbalancer.NewLbManager(nil, vc, nil), svc, nil, startTime)
 			}()
 			if trusted {
 				connected := nextTCPAccessLog(t, records)

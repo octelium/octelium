@@ -27,8 +27,10 @@ import (
 	"github.com/octelium/octelium/apis/cluster/coctovigilv1"
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
+	"github.com/octelium/octelium/cluster/common/k8sutils"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/watchers"
+	"github.com/octelium/octelium/cluster/vigil/vigil/secretman"
 	"github.com/octelium/octelium/cluster/vigil/vigil/vcache"
 	"github.com/octelium/octelium/cluster/vigil/vigil/vigilutils"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
@@ -42,15 +44,18 @@ import (
 type LBManager struct {
 	octeliumC octeliumc.ClientInterface
 
-	cache  *cache
-	vCache *vcache.Cache
+	cache     *cache
+	vCache    *vcache.Cache
+	secretMan *secretman.SecretManager
 }
 
-func NewLbManager(octeliumC octeliumc.ClientInterface, vCache *vcache.Cache) *LBManager {
+func NewLbManager(octeliumC octeliumc.ClientInterface,
+	vCache *vcache.Cache, secretMan *secretman.SecretManager) *LBManager {
 	return &LBManager{
 		octeliumC: octeliumC,
 		cache:     newCache(),
 		vCache:    vCache,
+		secretMan: secretMan,
 	}
 }
 
@@ -83,7 +88,7 @@ func (u *Upstream) GetPath() string {
 	return ret
 }
 
-func (l *LBManager) getUpstreamFromSvc(_ context.Context,
+func (l *LBManager) getUpstreamFromSvc(ctx context.Context,
 	svc *corev1.Service, cfg *corev1.Service_Spec_Config) (*Upstream, error) {
 
 	var u *corev1.Service_Spec_Config_Upstream_Loadbalance_Endpoint
@@ -98,6 +103,13 @@ func (l *LBManager) getUpstreamFromSvc(_ context.Context,
 				Url: fmt.Sprintf("%s://localhost:49999", scheme),
 			}
 		}
+	} else if ucorev1.ToService(svc).IsKubernetes() && cfg.GetUpstream() == nil &&
+		cfg.GetKubernetes().GetKubeconfig() != nil {
+		var err error
+		u, err = l.getKubeconfigEndpoint(ctx, cfg.GetKubernetes().GetKubeconfig())
+		if err != nil {
+			return nil, err
+		}
 	} else {
 		upstrs := ucorev1.ToService(svc).GetAllUpstreamEndpointsByConfig(cfg)
 		if len(upstrs) == 0 {
@@ -108,6 +120,32 @@ func (l *LBManager) getUpstreamFromSvc(_ context.Context,
 	}
 
 	return l.doGetUpstream(u, svc)
+}
+
+func (l *LBManager) getKubeconfigEndpoint(ctx context.Context,
+	cfg *corev1.Service_Spec_Config_Kubernetes_Kubeconfig) (*corev1.Service_Spec_Config_Upstream_Loadbalance_Endpoint, error) {
+	if l.secretMan == nil {
+		return nil, ErrNoUpstream
+	}
+
+	secret, err := l.secretMan.GetByName(ctx, cfg.GetFromSecret())
+	if err != nil {
+		return nil, err
+	}
+
+	kubeconfig, err := k8sutils.UnmarshalKubeConfigFromYAML(ucorev1.ToSecret(secret).GetValueBytes())
+	if err != nil {
+		return nil, err
+	}
+
+	server, err := kubeconfig.GetServer(cfg.Context)
+	if err != nil {
+		return nil, err
+	}
+
+	return &corev1.Service_Spec_Config_Upstream_Loadbalance_Endpoint{
+		Url: server,
+	}, nil
 }
 
 func (l *LBManager) doGetUpstream(

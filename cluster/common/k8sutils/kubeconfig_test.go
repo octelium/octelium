@@ -77,6 +77,48 @@ func TestKubeConfigSelection(t *testing.T) {
 	assert.NotNil(t, err)
 }
 
+func TestKubeConfigGetServer(t *testing.T) {
+	cfg := &KubeConfig{
+		CurrentContext: "first",
+		Contexts: []KubeConfigContext{
+			{Name: "first", Context: KubeConfigContextConfig{Cluster: "cluster1", User: "user"}},
+			{Name: "second", Context: KubeConfigContextConfig{Cluster: "cluster2", User: "user"}},
+			{Name: "orphan", Context: KubeConfigContextConfig{Cluster: "missing", User: "user"}},
+		},
+		Clusters: []KubeConfigCluster{
+			{Name: "cluster1", Cluster: KubeConfigClusterConfig{Server: "https://cluster1.example.com:6443"}},
+			{Name: "cluster2", Cluster: KubeConfigClusterConfig{Server: "http://cluster2.example.com/k8s/clusters/c-1"}},
+		},
+	}
+	for context, want := range map[string]string{
+		"":       "https://cluster1.example.com:6443",
+		"first":  "https://cluster1.example.com:6443",
+		"second": "http://cluster2.example.com/k8s/clusters/c-1",
+	} {
+		got, err := cfg.GetServer(context)
+		require.Nil(t, err)
+		assert.Equal(t, want, got)
+	}
+	for _, context := range []string{"orphan", "missing"} {
+		_, err := cfg.GetServer(context)
+		assert.NotNil(t, err)
+	}
+	for _, server := range []string{
+		"",
+		"%",
+		"cluster1.example.com:6443",
+		"ssh://cluster1.example.com:22",
+		"https:///api",
+		"https://cluster1.example.com:0",
+		"https://cluster1.example.com:65536",
+		"https://cluster1.example.com:port",
+	} {
+		cfg.Clusters[0].Cluster.Server = server
+		_, err := cfg.GetServer("first")
+		assert.NotNil(t, err, server)
+	}
+}
+
 func TestKubeConfigYAMLRoundTrip(t *testing.T) {
 	yamlFile := `apiVersion: v1
 kind: Config

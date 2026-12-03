@@ -513,9 +513,14 @@ func (s *Server) validateServiceConfig(ctx context.Context,
 		cfg = rscutils.GetMergedServiceConfig(cfg, svc)
 	}
 
-	if spec.Mode == corev1.Service_Spec_KUBERNETES &&
-		(cfg.Upstream == nil || cfg.Upstream.Type == nil) {
-		return grpcutils.InvalidArg("KUBERNETES mode requires the upstream to be set to the Kubernetes API server")
+	if spec.Mode == corev1.Service_Spec_KUBERNETES {
+		if cfg.Upstream == nil && cfg.GetKubernetes().GetKubeconfig() == nil {
+			return grpcutils.InvalidArg("KUBERNETES mode requires either the upstream or a kubeconfig to be set")
+		}
+
+		if cfg.Upstream != nil && cfg.Upstream.Type == nil {
+			return grpcutils.InvalidArg("The upstream type must be set")
+		}
 	}
 
 	if cfg.Tls != nil {
@@ -1051,6 +1056,12 @@ func (s *Server) validateServiceConfig(ctx context.Context,
 				return serr.InvalidArg("No User found in the Kubeconfig")
 			}
 
+			if cfg.Upstream == nil {
+				if _, err := kubeconfig.GetServer(k8s.GetKubeconfig().Context); err != nil {
+					return serr.InvalidArgWithErr(err)
+				}
+			}
+
 		case *corev1.Service_Spec_Config_Kubernetes_ClientCertificate:
 			if err := s.validateSecretOwner(ctx, k8s.GetClientCertificate()); err != nil {
 				return err
@@ -1322,7 +1333,7 @@ func (s *Server) setServiceMetadataStatus(ctx context.Context, svc *corev1.Servi
 			corev1.Service_Spec_MODE_UNSET:
 			return 0
 		case corev1.Service_Spec_HTTP, corev1.Service_Spec_WEB, corev1.Service_Spec_MCP,
-			corev1.Service_Spec_LLM:
+			corev1.Service_Spec_LLM, corev1.Service_Spec_KUBERNETES:
 			if l.Spec.IsTLS {
 				return 443
 			}

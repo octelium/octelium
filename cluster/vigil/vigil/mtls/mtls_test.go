@@ -88,7 +88,7 @@ func TestGetClientTLSCfg(t *testing.T) {
 	secretMan, err := secretman.New(ctx, fakeC.OcteliumC, vCache)
 	assert.Nil(t, err)
 
-	lb := loadbalancer.NewLbManager(fakeC.OcteliumC, vCache)
+	lb := loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, nil)
 
 	upstream, err := lb.GetUpstream(ctx, &coctovigilv1.AuthenticateAndAuthorizeResponse{
 		RequestContext: &corev1.RequestContext{
@@ -416,7 +416,7 @@ func TestGetClientTLSCfgNew(t *testing.T) {
 	secretMan, err := secretman.New(ctx, fakeC.OcteliumC, vCache)
 	assert.Nil(t, err)
 
-	lb := loadbalancer.NewLbManager(fakeC.OcteliumC, vCache)
+	lb := loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, nil)
 
 	upstream, err := lb.GetUpstream(ctx, &coctovigilv1.AuthenticateAndAuthorizeResponse{
 		RequestContext: &corev1.RequestContext{

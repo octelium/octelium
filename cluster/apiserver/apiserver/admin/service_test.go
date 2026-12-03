@@ -3320,19 +3320,46 @@ current-context: context
 		}
 		return nil
 	})
+	validate := func(value string, svc *corev1.Service) error {
+		err := s.ValidateServiceConfig(t.Context(), tstServiceConfig(t, value), svc, false)
+		assert.Equal(t, status.Code(err), status.Code(s.ValidateServiceConfig(t.Context(), tstServiceConfig(t, value), svc, true)), value)
+		return err
+	}
+	k8sSvc := &corev1.Service{Spec: &corev1.Service_Spec{Mode: corev1.Service_Spec_KUBERNETES}}
 	for _, value := range []string{
 		`{}`,
-		`{"kubernetes":{"kubeconfig":{"fromSecret":"secret"}}}`,
-		`{"kubernetes":{"kubeconfig":{"fromSecret":"secret","context":"context"}}}`,
 		`{"upstream":{},"kubernetes":{"kubeconfig":{"fromSecret":"secret"}}}`,
 		`{"kubernetes":{"bearerToken":{"fromSecret":"secret"}}}`,
 		`{"kubernetes":{"clientCertificate":{"fromSecret":"secret"}}}`,
 	} {
-		svc := &corev1.Service{Spec: &corev1.Service_Spec{Mode: corev1.Service_Spec_KUBERNETES}}
-		for _, skipRscCheck := range []bool{false, true} {
-			err := s.ValidateServiceConfig(t.Context(), tstServiceConfig(t, value), svc, skipRscCheck)
-			assert.Equal(t, codes.InvalidArgument, status.Code(err), value)
+		assert.Equal(t, codes.InvalidArgument, status.Code(validate(value, k8sSvc)), value)
+	}
+	for _, value := range []string{
+		`{"kubernetes":{"kubeconfig":{"fromSecret":"secret"}}}`,
+		`{"kubernetes":{"kubeconfig":{"fromSecret":"secret","context":"context"}}}`,
+		`{"upstream":{"url":"https://kubernetes.internal:6443"},"kubernetes":{"kubeconfig":{"fromSecret":"secret"}}}`,
+	} {
+		assert.Nil(t, validate(value, k8sSvc), value)
+	}
+	for _, server := range []string{`""`, "ssh://kubernetes.example.com:22", "https:///api", "https://kubernetes.example.com:65536", "kubernetes.example.com:6443"} {
+		content = strings.ReplaceAll(kubeconfig, "https://kubernetes.example.com:6443", server)
+		assert.Equal(t, codes.InvalidArgument, status.Code(validate(`{"kubernetes":{"kubeconfig":{"fromSecret":"secret"}}}`, k8sSvc)), server)
+		assert.Nil(t, validate(`{"upstream":{"url":"https://kubernetes.internal:6443"},"kubernetes":{"kubeconfig":{"fromSecret":"secret"}}}`, k8sSvc), server)
+	}
+	content = kubeconfig
+
+	for _, tc := range []struct {
+		isTLS bool
+		port  uint32
+	}{{false, 80}, {true, 443}} {
+		svc := &corev1.Service{
+			Metadata: &metav1.Metadata{Name: "kubernetes.default"},
+			Spec:     &corev1.Service_Spec{Mode: corev1.Service_Spec_KUBERNETES, IsTLS: tc.isTLS, Config: tstServiceConfig(t, `{"kubernetes":{"kubeconfig":{"fromSecret":"secret"}}}`)},
+			Status:   &corev1.Service_Status{},
 		}
+		require.Nil(t, s.setServiceMetadataStatus(t.Context(), svc))
+		assert.Equal(t, tc.port, svc.Status.Port)
+		assert.Empty(t, ucorev1.ToService(svc).GetAllUpstreamEndpoints())
 	}
 
 	cfg := tstServiceConfig(t, `{"upstream":{"url":"https://kubernetes.internal:6443"},"kubernetes":{"kubeconfig":{"fromSecret":"secret"}}}`)
@@ -3349,13 +3376,17 @@ current-context: context
 	require.Equal(t, 1, len(eps))
 	assert.Equal(t, "https://kubernetes.internal:6443", eps[0].Url)
 
-	child := tstServiceConfig(t, `{"name":"child","parent":"default","kubernetes":{"kubeconfig":{"fromSecret":"secret","context":"context"}}}`)
-	svc.Spec.DynamicConfig = &corev1.Service_Spec_DynamicConfig{Configs: []*corev1.Service_Spec_Config{child}}
-	assert.Nil(t, s.ValidateServiceConfig(t.Context(), child, svc, false))
 	svc.Spec.Config = tstServiceConfig(t, `{"kubernetes":{"kubeconfig":{"fromSecret":"secret"}}}`)
-	assert.Equal(t, codes.InvalidArgument, status.Code(s.ValidateServiceConfig(t.Context(), child, svc, false)))
-	child.Upstream = cfg.Upstream
-	assert.Nil(t, s.ValidateServiceConfig(t.Context(), child, svc, false))
+	for value, valid := range map[string]bool{
+		`{"name":"child","parent":"default"}`: true,
+		`{"name":"child","parent":"default","kubernetes":{"kubeconfig":{"fromSecret":"secret","context":"context"}}}`:                                    true,
+		`{"name":"child","parent":"default","kubernetes":{"bearerToken":{"fromSecret":"secret"}}}`:                                                       false,
+		`{"name":"child","parent":"default","upstream":{"url":"https://kubernetes.internal:6443"},"kubernetes":{"bearerToken":{"fromSecret":"secret"}}}`: true,
+	} {
+		child := tstServiceConfig(t, value)
+		svc.Spec.DynamicConfig = &corev1.Service_Spec_DynamicConfig{Configs: []*corev1.Service_Spec_Config{child}}
+		assert.Equal(t, valid, s.ValidateServiceConfig(t.Context(), child, svc, false) == nil, value)
+	}
 
 	for _, data := range []string{"{", "apiVersion: v1", strings.ReplaceAll(kubeconfig, "user: user", "user: missing-user")} {
 		content = data

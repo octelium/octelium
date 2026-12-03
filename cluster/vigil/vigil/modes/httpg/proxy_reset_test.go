@@ -190,7 +190,7 @@ func newTestResetServer(t *testing.T,
 	require.Nil(t, err)
 	srv, err := New(ctx, &modes.Opts{
 		OcteliumC: tst.C.OcteliumC, VCache: vc, SecretMan: secretMan, OctovigilC: oc,
-		LBManager: loadbalancer.NewLbManager(tst.C.OcteliumC, vc),
+		LBManager: loadbalancer.NewLbManager(tst.C.OcteliumC, vc, nil),
 	})
 	require.Nil(t, err)
 	proxyLog := &tstLogBuffer{}

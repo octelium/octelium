@@ -23,6 +23,7 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -120,7 +121,7 @@ func newTestHTTPServer(t *testing.T, handler http.Handler, cfg *corev1.Service_S
 	require.Nil(t, err)
 	srv, err := New(ctx, &modes.Opts{
 		OcteliumC: tst.C.OcteliumC, VCache: vc, SecretMan: secretMan, OctovigilC: oc,
-		LBManager: loadbalancer.NewLbManager(tst.C.OcteliumC, vc),
+		LBManager: loadbalancer.NewLbManager(tst.C.OcteliumC, vc, nil),
 	})
 	require.Nil(t, err)
 	require.Nil(t, srv.Run(ctx))
@@ -1036,7 +1037,7 @@ func TestServer(t *testing.T) {
 		OctovigilC: octovigilC,
 		SecretMan:  secretMan,
 
-		LBManager: loadbalancer.NewLbManager(fakeC.OcteliumC, vCache),
+		LBManager: loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, nil),
 	})
 	assert.Nil(t, err)
 	err = srv.Run(ctx)
@@ -1171,7 +1172,7 @@ func TestServer(t *testing.T) {
 			VCache:     vCache,
 			OctovigilC: octovigilC,
 			SecretMan:  secretMan,
-			LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache),
+			LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, nil),
 		})
 		assert.Nil(t, err)
 		err = srv.Run(ctx)
@@ -1267,7 +1268,7 @@ func TestServer(t *testing.T) {
 			OctovigilC: octovigilC,
 			VCache:     vCache,
 			SecretMan:  secretMan,
-			LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache),
+			LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, nil),
 		})
 		assert.Nil(t, err)
 		err = srv.Run(ctx)
@@ -1392,7 +1393,7 @@ func TestServer(t *testing.T) {
 			VCache:     vCache,
 			OctovigilC: octovigilC,
 			SecretMan:  secretMan,
-			LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache),
+			LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, nil),
 		})
 		assert.Nil(t, err)
 		err = srv.Run(ctx)
@@ -1451,7 +1452,7 @@ func TestServer(t *testing.T) {
 			VCache:     vCache,
 			OctovigilC: octovigilC,
 			SecretMan:  secretMan,
-			LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache),
+			LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, nil),
 		})
 		assert.Nil(t, err)
 		err = srv.Run(ctx)
@@ -1493,7 +1494,7 @@ func TestServer(t *testing.T) {
 			VCache:     vCache,
 			OctovigilC: octovigilC,
 			SecretMan:  secretMan,
-			LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache),
+			LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, nil),
 		})
 		assert.Nil(t, err)
 		err = srv.Run(ctx)
@@ -1548,7 +1549,7 @@ func TestServer(t *testing.T) {
 			VCache:     vCache,
 			OctovigilC: octovigilC,
 			SecretMan:  secretMan,
-			LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache),
+			LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, nil),
 		})
 		assert.Nil(t, err)
 		cert, err := srv.octeliumC.CoreC().GetSecret(ctx, &rmetav1.GetOptions{Name: vutils.ClusterCertSecretName})
@@ -1609,7 +1610,7 @@ func TestServer(t *testing.T) {
 			VCache:     vCache,
 			OctovigilC: octovigilC,
 			SecretMan:  secretMan,
-			LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache),
+			LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, nil),
 		})
 		assert.Nil(t, err)
 		err = srv.Run(ctx)
@@ -1803,7 +1804,7 @@ func TestServerK8s(t *testing.T) {
 		VCache:     vCache,
 		OctovigilC: octovigilC,
 		SecretMan:  secretMan,
-		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache),
+		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, nil),
 	})
 	assert.Nil(t, err)
 	err = srv.Run(ctx)
@@ -1838,6 +1839,227 @@ func TestServerK8s(t *testing.T) {
 	assert.Nil(t, err, "%+v", err)
 	assert.True(t, resp.IsSuccess())
 	assert.Equal(t, "world", resp.Result().(*tstResp).Hello)
+}
+
+func TestServerK8sKubeconfig(t *testing.T) {
+	ctx := context.Background()
+
+	tst, err := tests.Initialize(nil)
+	assert.Nil(t, err, "%+v", err)
+	t.Cleanup(func() {
+		tst.Destroy()
+	})
+	fakeC := tst.C
+
+	{
+		cc, err := fakeC.OcteliumC.CoreV1Utils().GetClusterConfig(ctx)
+		assert.Nil(t, err)
+
+		cc.Status.Network.ClusterNetwork = &metav1.DualStackNetwork{
+			V4: "127.0.0.0/8",
+			V6: "::1/128",
+		}
+		_, err = fakeC.OcteliumC.CoreC().UpdateClusterConfig(ctx, cc)
+		assert.Nil(t, err)
+	}
+
+	adminSrv := admin.NewServer(&admin.Opts{
+		OcteliumC:  fakeC.OcteliumC,
+		IsEmbedded: true,
+	})
+	usrSrv := user.NewServer(fakeC.OcteliumC)
+
+	root, err := utils_cert.GenerateCARoot()
+	assert.Nil(t, err)
+
+	sn, err := utils_cert.GenerateSerialNumber()
+	assert.Nil(t, err)
+
+	srvCrt, err := utils_cert.GenerateCertificate(&x509.Certificate{
+		BasicConstraintsValid: true,
+		SerialNumber:          sn,
+		Subject: pkix.Name{
+			CommonName: "localhost",
+		},
+
+		DNSNames: []string{"localhost"},
+
+		NotBefore:   time.Now(),
+		NotAfter:    time.Now().Add(24 * time.Hour),
+		KeyUsage:    x509.KeyUsageDigitalSignature | x509.KeyUsageKeyEncipherment,
+		ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}, root.Certificate, root.PrivateKey, false)
+	assert.Nil(t, err)
+
+	srvCert, err := tls.X509KeyPair((srvCrt.MustGetCertPEM()), (srvCrt.MustGetPrivateKeyPEM()))
+	assert.Nil(t, err)
+
+	createKubeconfig := func(token string) string {
+		upstreamSrv := newSrvHTTP(t, tests.GetPort(), false, &srvCert)
+		upstreamSrv.bearerToken = token
+		upstreamSrv.run(t)
+		t.Cleanup(upstreamSrv.close)
+
+		sec, err := adminSrv.CreateSecret(ctx, &corev1.Secret{
+			Metadata: &metav1.Metadata{
+				Name: utilrand.GetRandomStringCanonical(8),
+			},
+			Spec: &corev1.Secret_Spec{},
+			Data: &corev1.Secret_Data{
+				Type: &corev1.Secret_Data_Value{
+					Value: fmt.Sprintf(`apiVersion: v1
+kind: Config
+current-context: ctx
+clusters:
+- name: cluster
+  cluster:
+    server: https://localhost:%d
+    certificate-authority-data: %s
+users:
+- name: user
+  user:
+    token: %s
+contexts:
+- name: ctx
+  context:
+    cluster: cluster
+    user: user
+`, upstreamSrv.port, base64.StdEncoding.EncodeToString(root.MustGetCertPEM()), token),
+				},
+			},
+		})
+		assert.Nil(t, err)
+
+		return sec.Metadata.Name
+	}
+
+	getConfig := func(name, secretName string) *corev1.Service_Spec_Config {
+		return &corev1.Service_Spec_Config{
+			Name: name,
+			Type: &corev1.Service_Spec_Config_Kubernetes_{
+				Kubernetes: &corev1.Service_Spec_Config_Kubernetes{
+					Type: &corev1.Service_Spec_Config_Kubernetes_Kubeconfig_{
+						Kubeconfig: &corev1.Service_Spec_Config_Kubernetes_Kubeconfig{
+							Type: &corev1.Service_Spec_Config_Kubernetes_Kubeconfig_FromSecret{
+								FromSecret: secretName,
+							},
+						},
+					},
+				},
+			},
+		}
+	}
+
+	svc, err := adminSrv.CreateService(ctx, &corev1.Service{
+		Metadata: &metav1.Metadata{
+			Name: utilrand.GetRandomStringCanonical(6),
+		},
+		Spec: &corev1.Service_Spec{
+			IsPublic: true,
+			Port:     uint32(tests.GetPort()),
+			Mode:     corev1.Service_Spec_KUBERNETES,
+			Config:   getConfig("", createKubeconfig("token-a")),
+			DynamicConfig: &corev1.Service_Spec_DynamicConfig{
+				Configs: []*corev1.Service_Spec_Config{
+					getConfig("cluster-b", createKubeconfig("token-b")),
+				},
+				Rules: []*corev1.Service_Spec_DynamicConfig_Rule{
+					{
+						Condition: &corev1.Condition{
+							Type: &corev1.Condition_Match{
+								Match: `ctx.request.kubernetes.namespace == "b"`,
+							},
+						},
+						Type: &corev1.Service_Spec_DynamicConfig_Rule_ConfigName{
+							ConfigName: "cluster-b",
+						},
+					},
+				},
+			},
+			Authorization: &corev1.Service_Spec_Authorization{
+				InlinePolicies: []*corev1.InlinePolicy{
+					{
+						Spec: &corev1.Policy_Spec{
+							Rules: []*corev1.Policy_Spec_Rule{
+								{
+									Effect: corev1.Policy_Spec_Rule_ALLOW,
+									Condition: &corev1.Condition{
+										Type: &corev1.Condition_MatchAny{
+											MatchAny: true,
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	})
+	assert.Nil(t, err, "%+v", err)
+
+	svcV, err := fakeC.OcteliumC.CoreC().GetService(ctx, &rmetav1.GetOptions{Uid: svc.Metadata.Uid})
+	assert.Nil(t, err)
+
+	vCache, err := vcache.NewCache(ctx)
+	assert.Nil(t, err)
+	vCache.SetService(svcV)
+
+	octovigilC, err := octovigilc.NewClient(ctx, &octovigilc.Opts{
+		VCache:    vCache,
+		OcteliumC: fakeC.OcteliumC,
+	})
+	assert.Nil(t, err)
+
+	secretMan, err := secretman.New(ctx, fakeC.OcteliumC, vCache)
+	assert.Nil(t, err)
+
+	srv, err := New(ctx, &modes.Opts{
+		OcteliumC:  fakeC.OcteliumC,
+		VCache:     vCache,
+		OctovigilC: octovigilC,
+		SecretMan:  secretMan,
+		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, secretMan),
+	})
+	assert.Nil(t, err)
+	err = srv.Run(ctx)
+	assert.Nil(t, err, "%+v", err)
+	t.Cleanup(func() {
+		srv.Close()
+	})
+
+	usr, err := tstuser.NewUser(fakeC.OcteliumC, adminSrv, usrSrv, nil)
+	assert.Nil(t, err)
+	err = usr.Connect()
+	assert.Nil(t, err, "%+v", err)
+
+	usr.Session.Status.Connection = &corev1.Session_Status_Connection{
+		Addresses: []*metav1.DualStackNetwork{
+			{
+				V4: "127.0.0.1/32",
+				V6: "::1/128",
+			},
+		},
+		Type:   corev1.Session_Status_Connection_WIREGUARD,
+		L3Mode: corev1.Session_Status_Connection_V4,
+	}
+
+	usr.Session, err = fakeC.OcteliumC.CoreC().UpdateSession(ctx, usr.Session)
+	assert.Nil(t, err)
+	usr.Resync()
+
+	srv.octovigilC.GetCache().SetSession(usr.Session)
+	usr.Resync()
+
+	time.Sleep(1 * time.Second)
+
+	for _, ns := range []string{"a", "b"} {
+		resp, err := resty.New().R().SetResult(&tstResp{}).
+			Get(fmt.Sprintf("http://localhost:%d/api/v1/namespaces/%s/pods", ucorev1.ToService(svcV).RealPort(), ns))
+		assert.Nil(t, err, "%+v", err)
+		assert.Equal(t, http.StatusOK, resp.StatusCode(), ns)
+		assert.Equal(t, "world", resp.Result().(*tstResp).Hello, ns)
+	}
 }
 
 func TestUserUpstream(t *testing.T) {
@@ -1938,7 +2160,7 @@ func TestUserUpstream(t *testing.T) {
 		VCache:     vCache,
 		OctovigilC: octovigilC,
 		SecretMan:  secretMan,
-		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache),
+		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, nil),
 	})
 	assert.Nil(t, err)
 	err = srv.lbManager.Run(ctx)
@@ -2199,7 +2421,7 @@ func TestAnonymous(t *testing.T) {
 		VCache:     vCache,
 		OctovigilC: octovigilC,
 		SecretMan:  secretMan,
-		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache),
+		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, nil),
 	})
 	assert.Nil(t, err)
 	err = srv.Run(ctx)
@@ -2324,7 +2546,7 @@ func TestBuffered(t *testing.T) {
 		VCache:     vCache,
 		OctovigilC: octovigilC,
 		SecretMan:  secretMan,
-		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache),
+		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, nil),
 	})
 	assert.Nil(t, err)
 	err = srv.lbManager.Run(ctx)
@@ -2473,7 +2695,7 @@ func TestDirectResponse(t *testing.T) {
 		VCache:     vCache,
 		OctovigilC: octovigilC,
 		SecretMan:  secretMan,
-		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache),
+		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, nil),
 	})
 	assert.Nil(t, err)
 	err = srv.lbManager.Run(ctx)
@@ -2695,7 +2917,7 @@ func TestJSONSchemaPlugin(t *testing.T) {
 		VCache:     vCache,
 		OctovigilC: octovigilC,
 		SecretMan:  secretMan,
-		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache),
+		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, nil),
 	})
 	assert.Nil(t, err)
 	err = srv.lbManager.Run(ctx)
@@ -2833,7 +3055,7 @@ func TestHTTPSUpstream(t *testing.T) {
 		VCache:     vCache,
 		OctovigilC: octovigilC,
 		SecretMan:  secretMan,
-		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache),
+		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, nil),
 	})
 	assert.Nil(t, err)
 	err = srv.lbManager.Run(ctx)
@@ -2997,7 +3219,7 @@ end
 		VCache:     vCache,
 		OctovigilC: octovigilC,
 		SecretMan:  secretMan,
-		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache),
+		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, nil),
 	})
 	assert.Nil(t, err)
 	err = srv.lbManager.Run(ctx)
@@ -3155,7 +3377,7 @@ end
 		VCache:     vCache,
 		OctovigilC: octovigilC,
 		SecretMan:  secretMan,
-		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache),
+		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, nil),
 	})
 	assert.Nil(t, err)
 	err = srv.lbManager.Run(ctx)
@@ -3344,7 +3566,7 @@ end
 		VCache:     vCache,
 		OctovigilC: octovigilC,
 		SecretMan:  secretMan,
-		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache),
+		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, nil),
 	})
 	assert.Nil(t, err)
 	err = srv.lbManager.Run(ctx)
@@ -3505,7 +3727,7 @@ func TestRateLimitPlugin(t *testing.T) {
 		VCache:     vCache,
 		OctovigilC: octovigilC,
 		SecretMan:  secretMan,
-		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache),
+		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, nil),
 	})
 	assert.Nil(t, err)
 	err = srv.lbManager.Run(ctx)
@@ -3687,7 +3909,7 @@ func TestRetry(t *testing.T) {
 		VCache:     vCache,
 		OctovigilC: octovigilC,
 		SecretMan:  secretMan,
-		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache),
+		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, nil),
 	})
 	assert.Nil(t, err)
 	err = srv.lbManager.Run(ctx)
@@ -3821,7 +4043,7 @@ func TestIsDisabled(t *testing.T) {
 		VCache:     vCache,
 		OctovigilC: octovigilC,
 		SecretMan:  secretMan,
-		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache),
+		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, nil),
 	})
 	assert.Nil(t, err)
 	err = srv.lbManager.Run(ctx)
@@ -3981,7 +4203,7 @@ func TestAnonymousAuthorization(t *testing.T) {
 		VCache:     vCache,
 		OctovigilC: octovigilC,
 		SecretMan:  secretMan,
-		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache),
+		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, nil),
 	})
 	assert.Nil(t, err)
 	err = srv.Run(ctx)
@@ -4123,7 +4345,7 @@ func TestMaxHeaderBytes(t *testing.T) {
 		VCache:     vCache,
 		OctovigilC: octovigilC,
 		SecretMan:  secretMan,
-		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache),
+		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, nil),
 	})
 	assert.Nil(t, err)
 	err = srv.Run(ctx)
@@ -4240,7 +4462,7 @@ func TestH2C(t *testing.T) {
 		VCache:     vCache,
 		OctovigilC: octovigilC,
 		SecretMan:  secretMan,
-		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache),
+		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, nil),
 	})
 	assert.Nil(t, err)
 	err = srv.Run(ctx)

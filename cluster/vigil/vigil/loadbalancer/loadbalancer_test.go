@@ -28,6 +28,7 @@ import (
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/admin"
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/octelium/octelium/cluster/common/tests/tstuser"
+	"github.com/octelium/octelium/cluster/vigil/vigil/secretman"
 	"github.com/octelium/octelium/cluster/vigil/vigil/vcache"
 	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/octelium/octelium/pkg/utils/utilrand"
@@ -40,7 +41,7 @@ type fakeCache struct {
 }
 
 func TestUpstreamEndpointAddresses(t *testing.T) {
-	lb := NewLbManager(nil, nil)
+	lb := NewLbManager(nil, nil, nil)
 	svc := &corev1.Service{Spec: &corev1.Service_Spec{}}
 	for _, tc := range []struct {
 		url  string
@@ -94,7 +95,7 @@ func TestUpstreamSessionAddressFamilies(t *testing.T) {
 		{"MissingV6", corev1.Session_Status_Connection_V6, &metav1.DualStackNetwork{V4: "192.0.2.1/32"}, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			lb := NewLbManager(nil, vc)
+			lb := NewLbManager(nil, vc, nil)
 			sess := newTestSession("session", "user", "service", 8080)
 			sess.Status.Connection.L3Mode = tc.mode
 			sess.Status.Connection.Addresses = []*metav1.DualStackNetwork{tc.addr}
@@ -129,7 +130,7 @@ func TestSessionStopsServingService(t *testing.T) {
 	require.Nil(t, err)
 	svc := &corev1.Service{Metadata: &metav1.Metadata{Uid: "service"}}
 	vc.SetService(svc)
-	lb := NewLbManager(nil, vc)
+	lb := NewLbManager(nil, vc, nil)
 	old := newTestSession("session", "user", "service", 80)
 	lb.SetSession(old)
 	updated := pbutils.Clone(old).(*corev1.Session)
@@ -232,7 +233,7 @@ func TestSessionUpdate(t *testing.T) {
 	require.Nil(t, err)
 	svc := &corev1.Service{Metadata: &metav1.Metadata{Uid: "service"}}
 	vc.SetService(svc)
-	lb := NewLbManager(nil, vc)
+	lb := NewLbManager(nil, vc, nil)
 
 	old := newTestSession("session", "user", "service", 80)
 	require.Nil(t, lb.onAdd(t.Context(), old))
@@ -295,7 +296,7 @@ func TestSessionUpdateDecisions(t *testing.T) {
 		{"NeverServesCached", []*corev1.Session{unserved}, unservedOtherPort, unserved, []*corev1.Session{unserved}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			lb := NewLbManager(nil, vc)
+			lb := NewLbManager(nil, vc, nil)
 			for _, sess := range tc.cached {
 				lb.cache.setSession(sess)
 			}
@@ -311,7 +312,7 @@ func TestSessionUpdateDecisions(t *testing.T) {
 		})
 	}
 
-	lb := NewLbManager(nil, vc)
+	lb := NewLbManager(nil, vc, nil)
 	lb.SetSession(unserved)
 	require.Nil(t, lb.onAdd(t.Context(), unservedOtherPort))
 	assert.Empty(t, lb.cache.sMap)
@@ -325,7 +326,7 @@ func TestSessionUpdateDecisions(t *testing.T) {
 }
 
 func TestGetUpstreamMissing(t *testing.T) {
-	lb := NewLbManager(nil, nil)
+	lb := NewLbManager(nil, nil, nil)
 	for _, resp := range []*coctovigilv1.AuthenticateAndAuthorizeResponse{
 		nil,
 		{},
@@ -340,6 +341,143 @@ func TestGetUpstreamMissing(t *testing.T) {
 
 func (c *fakeCache) GetService() *corev1.Service {
 	return c.s
+}
+
+func TestKubeconfigUpstream(t *testing.T) {
+	ctx := t.Context()
+
+	tst, err := tests.Initialize(nil)
+	require.Nil(t, err)
+	t.Cleanup(func() {
+		tst.Destroy()
+	})
+	fakeC := tst.C
+
+	getKubeconfig := func(server string) string {
+		return fmt.Sprintf(`apiVersion: v1
+kind: Config
+current-context: first
+clusters:
+- name: first
+  cluster:
+    server: %s
+- name: second
+  cluster:
+    server: https://second.example.com
+users:
+- name: user
+  user:
+    token: token
+contexts:
+- name: first
+  context:
+    cluster: first
+    user: user
+- name: second
+  context:
+    cluster: second
+    user: user
+`, server)
+	}
+
+	for name, server := range map[string]string{
+		"kc1":     "https://kc1.example.com:6443",
+		"kc2":     "https://kc2.example.com:7443/base",
+		"invalid": "ssh://invalid.example.com",
+	} {
+		_, err := fakeC.OcteliumC.CoreC().CreateSecret(ctx, &corev1.Secret{
+			Metadata: &metav1.Metadata{Name: name},
+			Spec:     &corev1.Secret_Spec{},
+			Data:     &corev1.Secret_Data{Type: &corev1.Secret_Data_Value{Value: getKubeconfig(server)}},
+		})
+		require.Nil(t, err)
+	}
+
+	getConfig := func(value string) *corev1.Service_Spec_Config {
+		ret := &corev1.Service_Spec_Config{}
+		require.Nil(t, pbutils.UnmarshalJSON([]byte(value), ret))
+		return ret
+	}
+
+	svc := &corev1.Service{
+		Metadata: &metav1.Metadata{Name: "k8s.default", Uid: "k8s"},
+		Spec: &corev1.Service_Spec{
+			Mode:          corev1.Service_Spec_KUBERNETES,
+			Config:        getConfig(`{"kubernetes":{"kubeconfig":{"fromSecret":"kc1"}}}`),
+			DynamicConfig: &corev1.Service_Spec_DynamicConfig{},
+		},
+		Status: &corev1.Service_Status{},
+	}
+	for _, value := range []string{
+		`{"name":"context","kubernetes":{"kubeconfig":{"fromSecret":"kc1","context":"second"}}}`,
+		`{"name":"secret","kubernetes":{"kubeconfig":{"fromSecret":"kc2"}}}`,
+		`{"name":"inherited","parent":"default"}`,
+		`{"name":"override","parent":"default","upstream":{"url":"https://override.example.com"}}`,
+		`{"name":"container","upstream":{"container":{"image":"image","port":8080}},"kubernetes":{"kubeconfig":{"fromSecret":"kc1"}}}`,
+		`{"name":"invalid","kubernetes":{"kubeconfig":{"fromSecret":"invalid"}}}`,
+		`{"name":"missing","kubernetes":{"kubeconfig":{"fromSecret":"missing"}}}`,
+		`{"name":"orphan","kubernetes":{"kubeconfig":{"fromSecret":"kc1","context":"orphan"}}}`,
+		`{"name":"bearer","kubernetes":{"bearerToken":{"fromSecret":"kc1"}}}`,
+	} {
+		svc.Spec.DynamicConfig.Configs = append(svc.Spec.DynamicConfig.Configs, getConfig(value))
+	}
+
+	vCache, err := vcache.NewCache(ctx)
+	require.Nil(t, err)
+	vCache.SetService(svc)
+	secretMan, err := secretman.New(ctx, fakeC.OcteliumC, vCache)
+	require.Nil(t, err)
+	lb := NewLbManager(fakeC.OcteliumC, vCache, secretMan)
+
+	getUpstream := func(lb *LBManager, cfgName string, cfg *corev1.Service_Spec_Config) (*Upstream, error) {
+		return lb.GetUpstream(ctx, &coctovigilv1.AuthenticateAndAuthorizeResponse{
+			RequestContext:    &corev1.RequestContext{Service: svc},
+			ServiceConfigName: cfgName,
+			Config:            cfg,
+		})
+	}
+
+	for _, tc := range []struct {
+		cfgName  string
+		cfg      *corev1.Service_Spec_Config
+		hostPort string
+		path     string
+	}{
+		{"", nil, "kc1.example.com:6443", ""},
+		{"context", nil, "second.example.com:443", ""},
+		{"secret", nil, "kc2.example.com:7443", "/base"},
+		{"inherited", nil, "kc1.example.com:6443", ""},
+		{"override", nil, "override.example.com:443", ""},
+		{"container", nil, "upstream-svc-k8s-default-container:8080", ""},
+		{"", getConfig(`{"kubernetes":{"kubeconfig":{"fromSecret":"kc2"}}}`), "kc2.example.com:7443", "/base"},
+	} {
+		u, err := getUpstream(lb, tc.cfgName, tc.cfg)
+		require.Nil(t, err, "%+v", tc)
+		assert.Equal(t, tc.hostPort, u.HostPort, "%+v", tc)
+		assert.Equal(t, tc.path, u.GetPath(), "%+v", tc)
+		assert.False(t, u.IsUser)
+	}
+
+	for _, cfgName := range []string{"invalid", "missing", "orphan", "bearer"} {
+		u, err := getUpstream(lb, cfgName, nil)
+		assert.NotNil(t, err, cfgName)
+		assert.Nil(t, u)
+	}
+	_, err = getUpstream(lb, "bearer", nil)
+	assert.ErrorIs(t, err, ErrNoUpstream)
+	_, err = getUpstream(NewLbManager(fakeC.OcteliumC, vCache, nil), "", nil)
+	assert.ErrorIs(t, err, ErrNoUpstream)
+
+	secret, err := secretMan.GetByName(ctx, "kc1")
+	require.Nil(t, err)
+	secret = pbutils.Clone(secret).(*corev1.Secret)
+	secret.Data = &corev1.Secret_Data{Type: &corev1.Secret_Data_Value{Value: getKubeconfig("https://kc1-new.example.com")}}
+	secretMan.Set(secret)
+	for _, cfgName := range []string{"", "inherited"} {
+		u, err := getUpstream(lb, cfgName, nil)
+		require.Nil(t, err)
+		assert.Equal(t, "kc1-new.example.com:443", u.HostPort)
+	}
 }
 
 func TestLoadBalancer(t *testing.T) {
@@ -368,7 +506,7 @@ func TestLoadBalancer(t *testing.T) {
 			},
 			Status: &corev1.Service_Status{},
 		})
-		lb := NewLbManager(fakeC.OcteliumC, vCache)
+		lb := NewLbManager(fakeC.OcteliumC, vCache, nil)
 
 		u, err := lb.GetUpstream(ctx, &coctovigilv1.AuthenticateAndAuthorizeResponse{
 			RequestContext: &corev1.RequestContext{
@@ -396,7 +534,7 @@ func TestLoadBalancer(t *testing.T) {
 			},
 			Status: &corev1.Service_Status{},
 		})
-		lb := NewLbManager(fakeC.OcteliumC, vCache)
+		lb := NewLbManager(fakeC.OcteliumC, vCache, nil)
 
 		u, err := lb.GetUpstream(ctx, &coctovigilv1.AuthenticateAndAuthorizeResponse{
 			RequestContext: &corev1.RequestContext{
@@ -439,7 +577,7 @@ func TestLoadBalancer(t *testing.T) {
 			},
 			Status: &corev1.Service_Status{},
 		})
-		lb := NewLbManager(fakeC.OcteliumC, vCache)
+		lb := NewLbManager(fakeC.OcteliumC, vCache, nil)
 
 		u, err := lb.GetUpstream(ctx, &coctovigilv1.AuthenticateAndAuthorizeResponse{
 			RequestContext: &corev1.RequestContext{
@@ -484,7 +622,7 @@ func TestLoadBalancer(t *testing.T) {
 			},
 			Status: &corev1.Service_Status{},
 		})
-		lb := NewLbManager(fakeC.OcteliumC, vCache)
+		lb := NewLbManager(fakeC.OcteliumC, vCache, nil)
 
 		u, err := lb.GetUpstream(ctx, &coctovigilv1.AuthenticateAndAuthorizeResponse{
 			RequestContext: &corev1.RequestContext{
@@ -552,7 +690,7 @@ func TestLoadBalancer(t *testing.T) {
 				ManagedService: &corev1.Service_Status_ManagedService{},
 			},
 		})
-		lb := NewLbManager(fakeC.OcteliumC, vCache)
+		lb := NewLbManager(fakeC.OcteliumC, vCache, nil)
 
 		u, err := lb.GetUpstream(ctx, &coctovigilv1.AuthenticateAndAuthorizeResponse{
 			RequestContext: &corev1.RequestContext{
@@ -574,7 +712,7 @@ func TestLoadBalancer(t *testing.T) {
 				},
 			},
 		})
-		lb := NewLbManager(fakeC.OcteliumC, vCache)
+		lb := NewLbManager(fakeC.OcteliumC, vCache, nil)
 
 		u, err := lb.GetUpstream(ctx, &coctovigilv1.AuthenticateAndAuthorizeResponse{
 			RequestContext: &corev1.RequestContext{
@@ -633,7 +771,7 @@ func TestSetUpstreamSession(t *testing.T) {
 	vCache, err := vcache.NewCache(ctx)
 	assert.Nil(t, err)
 	vCache.SetService(svc)
-	lb := NewLbManager(fakeC.OcteliumC, vCache)
+	lb := NewLbManager(fakeC.OcteliumC, vCache, nil)
 
 	err = usr.ConnectWithServeAll()
 	assert.Nil(t, err)
@@ -703,7 +841,7 @@ func TestGetUpstreamUsesAuthorizedConfiguration(t *testing.T) {
 		Status: &corev1.Service_Status{},
 	}
 	before := pbutils.Clone(svc)
-	lb := NewLbManager(nil, nil)
+	lb := NewLbManager(nil, nil, nil)
 	for _, tt := range []struct {
 		name   string
 		config *corev1.Service_Spec_Config
@@ -739,7 +877,7 @@ func TestUpstreamReconnectUsesNewConnection(t *testing.T) {
 		Spec:     &corev1.Service_Spec{},
 	}
 	vc.SetService(svc)
-	lb := NewLbManager(nil, vc)
+	lb := NewLbManager(nil, vc, nil)
 	old := newTestSession("session", "user", "service", 8080)
 	old.Status.Connection.Ed25519PublicKey = []byte("old-key")
 	lb.SetSession(old)

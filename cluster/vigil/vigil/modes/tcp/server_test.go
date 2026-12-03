@@ -318,7 +318,7 @@ func TestServer(t *testing.T) {
 		OctovigilC: octovigilC,
 		SecretMan:  secretMan,
 		// LogManager:   logManager,
-		LBManager: loadbalancer.NewLbManager(fakeC.OcteliumC, vCache),
+		LBManager: loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, nil),
 		// MetricsStore: metricsStore,
 	})
 	assert.Nil(t, err)
@@ -502,7 +502,7 @@ func TestServer(t *testing.T) {
 			OctovigilC: octovigilC,
 			SecretMan:  secretMan,
 			// LogManager:   logManager,
-			LBManager: loadbalancer.NewLbManager(fakeC.OcteliumC, vCache),
+			LBManager: loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, nil),
 			// MetricsStore: metricsStore,
 		})
 		assert.Nil(t, err)
@@ -643,7 +643,7 @@ func TestTLSHandshakeDeadline(t *testing.T) {
 		VCache:     vCache,
 		OctovigilC: octovigilC,
 		SecretMan:  secretMan,
-		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache),
+		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, nil),
 	})
 	assert.Nil(t, err)
 	err = srv.Run(ctx)
@@ -804,7 +804,7 @@ func TestUpstreamTLSFromConfigTLS(t *testing.T) {
 		VCache:     vCache,
 		OctovigilC: octovigilC,
 		SecretMan:  secretMan,
-		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache),
+		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, nil),
 	})
 	assert.Nil(t, err)
 	err = srv.Run(ctx)
@@ -976,7 +976,7 @@ func TestTCPProxyCancellation(t *testing.T) {
 			p := newProxy(&dctx{
 				id: t.Name(), conn: downstream, svcConfig: svc.Spec.Config,
 				authResp: &coctovigilv1.AuthenticateAndAuthorizeResponse{RequestContext: &corev1.RequestContext{Service: svc}},
-			}, loadbalancer.NewLbManager(nil, vc))
+			}, loadbalancer.NewLbManager(nil, vc, nil))
 			done := make(chan struct{})
 			go func() { defer close(done); p.serve(ctx, svc, nil, time.Now()) }()
 			backend, err := lis.AcceptTCP()
@@ -1177,7 +1177,7 @@ func TestServerHalfCloseSessionMetrics(t *testing.T) {
 	metricsReader := setTestMeterProvider(t)
 	srv, err := New(ctx, &modes.Opts{
 		OcteliumC: fakeC.OcteliumC, VCache: vCache, OctovigilC: octovigilC,
-		SecretMan: secretMan, LBManager: loadbalancer.NewLbManager(fakeC.OcteliumC, vCache),
+		SecretMan: secretMan, LBManager: loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, nil),
 	})
 	require.Nil(t, err)
 	t.Cleanup(func() { srv.Close() })

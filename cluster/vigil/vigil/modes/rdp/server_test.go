@@ -183,7 +183,7 @@ func TestServer(t *testing.T) {
 		VCache:     vCache,
 		OctovigilC: octovigilC,
 		SecretMan:  secretMan,
-		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache),
+		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, nil),
 	})
 	assert.Nil(t, err)
 	assert.Nil(t, srv.Run(ctx))

@@ -128,7 +128,7 @@ func TestProxyHostEval(t *testing.T) {
 			require.Nil(t, err)
 			s := &Server{
 				secretMan:  secrets,
-				lbManager:  loadbalancer.NewLbManager(client, cache),
+				lbManager:  loadbalancer.NewLbManager(client, cache, nil),
 				transports: newTransportCache(),
 				celEngine:  celEngine,
 			}

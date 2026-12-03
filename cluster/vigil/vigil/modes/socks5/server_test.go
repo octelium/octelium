@@ -391,7 +391,7 @@ func TestServer(t *testing.T) {
 		VCache:     vCache,
 		OctovigilC: octovigilC,
 		SecretMan:  secretMan,
-		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache),
+		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, nil),
 	})
 	assert.Nil(t, err)
 	err = srv.Run(ctx)
@@ -767,7 +767,7 @@ func newTestUpstreamProxy(upstreamAddr, targetAddr string) (*proxy, *corev1.Serv
 		authResp: &coctovigilv1.AuthenticateAndAuthorizeResponse{
 			RequestContext: &corev1.RequestContext{Service: svc},
 		},
-	}, loadbalancer.NewLbManager(nil, nil)), svc
+	}, loadbalancer.NewLbManager(nil, nil, nil)), svc
 }
 
 func TestGetUpstreamConn(t *testing.T) {

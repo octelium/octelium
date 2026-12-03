@@ -443,7 +443,7 @@ func (e *tstLLMEnv) start(t *testing.T, ctx context.Context,
 		VCache:     vCache,
 		OctovigilC: octovigilC,
 		SecretMan:  secretMan,
-		LBManager:  loadbalancer.NewLbManager(e.fakeC.OcteliumC, vCache),
+		LBManager:  loadbalancer.NewLbManager(e.fakeC.OcteliumC, vCache, nil),
 	})
 	assert.Nil(t, err)
 	err = srv.lbManager.Run(ctx)

@@ -683,7 +683,7 @@ func TestConnectUpstreamStalled(t *testing.T) {
 			startedAt := time.Now()
 			errCh := make(chan error, 1)
 			go func() {
-				errCh <- c.connect(ctx, loadbalancer.NewLbManager(nil, nil), svc, secretMan)
+				errCh <- c.connect(ctx, loadbalancer.NewLbManager(nil, nil, nil), svc, secretMan)
 			}()
 
 			select {

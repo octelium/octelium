@@ -17,6 +17,10 @@
 package k8sutils
 
 import (
+	"net/url"
+	"strconv"
+
+	"github.com/pkg/errors"
 	"go.yaml.in/yaml/v3"
 )
 
@@ -89,6 +93,37 @@ func (i *KubeConfig) GetCluster(context string) *KubeConfigCluster {
 	}
 
 	return nil
+}
+
+func (i *KubeConfig) GetServer(context string) (string, error) {
+	clstr := i.GetCluster(context)
+	if clstr == nil {
+		return "", errors.Errorf("No Cluster found in the Kubeconfig")
+	}
+
+	u, err := url.Parse(clstr.Cluster.Server)
+	if err != nil {
+		return "", errors.Errorf("Invalid Kubeconfig Cluster server URL")
+	}
+
+	switch u.Scheme {
+	case "https", "http":
+	default:
+		return "", errors.Errorf("The Kubeconfig Cluster server URL scheme must be https or http")
+	}
+
+	if u.Hostname() == "" {
+		return "", errors.Errorf("No host found in the Kubeconfig Cluster server URL")
+	}
+
+	if port := u.Port(); port != "" {
+		portNum, err := strconv.Atoi(port)
+		if err != nil || portNum < 1 || portNum > 65535 {
+			return "", errors.Errorf("Invalid port in the Kubeconfig Cluster server URL: %s", port)
+		}
+	}
+
+	return clstr.Cluster.Server, nil
 }
 
 func (i *KubeConfig) GetUser(context string) *KubeConfigUser {

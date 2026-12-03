@@ -516,7 +516,7 @@ result := {
 	})
 	assert.Nil(t, err)
 
-	lbManager := loadbalancer.NewLbManager(fakeC.OcteliumC, vCache)
+	lbManager := loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, nil)
 
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 	})

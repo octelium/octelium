@@ -444,7 +444,7 @@ func TestServer(t *testing.T) {
 		OctovigilC: octovigilC,
 		SecretMan:  secretMan,
 		// LogManager:   logManager,
-		LBManager: loadbalancer.NewLbManager(fakeC.OcteliumC, vCache),
+		LBManager: loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, nil),
 		// MetricsStore: metricsStore,
 	})
 	assert.Nil(t, err)
@@ -669,7 +669,7 @@ func TestServerTLS(t *testing.T) {
 		OctovigilC: octovigilC,
 		SecretMan:  secretMan,
 		// LogManager:   logManager,
-		LBManager: loadbalancer.NewLbManager(fakeC.OcteliumC, vCache),
+		LBManager: loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, nil),
 		// MetricsStore: metricsStore,
 	})
 	assert.Nil(t, err)

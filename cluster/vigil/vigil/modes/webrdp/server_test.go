@@ -218,7 +218,7 @@ func newServer(ctx context.Context, octeliumC octeliumc.ClientInterface, svc *co
 	return &Server{
 		octeliumC: octeliumC,
 		vCache:    vCache,
-		lbManager: loadbalancer.NewLbManager(octeliumC, vCache),
+		lbManager: loadbalancer.NewLbManager(octeliumC, vCache, nil),
 		secretMan: secretMan,
 	}, nil
 }

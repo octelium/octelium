@@ -106,7 +106,7 @@ func NewServer(ctx context.Context, opts *Opts) (*Server, error) {
 		return nil, err
 	}
 
-	ret.lbManager = loadbalancer.NewLbManager(octeliumC, ret.vCache)
+	ret.lbManager = loadbalancer.NewLbManager(octeliumC, ret.vCache, ret.secretMan)
 
 	ret.svcCtl.FnOnUpdate = func(ctx context.Context, new, old *corev1.Service) error {
 

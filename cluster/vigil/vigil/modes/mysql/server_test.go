@@ -168,7 +168,7 @@ func TestServer(t *testing.T) {
 		OctovigilC: octovigilC,
 		SecretMan:  secretMan,
 
-		LBManager: loadbalancer.NewLbManager(fakeC.OcteliumC, vCache),
+		LBManager: loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, nil),
 	})
 	assert.Nil(t, err)
 	err = srv.Run(ctx)
@@ -445,7 +445,7 @@ func TestHandshakeDeadline(t *testing.T) {
 		VCache:     vCache,
 		OctovigilC: octovigilC,
 		SecretMan:  secretMan,
-		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache),
+		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, nil),
 	})
 	assert.Nil(t, err)
 	err = srv.Run(ctx)
@@ -598,7 +598,7 @@ func newTestMySQLServer(t *testing.T, ctx context.Context, tst *tests.T,
 		VCache:     vCache,
 		OctovigilC: octovigilC,
 		SecretMan:  secretMan,
-		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache),
+		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, nil),
 	})
 	assert.Nil(t, err)
 	err = srv.Run(ctx)

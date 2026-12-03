@@ -76,7 +76,7 @@ func newTestGRPCServer(t *testing.T, upstreamAddr string) string {
 	require.Nil(t, err)
 	srv, err := New(ctx, &modes.Opts{
 		OcteliumC: tst.C.OcteliumC, VCache: vc, SecretMan: secretMan, OctovigilC: oc,
-		LBManager: loadbalancer.NewLbManager(tst.C.OcteliumC, vc),
+		LBManager: loadbalancer.NewLbManager(tst.C.OcteliumC, vc, nil),
 	})
 	require.Nil(t, err)
 	require.Nil(t, srv.Run(ctx))
