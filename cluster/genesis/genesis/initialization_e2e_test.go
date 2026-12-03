@@ -543,6 +543,7 @@ func TestInitializationResourceWriteRecoveryE2E(t *testing.T) {
 		{ucorev1.KindUser, "octelium"},
 		{ucorev1.KindSecret, "sys:ssh-ca"},
 		{ucorev1.KindSecret, "sys:ssh-svc-seed"},
+		{ucorev1.KindSecret, "sys:wg-psk-seed"},
 		{ucorev1.KindSecret, "sys:aes256-key-"},
 		{ucorev1.KindSecret, vutils.ClusterCertSecretName},
 		{ucorev1.KindSecret, "sys:bootstrap-config"},

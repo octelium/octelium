@@ -21,8 +21,10 @@ import (
 	"time"
 
 	"github.com/octelium/octelium/apis/main/userv1"
+	"github.com/octelium/octelium/pkg/utils/wgpsk"
 	"github.com/pkg/errors"
 	"go.uber.org/zap"
+	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -30,6 +32,20 @@ const (
 	gatewayRouteCheckTimeout = 250 * time.Millisecond
 	gatewayRouteCheckPort    = 51820
 )
+
+func (c *Controller) getGatewayPresharedKey(gw *userv1.Gateway) (wgtypes.Key, error) {
+	if len(c.c.Connection.GetWireguardPresharedKeyRoot()) == 0 ||
+		!gw.GetWireguard().GetUsePresharedKey() {
+		return wgtypes.Key{}, nil
+	}
+
+	psk, err := wgpsk.DerivePresharedKey(c.c.Connection.WireguardPresharedKeyRoot, gw.Id)
+	if err != nil {
+		return wgtypes.Key{}, err
+	}
+
+	return wgtypes.NewKey(psk)
+}
 
 func (c *Controller) AddGateway(ctx context.Context, gw *userv1.Gateway) error {
 	c.mu.Lock()

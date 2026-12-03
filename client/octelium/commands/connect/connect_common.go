@@ -129,6 +129,7 @@ func (c *Connector) sendInitializeRequest(streamC userv1.MainService_ConnectClie
 
 					return defaultESOCKS5Port
 				}(),
+				WireguardPresharedKey: !c.isQUICV0() && os.Getenv("OCTELIUM_WG_PSK") == "true",
 			},
 		},
 	}

@@ -36,10 +36,12 @@ import (
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/octelium/octelium/cluster/common/tests/tstuser"
 	"github.com/octelium/octelium/cluster/common/vutils"
+	"github.com/octelium/octelium/cluster/common/wgutils"
 	"github.com/octelium/octelium/cluster/gwagent/gwagent/gw"
 	gwtests "github.com/octelium/octelium/cluster/gwagent/internal/tests"
 	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/octelium/octelium/pkg/utils/utilrand"
+	"github.com/octelium/octelium/pkg/utils/wgpsk"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -169,6 +171,151 @@ func TestIsConnWG(t *testing.T) {
 	}))
 }
 
+func newPresharedKeySession(t *testing.T, usePresharedKey bool, addr string) *corev1.Session {
+	peerKey, err := wgtypes.GeneratePrivateKey()
+	require.Nil(t, err)
+	pubKey := peerKey.PublicKey()
+
+	return &corev1.Session{
+		Metadata: &metav1.Metadata{
+			Name: utilrand.GetRandomStringCanonical(8),
+			Uid:  vutils.UUIDv4(),
+		},
+		Status: &corev1.Session_Status{
+			Connection: &corev1.Session_Status_Connection{
+				Type:                  corev1.Session_Status_Connection_WIREGUARD,
+				X25519PublicKey:       pubKey[:],
+				WireguardPresharedKey: usePresharedKey,
+				Addresses:             []*metav1.DualStackNetwork{{V4: addr}},
+			},
+		},
+	}
+}
+
+func TestGetPresharedKey(t *testing.T) {
+	seed := utilrand.GetRandomBytesMust(32)
+	gwObj := &corev1.Gateway{
+		Metadata: &metav1.Metadata{
+			Uid: vutils.UUIDv4(),
+		},
+		Status: &corev1.Gateway_Status{
+			Id: utilrand.GetRandomStringCanonical(8),
+		},
+	}
+
+	gwKey, err := wgtypes.GeneratePrivateKey()
+	require.Nil(t, err)
+
+	{
+		ctl := &Wg{gw: gwObj}
+		for _, usePresharedKey := range []bool{false, true} {
+			ret, err := ctl.getPresharedKey(newPresharedKeySession(t, usePresharedKey, "100.65.0.10/32"))
+			require.Nil(t, err)
+			require.NotNil(t, ret)
+			assert.Equal(t, wgtypes.Key{}, *ret)
+		}
+		assert.Empty(t, ctl.getPresharedKeyPublicKey(gwKey))
+	}
+
+	{
+		ctl := &Wg{gw: gwObj, pskSeed: seed}
+
+		ret, err := ctl.getPresharedKey(newPresharedKeySession(t, false, "100.65.0.10/32"))
+		require.Nil(t, err)
+		require.NotNil(t, ret)
+		assert.Equal(t, wgtypes.Key{}, *ret)
+
+		sess := newPresharedKeySession(t, true, "100.65.0.10/32")
+		ret, err = ctl.getPresharedKey(sess)
+		require.Nil(t, err)
+		require.NotNil(t, ret)
+		assert.NotEqual(t, wgtypes.Key{}, *ret)
+
+		root, err := wgutils.DerivePresharedKeyRoot(seed, sess.Metadata.Uid, sess.Status.Connection.X25519PublicKey)
+		require.Nil(t, err)
+		expected, err := wgpsk.DerivePresharedKey(root, gwObj.Status.Id)
+		require.Nil(t, err)
+		assert.Equal(t, expected, ret[:])
+
+		other, err := ctl.getPresharedKey(newPresharedKeySession(t, true, "100.65.0.10/32"))
+		require.Nil(t, err)
+		assert.NotEqual(t, *ret, *other)
+
+		assert.Equal(t, gwKey.PublicKey().String(), ctl.getPresharedKeyPublicKey(gwKey))
+
+		invalid := newPresharedKeySession(t, true, "100.65.0.10/32")
+		invalid.Status.Connection.X25519PublicKey = []byte{1, 2, 3}
+		_, err = ctl.getPresharedKey(invalid)
+		assert.NotNil(t, err)
+	}
+}
+
+func TestWgPresharedKey(t *testing.T) {
+	if os.Geteuid() != 0 {
+		t.Skip("The WireGuard device requires root")
+	}
+	gwtests.LockGateway(t)
+	tst, err := tests.Initialize(nil)
+	require.Nil(t, err)
+	t.Cleanup(func() { tst.Destroy() })
+	t.Setenv(vutils.MultusConfDirEnv, t.TempDir())
+	ctx := t.Context()
+	client := tst.C.OcteliumC
+	node := fakeNode("node-psk")
+
+	seed, err := wgutils.GetPresharedKeySeed(ctx, client)
+	require.Nil(t, err)
+
+	key, err := wgtypes.GeneratePrivateKey()
+	require.Nil(t, err)
+	require.Nil(t, gw.InitGateway(ctx, []string{"1.2.3.4"}, node, client, 0,
+		&metav1.ObjectReference{Name: "default", Uid: vutils.UUIDv4()}, key, true))
+	ctl, err := New(ctx, node, client, key, seed)
+	require.Nil(t, err)
+	t.Cleanup(func() { ctl.Cleanup() })
+
+	gwObj, err := client.CoreC().GetGateway(ctx, &rmetav1.GetOptions{Name: ctl.gwName})
+	require.Nil(t, err)
+	assert.True(t, vutils.GatewayToUser(gwObj).Wireguard.UsePresharedKey)
+
+	pskSess := newPresharedKeySession(t, true, "100.65.0.11/32")
+	plainSess := newPresharedKeySession(t, false, "100.65.0.12/32")
+	require.Nil(t, ctl.doAddConnection(pskSess))
+	require.Nil(t, ctl.doAddConnection(plainSess))
+
+	expected, err := wgutils.GetSessionPresharedKey(seed, pskSess, gwObj.Status.Id)
+	require.Nil(t, err)
+
+	assertPeers := func() {
+		dev, err := ctl.client.Device(devName)
+		require.Nil(t, err)
+
+		pskPeer := findPeer(dev, getSessionPubKey(t, pskSess))
+		require.NotNil(t, pskPeer)
+		assert.Equal(t, expected, pskPeer.PresharedKey[:])
+
+		plainPeer := findPeer(dev, getSessionPubKey(t, plainSess))
+		require.NotNil(t, plainPeer)
+		assert.Equal(t, wgtypes.Key{}, plainPeer.PresharedKey)
+	}
+
+	assertPeers()
+
+	require.Nil(t, ctl.doUpdateConnection(pskSess))
+	require.Nil(t, ctl.doUpdateConnection(plainSess))
+	assertPeers()
+
+	require.Nil(t, ctl.doRotateKey(ctx, gwObj))
+	rotated, err := client.CoreC().GetGateway(ctx, &rmetav1.GetOptions{Name: ctl.gwName})
+	require.Nil(t, err)
+	assert.NotEqual(t, key.PublicKey().String(), rotated.Status.Wireguard.PublicKey)
+	assert.Equal(t, rotated.Status.Wireguard.PublicKey, rotated.Status.Wireguard.PresharedKeyPublicKey)
+	assert.True(t, vutils.GatewayToUser(rotated).Wireguard.UsePresharedKey)
+	assertPeers()
+
+	require.Nil(t, ctl.Cleanup())
+}
+
 func TestWg(t *testing.T) {
 
 	{
@@ -204,10 +351,10 @@ func TestWg(t *testing.T) {
 	err = gw.InitGateway(ctx, []string{"1.2.3.4"}, node, fakeC.OcteliumC, 0, &metav1.ObjectReference{
 		Name: "default",
 		Uid:  vutils.UUIDv4(),
-	}, privateKey)
+	}, privateKey, false)
 	assert.NotNil(t, err, "%+v", err)
 
-	wgC, err := New(ctx, node, fakeC.OcteliumC, privateKey)
+	wgC, err := New(ctx, node, fakeC.OcteliumC, privateKey, nil)
 	require.Nil(t, err, "%+v", err)
 	t.Cleanup(func() { assert.Nil(t, wgC.Cleanup()) })
 
@@ -685,8 +832,8 @@ func TestWgKeyRotation(t *testing.T) {
 	key, err := wgtypes.GeneratePrivateKey()
 	require.Nil(t, err)
 	require.Nil(t, gw.InitGateway(ctx, []string{"1.2.3.4"}, node, client, 0,
-		&metav1.ObjectReference{Name: "default", Uid: vutils.UUIDv4()}, key))
-	ctl, err := New(ctx, node, client, key)
+		&metav1.ObjectReference{Name: "default", Uid: vutils.UUIDv4()}, key, false))
+	ctl, err := New(ctx, node, client, key, nil)
 	require.Nil(t, err)
 	t.Cleanup(func() { ctl.Cleanup() })
 	cc, err := client.CoreV1Utils().GetClusterConfig(ctx)

@@ -46,6 +46,7 @@ import (
 	"github.com/octelium/octelium/cluster/common/postgresutils"
 	"github.com/octelium/octelium/cluster/common/redisutils"
 	"github.com/octelium/octelium/cluster/common/vutils"
+	"github.com/octelium/octelium/cluster/common/wgutils"
 	"github.com/octelium/octelium/cluster/genesis/genesis/components"
 	"github.com/octelium/octelium/cluster/genesis/genesis/genesisutils"
 	"github.com/octelium/octelium/cluster/rscserver/rscserver"
@@ -206,6 +207,10 @@ func (g *Genesis) RunInit(ctx context.Context, o *InitOpts) error {
 	}
 
 	if err := g.createSSHServiceSeedSecret(ctx); err != nil {
+		return err
+	}
+
+	if err := g.createWireGuardPSKSeedSecret(ctx); err != nil {
 		return err
 	}
 
@@ -1058,9 +1063,17 @@ func (g *Genesis) createSSHCA(ctx context.Context) error {
 }
 
 func (g *Genesis) createSSHServiceSeedSecret(ctx context.Context) error {
+	return g.createSeedSecret(ctx, "sys:ssh-svc-seed")
+}
+
+func (g *Genesis) createWireGuardPSKSeedSecret(ctx context.Context) error {
+	return g.createSeedSecret(ctx, wgutils.PresharedKeySeedSecretName)
+}
+
+func (g *Genesis) createSeedSecret(ctx context.Context, name string) error {
 	_, err := createInitResource(ctx, &corev1.Secret{
 		Metadata: &metav1.Metadata{
-			Name:           "sys:ssh-svc-seed",
+			Name:           name,
 			IsSystem:       true,
 			IsSystemHidden: true,
 			IsUserHidden:   true,
@@ -1080,7 +1093,7 @@ func (g *Genesis) createSSHServiceSeedSecret(ctx context.Context) error {
 		return err
 	}
 
-	zap.L().Debug("Created SSH Service seed Secret")
+	zap.L().Debug("Created seed Secret", zap.String("name", name))
 
 	return nil
 }

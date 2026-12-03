@@ -15,6 +15,7 @@
 package controller
 
 import (
+	"bytes"
 	"context"
 	stderrors "errors"
 	"net"
@@ -493,7 +494,8 @@ func (c *Controller) SetConnectionState(state *userv1.ConnectionState) error {
 	c.c.Connection = state
 
 	apply := c.reconfigure
-	if isGatewaysEqual(old.GetGateways(), state.GetGateways()) {
+	if isGatewaysEqual(old.GetGateways(), state.GetGateways()) &&
+		bytes.Equal(old.GetWireguardPresharedKeyRoot(), state.GetWireguardPresharedKeyRoot()) {
 		apply = c.reconfigureNetwork
 	}
 

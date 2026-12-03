@@ -34,12 +34,15 @@ import (
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/octelium/octelium/cluster/common/tests/tstuser"
 	"github.com/octelium/octelium/cluster/common/userctx"
+	"github.com/octelium/octelium/cluster/common/wgutils"
 	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/octelium/octelium/pkg/grpcerr"
 	"github.com/octelium/octelium/pkg/utils/utilrand"
+	"github.com/octelium/octelium/pkg/utils/wgpsk"
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -235,6 +238,145 @@ func TestDoInitConnectType(t *testing.T) {
 		assert.NotEmpty(t, sess.Status.Connection.X25519PublicKey)
 		assert.NotEmpty(t, sess.Status.Connection.Ed25519PublicKey)
 	}
+}
+
+func TestDoInitConnectWireGuardPresharedKey(t *testing.T) {
+	ctx := context.Background()
+
+	tst, err := tests.Initialize(nil)
+	assert.Nil(t, err)
+	t.Cleanup(func() {
+		tst.Destroy()
+	})
+	usrSrv, adminSrv := newFakeServers(tst.C)
+
+	getSess := func(uid string) *corev1.Session {
+		sess, err := tst.C.OcteliumC.CoreC().GetSession(ctx, &rmetav1.GetOptions{Uid: uid})
+		assert.Nil(t, err, "%+v", err)
+		return sess
+	}
+
+	seed, err := wgutils.GetPresharedKeySeed(ctx, tst.C.OcteliumC)
+	require.NoError(t, err)
+
+	gwID := utilrand.GetRandomStringCanonical(8)
+
+	tcs := []struct {
+		name     string
+		req      *userv1.ConnectRequest_Initialize
+		expected bool
+	}{
+		{
+			name:     "not-requested",
+			req:      &userv1.ConnectRequest_Initialize{},
+			expected: false,
+		},
+		{
+			name: "requested",
+			req: &userv1.ConnectRequest_Initialize{
+				WireguardPresharedKey: true,
+			},
+			expected: true,
+		},
+		{
+			name: "requested-wireguard",
+			req: &userv1.ConnectRequest_Initialize{
+				ConnectionType:        userv1.ConnectRequest_Initialize_WIREGUARD,
+				WireguardPresharedKey: true,
+			},
+			expected: true,
+		},
+		{
+			name: "requested-quicv0",
+			req: &userv1.ConnectRequest_Initialize{
+				ConnectionType:        userv1.ConnectRequest_Initialize_QUICV0,
+				WireguardPresharedKey: true,
+			},
+			expected: false,
+		},
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			usrT, err := tstuser.NewUserWithType(tst.C.OcteliumC, adminSrv, usrSrv, nil,
+				corev1.User_Spec_HUMAN, corev1.Session_Status_CLIENT)
+			require.NoError(t, err)
+
+			resp, err := usrSrv.DoInitConnect(usrT.Ctx(), tc.req)
+			require.NoError(t, err)
+			require.NotNil(t, resp.GetState())
+
+			sess := getSess(usrT.Session.Metadata.Uid)
+			assert.Equal(t, tc.expected, sess.Status.Connection.WireguardPresharedKey)
+
+			if !tc.expected {
+				assert.Empty(t, resp.GetState().WireguardPresharedKeyRoot)
+				return
+			}
+
+			privK, err := wgtypes.NewKey(resp.GetState().X25519Key)
+			require.NoError(t, err)
+			pubK := privK.PublicKey()
+			assert.Equal(t, pubK[:], sess.Status.Connection.X25519PublicKey)
+
+			root, err := wgutils.DerivePresharedKeyRoot(seed, sess.Metadata.Uid, sess.Status.Connection.X25519PublicKey)
+			require.NoError(t, err)
+			assert.Equal(t, root, resp.GetState().WireguardPresharedKeyRoot)
+
+			clientKey, err := wgpsk.DerivePresharedKey(resp.GetState().WireguardPresharedKeyRoot, gwID)
+			require.NoError(t, err)
+			gwKey, err := wgutils.GetSessionPresharedKey(seed, sess, gwID)
+			require.NoError(t, err)
+			assert.Equal(t, gwKey, clientKey)
+		})
+	}
+
+	t.Run("reconnect", func(t *testing.T) {
+		usrT, err := tstuser.NewUserWithType(tst.C.OcteliumC, adminSrv, usrSrv, nil,
+			corev1.User_Spec_HUMAN, corev1.Session_Status_CLIENT)
+		require.NoError(t, err)
+
+		resp1, err := usrSrv.DoInitConnect(usrT.Ctx(), &userv1.ConnectRequest_Initialize{
+			WireguardPresharedKey: true,
+		})
+		require.NoError(t, err)
+		usrT.Resync()
+
+		resp2, err := usrSrv.DoInitConnect(usrT.Ctx(), &userv1.ConnectRequest_Initialize{
+			WireguardPresharedKey: true,
+		})
+		require.NoError(t, err)
+
+		assert.Len(t, resp1.GetState().WireguardPresharedKeyRoot, 32)
+		assert.Len(t, resp2.GetState().WireguardPresharedKeyRoot, 32)
+		assert.NotEqual(t, resp1.GetState().WireguardPresharedKeyRoot, resp2.GetState().WireguardPresharedKeyRoot)
+	})
+
+	t.Run("missing-seed", func(t *testing.T) {
+		sec, err := tst.C.OcteliumC.CoreC().GetSecret(ctx, &rmetav1.GetOptions{
+			Name: wgutils.PresharedKeySeedSecretName,
+		})
+		require.NoError(t, err)
+		_, err = tst.C.OcteliumC.CoreC().DeleteSecret(ctx, &rmetav1.DeleteOptions{
+			Uid: sec.Metadata.Uid,
+		})
+		require.NoError(t, err)
+
+		usrT, err := tstuser.NewUserWithType(tst.C.OcteliumC, adminSrv, usrSrv, nil,
+			corev1.User_Spec_HUMAN, corev1.Session_Status_CLIENT)
+		require.NoError(t, err)
+
+		resp, err := usrSrv.DoInitConnect(usrT.Ctx(), &userv1.ConnectRequest_Initialize{
+			WireguardPresharedKey: true,
+		})
+		require.NoError(t, err)
+		assert.Empty(t, resp.GetState().WireguardPresharedKeyRoot)
+		assert.NotEmpty(t, resp.GetState().X25519Key)
+
+		sess := getSess(usrT.Session.Metadata.Uid)
+		assert.True(t, sess.Status.IsConnected)
+		assert.False(t, sess.Status.Connection.WireguardPresharedKey)
+	})
 }
 
 func TestDoInitConnectEmbeddedServers(t *testing.T) {

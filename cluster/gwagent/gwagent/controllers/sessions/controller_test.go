@@ -142,8 +142,8 @@ func TestWireGuardController(t *testing.T) {
 	key, err := wgtypes.GeneratePrivateKey()
 	require.Nil(t, err)
 	require.Nil(t, gw.InitGateway(t.Context(), []string{"1.2.3.4"}, node, tst.C.OcteliumC, 0,
-		&metav1.ObjectReference{Name: "default", Uid: vutils.UUIDv4()}, key))
-	wgCtl, err := wg.New(t.Context(), node, tst.C.OcteliumC, key)
+		&metav1.ObjectReference{Name: "default", Uid: vutils.UUIDv4()}, key, false))
+	wgCtl, err := wg.New(t.Context(), node, tst.C.OcteliumC, key, nil)
 	require.Nil(t, err)
 	ctx, cancel := context.WithCancel(t.Context())
 	require.Nil(t, wgCtl.Run(ctx))
@@ -214,8 +214,8 @@ func newTstWireGuardController(t *testing.T) (*Controller, *wgctrl.Client, *test
 	key, err := wgtypes.GeneratePrivateKey()
 	require.Nil(t, err)
 	require.Nil(t, gw.InitGateway(t.Context(), []string{"1.2.3.4"}, node, tst.C.OcteliumC, 0,
-		&metav1.ObjectReference{Name: "default", Uid: vutils.UUIDv4()}, key))
-	wgCtl, err := wg.New(t.Context(), node, tst.C.OcteliumC, key)
+		&metav1.ObjectReference{Name: "default", Uid: vutils.UUIDv4()}, key, false))
+	wgCtl, err := wg.New(t.Context(), node, tst.C.OcteliumC, key, nil)
 	require.Nil(t, err)
 	ctx, cancel := context.WithCancel(t.Context())
 	require.Nil(t, wgCtl.Run(ctx))

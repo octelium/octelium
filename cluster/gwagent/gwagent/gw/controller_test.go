@@ -707,7 +707,7 @@ func TestGetGatewaySetsIndex(t *testing.T) {
 
 	regionRef := &metav1.ObjectReference{Uid: "region-uid", Name: "default"}
 
-	gw, err := getGateway(3, []string{"1.2.3.4"}, node, &privateKey, c, 2, regionRef)
+	gw, err := getGateway(3, []string{"1.2.3.4"}, node, &privateKey, c, 2, regionRef, false)
 	assert.Nil(t, err)
 
 	assert.NotNil(t, gw.Status.Index)
@@ -755,13 +755,13 @@ func TestDoUpdateGatewayHostname(t *testing.T) {
 	assert.Nil(t, err)
 
 	{
-		gw, err := doUpdateGateway(ctx, octeliumC, cc, node, nil, 0, privateKey)
+		gw, err := doUpdateGateway(ctx, octeliumC, cc, node, nil, 0, privateKey, false)
 		assert.Nil(t, err)
 		assert.Nil(t, gw)
 	}
 
 	gwObject, err := getGateway(0, []string{"1.2.3.4"}, node, &privateKey, cc, 0,
-		&metav1.ObjectReference{Uid: vutils.UUIDv4(), Name: "default"})
+		&metav1.ObjectReference{Uid: vutils.UUIDv4(), Name: "default"}, false)
 	assert.Nil(t, err)
 
 	gwObject.Status.Hostname = fmt.Sprintf("_gw-%s.%s", gwObject.Status.Id, cc.Status.Domain)
@@ -769,7 +769,7 @@ func TestDoUpdateGatewayHostname(t *testing.T) {
 	_, err = octeliumC.CoreC().CreateGateway(ctx, gwObject)
 	assert.Nil(t, err)
 
-	gw, err := doUpdateGateway(ctx, octeliumC, cc, node, []string{"5.6.7.8"}, 0, privateKey)
+	gw, err := doUpdateGateway(ctx, octeliumC, cc, node, []string{"5.6.7.8"}, 0, privateKey, false)
 	assert.Nil(t, err)
 	assert.Equal(t, gwObject.Status.Id, gw.Status.Id)
 	assert.Equal(t,
@@ -930,7 +930,7 @@ func TestGetGateway(t *testing.T) {
 			cc.Status.Domain = "example.com"
 			before := time.Now()
 			gw, err := getGateway(2, []string{"1.2.3.4", "2001:4860::1"}, node,
-				&privateKey, cc, 1, regionRef)
+				&privateKey, cc, 1, regionRef, false)
 			require.Nil(t, err)
 			assert.Equal(t, k8sutils.GetGatewayName(node), gw.Metadata.Name)
 			assert.Equal(t, regionRef, gw.Status.RegionRef)
@@ -959,7 +959,7 @@ func TestGetGateway(t *testing.T) {
 	}
 
 	cc := fakeClusterConfig("invalid", "", corev1.ClusterConfig_Status_NetworkConfig_V4_ONLY, 1, 2)
-	gw, err := getGateway(0, nil, node, &privateKey, cc, 0, regionRef)
+	gw, err := getGateway(0, nil, node, &privateKey, cc, 0, regionRef, false)
 	assert.NotNil(t, err)
 	assert.Nil(t, gw)
 }
@@ -1073,7 +1073,7 @@ func TestInitGateway(t *testing.T) {
 		}}
 		privateKey, err := wgtypes.GeneratePrivateKey()
 		require.Nil(t, err)
-		require.Nil(t, InitGateway(ctx, []string{"1.2.3.4"}, node, client, 0, regionRef, privateKey))
+		require.Nil(t, InitGateway(ctx, []string{"1.2.3.4"}, node, client, 0, regionRef, privateKey, false))
 		gw, err := client.CoreC().GetGateway(ctx, &rmetav1.GetOptions{Name: k8sutils.GetGatewayName(node)})
 		require.Nil(t, err)
 		assert.Equal(t, int32(i), gw.Status.GetIndex())
@@ -1086,7 +1086,7 @@ func TestInitGateway(t *testing.T) {
 
 		rotatedKey, err := wgtypes.GeneratePrivateKey()
 		require.Nil(t, err)
-		require.Nil(t, InitGateway(ctx, []string{"5.6.7.8"}, node, client, 0, regionRef, rotatedKey))
+		require.Nil(t, InitGateway(ctx, []string{"5.6.7.8"}, node, client, 0, regionRef, rotatedKey, false))
 		updated, err := client.CoreC().GetGateway(ctx, &rmetav1.GetOptions{Name: gw.Metadata.Name})
 		require.Nil(t, err)
 		assert.Equal(t, gw.Metadata.Uid, updated.Metadata.Uid)
@@ -1095,7 +1095,83 @@ func TestInitGateway(t *testing.T) {
 		assert.Equal(t, gw.Status.GetIndex(), updated.Status.GetIndex())
 		assert.Equal(t, rotatedKey.PublicKey().String(), updated.Status.Wireguard.PublicKey)
 		assert.Equal(t, []string{"5.6.7.8"}, updated.Status.PublicIPs)
+		assert.Empty(t, updated.Status.Wireguard.PresharedKeyPublicKey)
+		assert.False(t, vutils.GatewayToUser(updated).Wireguard.UsePresharedKey)
 	}
+}
+
+func TestGetPresharedKeyPublicKey(t *testing.T) {
+	privateKey, err := wgtypes.GeneratePrivateKey()
+	require.Nil(t, err)
+
+	assert.Empty(t, getPresharedKeyPublicKey(privateKey, false))
+	assert.Equal(t, privateKey.PublicKey().String(), getPresharedKeyPublicKey(privateKey, true))
+}
+
+func TestInitGatewayPresharedKey(t *testing.T) {
+	ctx := t.Context()
+	tst, err := tests.Initialize(nil)
+	require.Nil(t, err)
+	t.Cleanup(func() {
+		tst.Destroy()
+	})
+	t.Setenv(vutils.MultusConfDirEnv, t.TempDir())
+	client := tst.C.OcteliumC
+	regionRef := &metav1.ObjectReference{Name: "default", Uid: vutils.UUIDv4()}
+	node := &k8scorev1.Node{ObjectMeta: k8smetav1.ObjectMeta{
+		Name: "node-psk", UID: types.UID("node-uid-psk"),
+	}}
+
+	getGW := func() *corev1.Gateway {
+		gw, err := client.CoreC().GetGateway(ctx, &rmetav1.GetOptions{Name: k8sutils.GetGatewayName(node)})
+		require.Nil(t, err)
+		return gw
+	}
+
+	initGW := func(usePresharedKey bool) wgtypes.Key {
+		privateKey, err := wgtypes.GeneratePrivateKey()
+		require.Nil(t, err)
+		require.Nil(t, InitGateway(ctx, []string{"1.2.3.4"}, node, client, 0, regionRef, privateKey, usePresharedKey))
+		return privateKey
+	}
+
+	key := initGW(true)
+	gw := getGW()
+	id := gw.Status.Id
+	require.NotEmpty(t, id)
+	assert.Equal(t, key.PublicKey().String(), gw.Status.Wireguard.PublicKey)
+	assert.Equal(t, key.PublicKey().String(), gw.Status.Wireguard.PresharedKeyPublicKey)
+	assert.True(t, vutils.GatewayToUser(gw).Wireguard.UsePresharedKey)
+	assert.Equal(t, id, vutils.GatewayToUser(gw).Id)
+
+	key = initGW(false)
+	gw = getGW()
+	assert.Equal(t, id, gw.Status.Id)
+	assert.Equal(t, key.PublicKey().String(), gw.Status.Wireguard.PublicKey)
+	assert.Empty(t, gw.Status.Wireguard.PresharedKeyPublicKey)
+	assert.False(t, vutils.GatewayToUser(gw).Wireguard.UsePresharedKey)
+
+	key = initGW(true)
+	gw = getGW()
+	assert.Equal(t, key.PublicKey().String(), gw.Status.Wireguard.PresharedKeyPublicKey)
+	assert.True(t, vutils.GatewayToUser(gw).Wireguard.UsePresharedKey)
+
+	{
+		legacyKey, err := wgtypes.GeneratePrivateKey()
+		require.Nil(t, err)
+		gw.Status.Wireguard.PublicKey = legacyKey.PublicKey().String()
+		_, err = client.CoreC().UpdateGateway(ctx, gw)
+		require.Nil(t, err)
+		gw = getGW()
+		assert.Equal(t, key.PublicKey().String(), gw.Status.Wireguard.PresharedKeyPublicKey)
+		assert.False(t, vutils.GatewayToUser(gw).Wireguard.UsePresharedKey)
+	}
+
+	key = initGW(true)
+	gw = getGW()
+	assert.Equal(t, id, gw.Status.Id)
+	assert.Equal(t, key.PublicKey().String(), gw.Status.Wireguard.PresharedKeyPublicKey)
+	assert.True(t, vutils.GatewayToUser(gw).Wireguard.UsePresharedKey)
 }
 
 func TestDoUpdateGateway(t *testing.T) {
@@ -1107,7 +1183,7 @@ func TestDoUpdateGateway(t *testing.T) {
 	for _, name := range []string{"legacyV4", "legacyV6", "invalidCIDR", "missingID", "getError", "updateError"} {
 		t.Run(name, func(t *testing.T) {
 			gw, err := getGateway(2, []string{"1.2.3.4"}, node, &key, cc, 1,
-				&metav1.ObjectReference{Name: "region-1", Uid: vutils.UUIDv4()})
+				&metav1.ObjectReference{Name: "region-1", Uid: vutils.UUIDv4()}, false)
 			require.Nil(t, err)
 			gw.Status.Index = nil
 			gw.Status.Wireguard = nil
@@ -1137,7 +1213,7 @@ func TestDoUpdateGateway(t *testing.T) {
 					return updated, nil
 				},
 			}}
-			updated, err := doUpdateGateway(t.Context(), client, cc, node, nil, 1, key)
+			updated, err := doUpdateGateway(t.Context(), client, cc, node, nil, 1, key, false)
 			if name == "getError" || name == "updateError" {
 				assert.ErrorIs(t, err, expected)
 				assert.Nil(t, updated)
@@ -1209,7 +1285,7 @@ func TestInitGatewayErrors(t *testing.T) {
 						return nil, expected
 					}
 					if name == "createdAfterLock" && gets == 2 {
-						return getGateway(0, []string{"1.2.3.4"}, node, &key, cc, 0, regionRef)
+						return getGateway(0, []string{"1.2.3.4"}, node, &key, cc, 0, regionRef, false)
 					}
 					return nil, status.Error(codes.NotFound, "not found")
 				},
@@ -1252,7 +1328,7 @@ func TestInitGatewayErrors(t *testing.T) {
 					return &rlockv1.UnlockResponse{}, expected
 				},
 			}}
-			err := InitGateway(t.Context(), []string{"1.2.3.4"}, node, client, 0, regionRef, key)
+			err := InitGateway(t.Context(), []string{"1.2.3.4"}, node, client, 0, regionRef, key, false)
 			if name == "createdAfterLock" || name == "unlock" {
 				assert.Nil(t, err)
 			} else {

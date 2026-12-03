@@ -83,6 +83,11 @@ func (c *Controller) getWgConf() (*conf.Config, error) {
 			return nil, err
 		}
 
+		psk, err := c.getGatewayPresharedKey(gw)
+		if err != nil {
+			return nil, err
+		}
+
 		allowedIPs := []netip.Prefix{}
 		for _, svcCIDR := range gw.CIDRs {
 
@@ -100,6 +105,7 @@ func (c *Controller) getWgConf() (*conf.Config, error) {
 
 		peers = append(peers, conf.Peer{
 			PublicKey:           *key,
+			PresharedKey:        conf.Key(psk),
 			AllowedIPs:          allowedIPs,
 			PersistentKeepalive: keepalive,
 			Endpoint: conf.Endpoint{

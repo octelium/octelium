@@ -26,6 +26,7 @@ import (
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/common/k8sutils"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
+	"github.com/octelium/octelium/cluster/common/wgutils"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	"github.com/octelium/octelium/pkg/common/pbutils"
@@ -63,6 +64,7 @@ type Wg struct {
 	gwName    string
 	gw        *corev1.Gateway
 	cc        *corev1.ClusterConfig
+	pskSeed   []byte
 
 	opCh   chan *op
 	doneCh chan struct{}
@@ -70,7 +72,7 @@ type Wg struct {
 	closeOnce sync.Once
 }
 
-func New(ctx context.Context, node *k8scorev1.Node, octeliumC octeliumc.ClientInterface, initPrivateKey wgtypes.Key) (*Wg, error) {
+func New(ctx context.Context, node *k8scorev1.Node, octeliumC octeliumc.ClientInterface, initPrivateKey wgtypes.Key, pskSeed []byte) (*Wg, error) {
 	client, err := wgctrl.New()
 	if err != nil {
 		return nil, err
@@ -81,6 +83,7 @@ func New(ctx context.Context, node *k8scorev1.Node, octeliumC octeliumc.ClientIn
 		gwName:    k8sutils.GetGatewayName(node),
 		opCh:      make(chan *op, opQueueSize),
 		doneCh:    make(chan struct{}),
+		pskSeed:   pskSeed,
 	}
 
 	gw, err := octeliumC.CoreC().GetGateway(ctx, &rmetav1.GetOptions{Name: ret.gwName})
@@ -221,6 +224,32 @@ func (wg *Wg) doOp(o *op) error {
 	}
 }
 
+func (wg *Wg) getPresharedKey(sess *corev1.Session) (*wgtypes.Key, error) {
+	if len(wg.pskSeed) == 0 || !sess.Status.Connection.WireguardPresharedKey {
+		return &wgtypes.Key{}, nil
+	}
+
+	psk, err := wgutils.GetSessionPresharedKey(wg.pskSeed, sess, wg.gw.Status.Id)
+	if err != nil {
+		return nil, err
+	}
+
+	ret, err := wgtypes.NewKey(psk)
+	if err != nil {
+		return nil, err
+	}
+
+	return &ret, nil
+}
+
+func (wg *Wg) getPresharedKeyPublicKey(privateKey wgtypes.Key) string {
+	if len(wg.pskSeed) == 0 {
+		return ""
+	}
+
+	return privateKey.PublicKey().String()
+}
+
 func (wg *Wg) doAddConnection(sess *corev1.Session) error {
 
 	zap.L().Debug("Adding wg for Session", zap.String("sess", sess.Metadata.Name))
@@ -230,11 +259,17 @@ func (wg *Wg) doAddConnection(sess *corev1.Session) error {
 		return err
 	}
 
+	psk, err := wg.getPresharedKey(sess)
+	if err != nil {
+		return err
+	}
+
 	return wg.client.ConfigureDevice(devName, wgtypes.Config{
 		ReplacePeers: false,
 		Peers: []wgtypes.PeerConfig{
 			{
 				PublicKey:         connPubKey,
+				PresharedKey:      psk,
 				ReplaceAllowedIPs: true,
 				AllowedIPs:        getAllowedIPs(sess),
 			},
@@ -251,11 +286,17 @@ func (wg *Wg) doUpdateConnection(sess *corev1.Session) error {
 		return err
 	}
 
+	psk, err := wg.getPresharedKey(sess)
+	if err != nil {
+		return err
+	}
+
 	return wg.client.ConfigureDevice(devName, wgtypes.Config{
 		ReplacePeers: false,
 		Peers: []wgtypes.PeerConfig{
 			{
 				PublicKey:         connPubKey,
+				PresharedKey:      psk,
 				ReplaceAllowedIPs: true,
 				UpdateOnly:        true,
 				AllowedIPs:        getAllowedIPs(sess),
@@ -386,6 +427,7 @@ func (wg *Wg) doRotateKey(ctx context.Context, gw *corev1.Gateway) error {
 	}
 
 	gw.Status.Wireguard.PublicKey = privateKey.PublicKey().String()
+	gw.Status.Wireguard.PresharedKeyPublicKey = wg.getPresharedKeyPublicKey(privateKey)
 	gw.Status.Wireguard.KeyRotatedAt = pbutils.Now()
 
 	_, err = wg.octeliumC.CoreC().UpdateGateway(ctx, gw)

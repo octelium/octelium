@@ -34,6 +34,7 @@ import (
 	"github.com/octelium/octelium/cluster/common/upstream"
 	"github.com/octelium/octelium/cluster/common/userctx"
 	"github.com/octelium/octelium/cluster/common/vutils"
+	"github.com/octelium/octelium/cluster/common/wgutils"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	"github.com/octelium/octelium/pkg/common/pbutils"
@@ -551,11 +552,18 @@ func (s *Server) doInitConnect(ctx context.Context,
 		}
 	}
 
+	wgPSKRoot := s.getWireGuardPresharedKeyRoot(ctx, req, sess)
+	if len(wgPSKRoot) > 0 {
+		sess.Status.Connection.WireguardPresharedKey = true
+	}
+
 	connState, err := getConnectionState(ctx, s.octeliumC, sess, cc, privateKey, ed25519Priv)
 	if err != nil {
 		s.releaseConnectionAddresses(ctx, sess)
 		return nil, nil, err
 	}
+
+	connState.GetState().WireguardPresharedKeyRoot = wgPSKRoot
 
 	_, err = s.octeliumC.CoreC().UpdateSession(ctx, sess)
 	if err != nil {
@@ -566,6 +574,29 @@ func (s *Server) doInitConnect(ctx context.Context,
 	}
 
 	return connState, sess.Status.Connection, nil
+}
+
+func (s *Server) getWireGuardPresharedKeyRoot(ctx context.Context,
+	req *userv1.ConnectRequest_Initialize, sess *corev1.Session) []byte {
+	if !req.WireguardPresharedKey ||
+		sess.Status.Connection.Type != corev1.Session_Status_Connection_WIREGUARD {
+		return nil
+	}
+
+	seed, err := wgutils.GetPresharedKeySeed(ctx, s.octeliumC)
+	if err != nil {
+		zap.L().Warn("Could not get the WireGuard preshared key seed", zap.Error(err))
+		return nil
+	}
+
+	ret, err := wgutils.DerivePresharedKeyRoot(seed,
+		sess.Metadata.Uid, sess.Status.Connection.X25519PublicKey)
+	if err != nil {
+		zap.L().Warn("Could not derive the WireGuard preshared key root", zap.Error(err))
+		return nil
+	}
+
+	return ret
 }
 
 func (s *Server) releaseConnectionAddresses(ctx context.Context, sess *corev1.Session) {

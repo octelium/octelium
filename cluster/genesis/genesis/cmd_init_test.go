@@ -443,6 +443,15 @@ func TestRunInit(t *testing.T) {
 			assert.Equal(t, "_r-default", region.Status.PublicHostname)
 		}
 
+		wgSeedBeforeUpgrade, err := g.octeliumC.CoreC().GetSecret(ctx, &rmetav1.GetOptions{
+			Name: "sys:wg-psk-seed",
+		})
+		assert.Nil(t, err)
+		assert.Len(t, wgSeedBeforeUpgrade.Data.GetValueBytes(), 32)
+		assert.True(t, wgSeedBeforeUpgrade.Metadata.IsSystem)
+		assert.True(t, wgSeedBeforeUpgrade.Metadata.IsSystemHidden)
+		assert.True(t, wgSeedBeforeUpgrade.Metadata.IsUserHidden)
+
 		{
 			err = g.RunUpgrade(ctx, nil)
 			assert.Nil(t, err, "%+v", err)
@@ -463,6 +472,12 @@ func TestRunInit(t *testing.T) {
 			})
 			assert.Nil(t, err)
 			assert.Equal(t, regionHostname, region.Status.PublicHostname)
+
+			wgSeed, err := g.octeliumC.CoreC().GetSecret(ctx, &rmetav1.GetOptions{
+				Name: "sys:wg-psk-seed",
+			})
+			assert.Nil(t, err)
+			assert.True(t, pbutils.IsEqual(wgSeedBeforeUpgrade, wgSeed))
 		}
 
 		{
@@ -525,6 +540,15 @@ func TestRunInit(t *testing.T) {
 			assert.Nil(t, err)
 			_, err = g.octeliumC.CoreC().DeleteSecret(ctx, &rmetav1.DeleteOptions{
 				Uid: seed.Metadata.Uid,
+			})
+			assert.Nil(t, err)
+
+			wgSeed, err := g.octeliumC.CoreC().GetSecret(ctx, &rmetav1.GetOptions{
+				Name: "sys:wg-psk-seed",
+			})
+			assert.Nil(t, err)
+			_, err = g.octeliumC.CoreC().DeleteSecret(ctx, &rmetav1.DeleteOptions{
+				Uid: wgSeed.Metadata.Uid,
 			})
 			assert.Nil(t, err)
 
@@ -606,6 +630,11 @@ func TestRunInit(t *testing.T) {
 			})
 			assert.True(t, grpcerr.IsNotFound(err), "%+v", err)
 
+			_, err = g.octeliumC.CoreC().GetSecret(ctx, &rmetav1.GetOptions{
+				Name: "sys:wg-psk-seed",
+			})
+			assert.True(t, grpcerr.IsNotFound(err), "%+v", err)
+
 			svc1, err := g.octeliumC.CoreC().GetService(ctx, &rmetav1.GetOptions{
 				Name: "svc1.default",
 			})
@@ -649,6 +678,13 @@ func TestRunInit(t *testing.T) {
 				Name: "sys:ssh-svc-seed",
 			})
 			assert.Nil(t, err)
+
+			newWGSeed, err := g.octeliumC.CoreC().GetSecret(ctx, &rmetav1.GetOptions{
+				Name: "sys:wg-psk-seed",
+			})
+			assert.Nil(t, err)
+			assert.Len(t, newWGSeed.Data.GetValueBytes(), 32)
+			assert.NotEqual(t, wgSeed.Data.GetValueBytes(), newWGSeed.Data.GetValueBytes())
 
 			svc1, err = g.octeliumC.CoreC().GetService(ctx, &rmetav1.GetOptions{
 				Name: "svc1.default",

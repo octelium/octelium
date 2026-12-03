@@ -110,6 +110,14 @@ func (g *Genesis) RunUpgrade(ctx context.Context, o *UpgradeOpts) error {
 		return err
 	}
 
+	isDefaultRegion := ucorev1.ToRegion(regionV).IsDefault()
+
+	if isDefaultRegion {
+		if err := retryUpgrade(ctx, g.createWireGuardPSKSeedSecret); err != nil {
+			return errors.Wrap(err, "Could not ensure WireGuard preshared key seed")
+		}
+	}
+
 	zap.L().Debug("Installing components")
 
 	if err := g.installComponents(ctx,
@@ -119,8 +127,6 @@ func (g *Genesis) RunUpgrade(ctx context.Context, o *UpgradeOpts) error {
 		}); err != nil {
 		return err
 	}
-
-	isDefaultRegion := ucorev1.ToRegion(regionV).IsDefault()
 
 	if isDefaultRegion {
 		if err := g.upgradeClusterResources(ctx, clusterCfg, regionV); err != nil {

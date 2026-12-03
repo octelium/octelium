@@ -71,8 +71,14 @@ func (c *Controller) setWGDev() error {
 			return err
 		}
 
+		psk, err := c.getGatewayPresharedKey(gw)
+		if err != nil {
+			return err
+		}
+
 		peers = append(peers, wgtypes.PeerConfig{
 			PublicKey:         gwPubK,
+			PresharedKey:      &psk,
 			AllowedIPs:        allowedIPs,
 			ReplaceAllowedIPs: true,
 			Endpoint:          endpoint,

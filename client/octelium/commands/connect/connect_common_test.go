@@ -405,7 +405,7 @@ func clearTestConnectEnv(t *testing.T) {
 		"OCTELIUM_QUIC", "OCTELIUM_FULL_DNS", "OCTELIUM_KEEPALIVE", "OCTELIUM_MTU",
 		"OCTELIUM_ESSH", "OCTELIUM_ESSH_USER", "OCTELIUM_ESSH_PORT", "OCTELIUM_ESSH_IP_ADDRS",
 		"OCTELIUM_ESOCKS5", "OCTELIUM_ESOCKS5_PORT", "OCTELIUM_ESOCKS5_IP_ADDRS",
-		"OCTELIUM_LOCAL_DNS_SERVER",
+		"OCTELIUM_LOCAL_DNS_SERVER", "OCTELIUM_WG_PSK",
 	} {
 		t.Setenv(key, "")
 	}
@@ -626,6 +626,34 @@ func TestSendInitializeRequestNegotiation(t *testing.T) {
 			}, init.ServiceOptions.Services)
 			assert.GreaterOrEqual(t, init.ServiceOptions.PortStart, int32(20000))
 			assert.LessOrEqual(t, init.ServiceOptions.PortStart, int32(24000))
+		})
+	}
+}
+
+func TestSendInitializeRequestWireGuardPresharedKey(t *testing.T) {
+	for _, tt := range []struct {
+		name       string
+		env        string
+		tunnelMode string
+		want       bool
+	}{
+		{name: "unset", env: "", want: false},
+		{name: "enabled", env: "true", want: true},
+		{name: "disabled", env: "false", want: false},
+		{name: "invalid", env: "1", want: false},
+		{name: "quicv0", env: "true", tunnelMode: "quicv0", want: false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			clearTestConnectEnv(t)
+			t.Setenv("OCTELIUM_WG_PSK", tt.env)
+			c, err := NewConnector("example.com", &Opts{L3Mode: "both", TunnelMode: tt.tunnelMode})
+			require.NoError(t, err)
+			var got *userv1.ConnectRequest
+			require.NoError(t, c.sendInitializeRequest(&testConnectStream{sendFn: func(req *userv1.ConnectRequest) error {
+				got = req
+				return nil
+			}}, nil))
+			assert.Equal(t, tt.want, got.GetInitialize().GetWireguardPresharedKey())
 		})
 	}
 }

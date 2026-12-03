@@ -20,6 +20,7 @@ import (
 	"context"
 	"os"
 	"slices"
+	"time"
 
 	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
@@ -29,12 +30,14 @@ import (
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/cluster/common/watchers"
+	"github.com/octelium/octelium/cluster/common/wgutils"
 	secretcontroller "github.com/octelium/octelium/cluster/gwagent/gwagent/controllers/secrets"
 	sesscontroller "github.com/octelium/octelium/cluster/gwagent/gwagent/controllers/sessions"
 	"github.com/octelium/octelium/cluster/gwagent/gwagent/gw"
 	"github.com/octelium/octelium/cluster/gwagent/gwagent/quicv0"
 	"github.com/octelium/octelium/cluster/gwagent/gwagent/wg"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
+	"github.com/octelium/octelium/pkg/grpcerr"
 	"github.com/pkg/errors"
 	"go.uber.org/zap"
 	"golang.org/x/sys/unix"
@@ -44,6 +47,11 @@ import (
 	"k8s.io/client-go/util/retry"
 
 	k8scorev1 "k8s.io/api/core/v1"
+)
+
+const (
+	wgPSKSeedMaxAttempts   = 5
+	wgPSKSeedRetryInterval = 2 * time.Second
 )
 
 type Server struct {
@@ -121,12 +129,14 @@ func (s *Server) Run(ctx context.Context) error {
 		return err
 	}
 
+	wgPSKSeed := getWireGuardPresharedKeySeed(ctx, s.octeliumC)
+
 	if err := gw.InitGateway(ctx,
-		s.publicIPs, node, s.octeliumC, s.regionIndex, s.regionRef, initWGPrivateKey); err != nil {
+		s.publicIPs, node, s.octeliumC, s.regionIndex, s.regionRef, initWGPrivateKey, len(wgPSKSeed) > 0); err != nil {
 		return errors.Errorf("Could not init Gateway: %+v", err)
 	}
 
-	wgC, err := wg.New(ctx, node, s.octeliumC, initWGPrivateKey)
+	wgC, err := wg.New(ctx, node, s.octeliumC, initWGPrivateKey, wgPSKSeed)
 	if err != nil {
 		return err
 	}
@@ -181,6 +191,32 @@ func (s *Server) Run(ctx context.Context) error {
 
 	zap.L().Debug("Gateway agent is now running", zap.String("node", s.nodeName))
 
+	return nil
+}
+
+func getWireGuardPresharedKeySeed(ctx context.Context, octeliumC octeliumc.ClientInterface) []byte {
+	for i := 0; i < wgPSKSeedMaxAttempts; i++ {
+		seed, err := wgutils.GetPresharedKeySeed(ctx, octeliumC)
+		if err == nil {
+			zap.L().Debug("WireGuard preshared keys are enabled")
+			return seed
+		}
+
+		if !grpcerr.IsUnavailable(err) {
+			zap.L().Warn("WireGuard preshared keys are disabled", zap.Error(err))
+			return nil
+		}
+
+		zap.L().Debug("Could not get the WireGuard preshared key seed. Retrying...", zap.Error(err))
+
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(wgPSKSeedRetryInterval):
+		}
+	}
+
+	zap.L().Warn("Could not get the WireGuard preshared key seed. WireGuard preshared keys are disabled")
 	return nil
 }
 

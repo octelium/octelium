@@ -46,8 +46,14 @@ func (c *Controller) SetGatewayWGPeer(gw *userv1.Gateway) error {
 		return err
 	}
 
+	psk, err := c.getGatewayPresharedKey(gw)
+	if err != nil {
+		return err
+	}
+
 	peerCfg := wgtypes.PeerConfig{
 		PublicKey:         gwPubK,
+		PresharedKey:      &psk,
 		AllowedIPs:        allowedIPs,
 		ReplaceAllowedIPs: true,
 		Endpoint:          endpoint,

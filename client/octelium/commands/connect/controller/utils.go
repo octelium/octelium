@@ -45,7 +45,14 @@ func (c *Controller) toUAPI() (string, error) {
 		if err != nil {
 			return "", err
 		}
+		psk, err := c.getGatewayPresharedKey(gw)
+		if err != nil {
+			return "", err
+		}
 		output.WriteString(fmt.Sprintf("public_key=%s\n", wgKeyB64ToHex(gw.Wireguard.PublicKey)))
+		if psk != (wgtypes.Key{}) {
+			output.WriteString(fmt.Sprintf("preshared_key=%s\n", hex.EncodeToString(psk[:])))
+		}
 		output.WriteString(fmt.Sprintf("endpoint=%s\n", endpoint.String()))
 		output.WriteString(fmt.Sprintf("persistent_keepalive_interval=%d\n", c.c.Preferences.KeepAliveSeconds))
 
@@ -100,6 +107,10 @@ func fromUAPI(arg string) *wgtypes.Config {
 				PublicKey: keyFromHex(val),
 				Endpoint:  &net.UDPAddr{},
 			})
+		case "preshared_key":
+			idx := len(ret.Peers) - 1
+			psk := keyFromHex(val)
+			ret.Peers[idx].PresharedKey = &psk
 		case "allowed_ip":
 			idx := len(ret.Peers) - 1
 			_, ipnet, _ := net.ParseCIDR(val)

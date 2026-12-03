@@ -486,69 +486,84 @@ func TestUpgradeAuthenticatorMigrationSkipsExplicitStates(t *testing.T) {
 }
 
 func TestUpgradeSeedPreservationAndRetry(t *testing.T) {
-	for _, point := range []string{"existing", "legacy-empty", "new", "read-outage", "create-before", "create-after", "permission"} {
-		t.Run(point, func(t *testing.T) {
-			var stored *corev1.Secret
-			if point == "existing" || point == "legacy-empty" {
-				stored = &corev1.Secret{Metadata: &metav1.Metadata{Name: "sys:ssh-svc-seed", Uid: "legacy-seed"}, Data: &corev1.Secret_Data{Type: &corev1.Secret_Data_ValueBytes{ValueBytes: []byte("preserve existing seed bytes")}}}
-				if point == "legacy-empty" {
-					stored.Data = nil
+	for _, seed := range []struct {
+		name   string
+		create func(*Genesis, context.Context) error
+	}{
+		{name: "sys:ssh-svc-seed", create: (*Genesis).createSSHServiceSeedSecret},
+		{name: "sys:wg-psk-seed", create: (*Genesis).createWireGuardPSKSeedSecret},
+	} {
+		for _, point := range []string{"existing", "legacy-empty", "new", "read-outage", "create-before", "create-after", "permission"} {
+			t.Run(seed.name+"/"+point, func(t *testing.T) {
+				var stored *corev1.Secret
+				if point == "existing" || point == "legacy-empty" {
+					stored = &corev1.Secret{Metadata: &metav1.Metadata{Name: seed.name, Uid: "legacy-seed"}, Data: &corev1.Secret_Data{Type: &corev1.Secret_Data_ValueBytes{ValueBytes: []byte("preserve existing seed bytes")}}}
+					if point == "legacy-empty" {
+						stored.Data = nil
+					}
 				}
-			}
-			reads, creates := 0, 0
-			var created *corev1.Secret
-			c := &upgradeTestCore{
-				getSecret: func(_ context.Context, o *rmetav1.GetOptions) (*corev1.Secret, error) {
-					assert.Equal(t, "sys:ssh-svc-seed", o.Name)
-					reads++
-					if point == "permission" {
-						return nil, status.Error(codes.PermissionDenied, "seed read denied")
-					}
-					if point == "read-outage" && reads == 1 {
-						return nil, status.Error(codes.Unavailable, "seed read outage")
-					}
-					if stored == nil {
-						return nil, status.Error(codes.NotFound, "seed missing")
-					}
-					return stored, nil
-				},
-				createSecret: func(_ context.Context, secret *corev1.Secret) (*corev1.Secret, error) {
-					creates++
-					if point == "create-before" && creates == 1 {
-						return nil, status.Error(codes.Unavailable, "seed write outage")
-					}
-					stored = proto.Clone(secret).(*corev1.Secret)
-					created = proto.Clone(secret).(*corev1.Secret)
-					if point == "create-after" && creates == 1 {
-						return nil, status.Error(codes.Unavailable, "seed write response lost")
-					}
-					return secret, nil
-				},
-			}
-			g := upgradeTestGenesis(c)
-			err := retryUpgrade(t.Context(), g.createSSHServiceSeedSecret)
-			if point == "permission" {
-				require.True(t, grpcerr.IsPermissionDenied(err))
-				assert.Zero(t, creates)
-				return
-			}
-			require.NoError(t, err)
-			before := proto.Clone(stored)
-			require.NoError(t, retryUpgrade(t.Context(), g.createSSHServiceSeedSecret))
-			assert.True(t, proto.Equal(before, stored))
-			switch point {
-			case "existing", "legacy-empty":
-				assert.Zero(t, creates)
-			case "create-before":
-				assert.Equal(t, 2, creates)
-			default:
-				assert.Equal(t, 1, creates)
-			}
-			if created != nil {
-				assert.True(t, proto.Equal(created, stored))
-				assert.Len(t, stored.Data.GetValueBytes(), 32)
-			}
-		})
+				reads, creates := 0, 0
+				var created *corev1.Secret
+				c := &upgradeTestCore{
+					getSecret: func(_ context.Context, o *rmetav1.GetOptions) (*corev1.Secret, error) {
+						assert.Equal(t, seed.name, o.Name)
+						reads++
+						if point == "permission" {
+							return nil, status.Error(codes.PermissionDenied, "seed read denied")
+						}
+						if point == "read-outage" && reads == 1 {
+							return nil, status.Error(codes.Unavailable, "seed read outage")
+						}
+						if stored == nil {
+							return nil, status.Error(codes.NotFound, "seed missing")
+						}
+						return stored, nil
+					},
+					createSecret: func(_ context.Context, secret *corev1.Secret) (*corev1.Secret, error) {
+						creates++
+						if point == "create-before" && creates == 1 {
+							return nil, status.Error(codes.Unavailable, "seed write outage")
+						}
+						stored = proto.Clone(secret).(*corev1.Secret)
+						created = proto.Clone(secret).(*corev1.Secret)
+						if point == "create-after" && creates == 1 {
+							return nil, status.Error(codes.Unavailable, "seed write response lost")
+						}
+						return secret, nil
+					},
+				}
+				g := upgradeTestGenesis(c)
+				createSeed := func(ctx context.Context) error {
+					return seed.create(g, ctx)
+				}
+				err := retryUpgrade(t.Context(), createSeed)
+				if point == "permission" {
+					require.True(t, grpcerr.IsPermissionDenied(err))
+					assert.Zero(t, creates)
+					return
+				}
+				require.NoError(t, err)
+				before := proto.Clone(stored)
+				require.NoError(t, retryUpgrade(t.Context(), createSeed))
+				assert.True(t, proto.Equal(before, stored))
+				switch point {
+				case "existing", "legacy-empty":
+					assert.Zero(t, creates)
+				case "create-before":
+					assert.Equal(t, 2, creates)
+				default:
+					assert.Equal(t, 1, creates)
+				}
+				if created != nil {
+					assert.True(t, proto.Equal(created, stored))
+					assert.Len(t, stored.Data.GetValueBytes(), 32)
+					assert.Equal(t, seed.name, stored.Metadata.Name)
+					assert.True(t, stored.Metadata.IsSystem)
+					assert.True(t, stored.Metadata.IsSystemHidden)
+					assert.True(t, stored.Metadata.IsUserHidden)
+				}
+			})
+		}
 	}
 }
 
@@ -696,10 +711,11 @@ func TestUpgradeRetryPolicy(t *testing.T) {
 
 func TestRequiredUpgradeRecoveryE2E(t *testing.T) {
 	for _, tc := range []struct {
-		name, point string
-		code        codes.Code
-		once        bool
-		missingSeed bool
+		name, point   string
+		code          codes.Code
+		once          bool
+		missingSeed   bool
+		missingWGSeed bool
 	}{
 		{name: "service-list-denied", point: "service-list", code: codes.PermissionDenied},
 		{name: "service-write-denied", point: "service", code: codes.PermissionDenied},
@@ -717,6 +733,10 @@ func TestRequiredUpgradeRecoveryE2E(t *testing.T) {
 		{name: "seed-response-lost", point: "seed-create-after", code: codes.Unavailable, once: true, missingSeed: true},
 		{name: "authenticator-response-lost", point: "authenticator-after", code: codes.Unavailable, once: true},
 		{name: "version-response-lost", point: "version-after", code: codes.Unavailable, once: true},
+		{name: "wg-seed-read-denied", point: "wg-seed-read", code: codes.PermissionDenied},
+		{name: "wg-seed-create-denied", point: "wg-seed-create", code: codes.PermissionDenied, missingWGSeed: true},
+		{name: "wg-seed-read-recovers", point: "wg-seed-read", code: codes.Unavailable, once: true},
+		{name: "wg-seed-response-lost", point: "wg-seed-create-after", code: codes.Unavailable, once: true, missingWGSeed: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newInitializationFixture(t)
@@ -736,6 +756,9 @@ func TestRequiredUpgradeRecoveryE2E(t *testing.T) {
 					if kind == ucorev1.KindSecret && object.GetMetadata().Name == "sys:ssh-svc-seed" {
 						return inject("seed-read")
 					}
+					if kind == ucorev1.KindSecret && object.GetMetadata().Name == "sys:wg-psk-seed" {
+						return inject("wg-seed-read")
+					}
 					if kind == ucorev1.KindAuthenticator && object.GetMetadata().Name == "legacy-authenticator" {
 						return inject("authenticator-read")
 					}
@@ -745,11 +768,17 @@ func TestRequiredUpgradeRecoveryE2E(t *testing.T) {
 					if kind == ucorev1.KindSecret && object.GetMetadata().Name == "sys:ssh-svc-seed" {
 						return inject("seed-create")
 					}
+					if kind == ucorev1.KindSecret && object.GetMetadata().Name == "sys:wg-psk-seed" {
+						return inject("wg-seed-create")
+					}
 					return nil
 				},
 				PostCreate: func(_ context.Context, object umetav1.ResourceObjectI, _, _, kind string) error {
 					if kind == ucorev1.KindSecret && object.GetMetadata().Name == "sys:ssh-svc-seed" {
 						return inject("seed-create-after")
+					}
+					if kind == ucorev1.KindSecret && object.GetMetadata().Name == "sys:wg-psk-seed" {
+						return inject("wg-seed-create-after")
 					}
 					return nil
 				},
@@ -787,6 +816,10 @@ func TestRequiredUpgradeRecoveryE2E(t *testing.T) {
 							if err := getInitializationResource(ctx, f.db, ucorev1.KindSecret, "sys:ssh-svc-seed", &seed); err != nil {
 								return err
 							}
+							var wgSeed corev1.Secret
+							if err := getInitializationResource(ctx, f.db, ucorev1.KindSecret, "sys:wg-psk-seed", &wgSeed); err != nil {
+								return err
+							}
 							return inject("version")
 						}
 					}
@@ -819,6 +852,12 @@ func TestRequiredUpgradeRecoveryE2E(t *testing.T) {
 			require.NoError(t, err)
 			if tc.missingSeed {
 				_, err = client.DeleteSecret(t.Context(), &rmetav1.DeleteOptions{Uid: seed.Metadata.Uid})
+				require.NoError(t, err)
+			}
+			wgSeed, err := client.GetSecret(t.Context(), &rmetav1.GetOptions{Name: "sys:wg-psk-seed"})
+			require.NoError(t, err)
+			if tc.missingWGSeed {
+				_, err = client.DeleteSecret(t.Context(), &rmetav1.DeleteOptions{Uid: wgSeed.Metadata.Uid})
 				require.NoError(t, err)
 			}
 			keys := initializationSecrets(t, f.db)
@@ -912,6 +951,14 @@ func TestRequiredUpgradeRecoveryE2E(t *testing.T) {
 				assert.Len(t, currentSeed.Data.GetValueBytes(), 32)
 			} else {
 				assert.True(t, proto.Equal(seed, currentSeed))
+			}
+			currentWGSeed, err := client.GetSecret(t.Context(), &rmetav1.GetOptions{Name: "sys:wg-psk-seed"})
+			require.NoError(t, err)
+			if tc.missingWGSeed {
+				assert.Len(t, currentWGSeed.Data.GetValueBytes(), 32)
+				assert.NotEqual(t, wgSeed.Data.GetValueBytes(), currentWGSeed.Data.GetValueBytes())
+			} else {
+				assert.True(t, proto.Equal(wgSeed, currentWGSeed))
 			}
 			f.checkPreserved(t)
 		})

@@ -68,7 +68,7 @@ func InitGateway(ctx context.Context,
 	node *k8scorev1.Node,
 
 	octeliumC octeliumc.ClientInterface,
-	regionIdx int, regionRef *metav1.ObjectReference, privateKey wgtypes.Key) error {
+	regionIdx int, regionRef *metav1.ObjectReference, privateKey wgtypes.Key, usePresharedKey bool) error {
 
 	cc, err := octeliumC.CoreV1Utils().GetClusterConfig(ctx)
 	if err != nil {
@@ -76,7 +76,7 @@ func InitGateway(ctx context.Context,
 	}
 
 	{
-		gw, err := doUpdateGateway(ctx, octeliumC, cc, node, publicIPs, regionIdx, privateKey)
+		gw, err := doUpdateGateway(ctx, octeliumC, cc, node, publicIPs, regionIdx, privateKey, usePresharedKey)
 		if err != nil {
 			return err
 		}
@@ -111,7 +111,7 @@ func InitGateway(ctx context.Context,
 	zap.L().Debug("Acquired the Gateway index lock", zap.String("region", regionRef.Name))
 
 	{
-		gw, err := doUpdateGateway(ctx, octeliumC, cc, node, publicIPs, regionIdx, privateKey)
+		gw, err := doUpdateGateway(ctx, octeliumC, cc, node, publicIPs, regionIdx, privateKey, usePresharedKey)
 		if err != nil {
 			return err
 		}
@@ -128,7 +128,7 @@ func InitGateway(ctx context.Context,
 	zap.L().Debug("Found an available Gateway index",
 		zap.Int("index", nodeIdx), zap.String("node", node.Name))
 
-	gwObject, err := getGateway(nodeIdx, publicIPs, node, &privateKey, cc, regionIdx, regionRef)
+	gwObject, err := getGateway(nodeIdx, publicIPs, node, &privateKey, cc, regionIdx, regionRef, usePresharedKey)
 	if err != nil {
 		return errors.Errorf("Could not create gw for node: %s: %+v", node.Name, err)
 	}
@@ -151,7 +151,8 @@ func doUpdateGateway(ctx context.Context,
 	node *k8scorev1.Node,
 	publicIPs []string,
 	regionIdx int,
-	privateKey wgtypes.Key) (*corev1.Gateway, error) {
+	privateKey wgtypes.Key,
+	usePresharedKey bool) (*corev1.Gateway, error) {
 
 	gw, err := octeliumC.CoreC().GetGateway(ctx, &rmetav1.GetOptions{Name: k8sutils.GetGatewayName(node)})
 	if err != nil {
@@ -168,6 +169,7 @@ func doUpdateGateway(ctx context.Context,
 		gw.Status.Wireguard = &corev1.Gateway_Status_WireGuard{}
 	}
 	gw.Status.Wireguard.PublicKey = privateKey.PublicKey().String()
+	gw.Status.Wireguard.PresharedKeyPublicKey = getPresharedKeyPublicKey(privateKey, usePresharedKey)
 	gw.Status.Wireguard.KeyRotatedAt = pbutils.Now()
 
 	if len(publicIPs) > 0 {
@@ -454,7 +456,15 @@ func getAvailableGatewayIndex(ctx context.Context,
 		regionRef.Name, maxIdx)
 }
 
-func getGateway(nodeIdx int, publicIPs []string, node *k8scorev1.Node, privateKey *wgtypes.Key, cc *corev1.ClusterConfig, regionIdx int, regionRef *metav1.ObjectReference) (*corev1.Gateway, error) {
+func getPresharedKeyPublicKey(privateKey wgtypes.Key, usePresharedKey bool) string {
+	if !usePresharedKey {
+		return ""
+	}
+
+	return privateKey.PublicKey().String()
+}
+
+func getGateway(nodeIdx int, publicIPs []string, node *k8scorev1.Node, privateKey *wgtypes.Key, cc *corev1.ClusterConfig, regionIdx int, regionRef *metav1.ObjectReference, usePresharedKey bool) (*corev1.Gateway, error) {
 
 	gwCIDR := &metav1.DualStackNetwork{}
 
@@ -490,9 +500,10 @@ func getGateway(nodeIdx int, publicIPs []string, node *k8scorev1.Node, privateKe
 			Cidr:  gwCIDR,
 			Index: new(int32(nodeIdx)),
 			Wireguard: &corev1.Gateway_Status_WireGuard{
-				PublicKey:    privateKey.PublicKey().String(),
-				KeyRotatedAt: pbutils.Now(),
-				Port:         int32(ucorev1.ToClusterConfig(cc).GetGatewayPortWireGuard()),
+				PublicKey:             privateKey.PublicKey().String(),
+				PresharedKeyPublicKey: getPresharedKeyPublicKey(*privateKey, usePresharedKey),
+				KeyRotatedAt:          pbutils.Now(),
+				Port:                  int32(ucorev1.ToClusterConfig(cc).GetGatewayPortWireGuard()),
 			},
 			Quicv0: &corev1.Gateway_Status_QUICV0{
 				Port: int32(ucorev1.ToClusterConfig(cc).GetGatewayPortQUICv0()),

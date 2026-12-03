@@ -166,6 +166,54 @@ func TestCertificateReadiness(t *testing.T) {
 	assert.False(t, vutils.IsCertReady(sec))
 }
 
+func TestGatewayToUser(t *testing.T) {
+	newGW := func(publicKey, presharedKeyPublicKey string) *corev1.Gateway {
+		return &corev1.Gateway{
+			Status: &corev1.Gateway_Status{
+				Id:        "gw123456",
+				Hostname:  "octelium-gw-gw123456.example.com",
+				PublicIPs: []string{"1.2.3.4"},
+				Cidr: &metav1.DualStackNetwork{
+					V4: "10.0.0.0/24",
+					V6: "fd00::/112",
+				},
+				Wireguard: &corev1.Gateway_Status_WireGuard{
+					Port:                  53820,
+					PublicKey:             publicKey,
+					PresharedKeyPublicKey: presharedKeyPublicKey,
+				},
+			},
+		}
+	}
+
+	{
+		gw := vutils.GatewayToUser(newGW("pub-1", ""))
+		assert.Equal(t, "gw123456", gw.Id)
+		assert.Equal(t, "octelium-gw-gw123456.example.com", gw.Hostname)
+		assert.Equal(t, []string{"1.2.3.4"}, gw.Addresses)
+		assert.Equal(t, []string{"10.0.0.0/24", "fd00::/112"}, gw.CIDRs)
+		assert.Equal(t, int32(53820), gw.Wireguard.Port)
+		assert.Equal(t, "pub-1", gw.Wireguard.PublicKey)
+		assert.False(t, gw.Wireguard.UsePresharedKey)
+		assert.Nil(t, gw.Quicv0)
+	}
+
+	{
+		gw := vutils.GatewayToUser(newGW("pub-1", "pub-1"))
+		assert.True(t, gw.Wireguard.UsePresharedKey)
+	}
+
+	{
+		gw := vutils.GatewayToUser(newGW("pub-2", "pub-1"))
+		assert.False(t, gw.Wireguard.UsePresharedKey)
+	}
+
+	{
+		gw := vutils.GatewayToUser(newGW("", ""))
+		assert.False(t, gw.Wireguard.UsePresharedKey)
+	}
+}
+
 func TestGetServiceFullNameFromName(t *testing.T) {
 
 	tst, err := tests.Initialize(nil)
