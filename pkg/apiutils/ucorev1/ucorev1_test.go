@@ -302,6 +302,36 @@ func TestDeviceIsPostureUsable(t *testing.T) {
 	}
 }
 
+func TestServiceUpstreamEndpointsKubeconfig(t *testing.T) {
+	getService := func(cfg string) *Service {
+		ret := &corev1.Service{}
+		assert.Nil(t, pbutils.UnmarshalJSON([]byte(`{
+			"metadata": {
+				"name": "k8s.default",
+				"specLabels": {"k8s-kubeconfig-url-default": "https://stale.example.com:6443"}
+			},
+			"spec": {"mode": "KUBERNETES", "config": `+cfg+`}
+		}`), ret))
+		return ToService(ret)
+	}
+
+	{
+		svc := getService(`{"kubernetes":{"kubeconfig":{"fromSecret":"kubeconfig"}}}`)
+		assert.Empty(t, svc.GetAllUpstreamEndpoints())
+		assert.Equal(t, 0, svc.UpstreamRealPort())
+	}
+
+	for cfg, want := range map[string]string{
+		`{"upstream":{"url":"https://k8s.example.com:6443"},"kubernetes":{"kubeconfig":{"fromSecret":"kubeconfig"}}}`:      "https://k8s.example.com:6443",
+		`{"upstream":{"container":{"image":"image","port":8080}},"kubernetes":{"kubeconfig":{"fromSecret":"kubeconfig"}}}`: "http://upstream-svc-k8s-default-default:8080",
+	} {
+		eps := getService(cfg).GetAllUpstreamEndpoints()
+		if assert.Equal(t, 1, len(eps), cfg) {
+			assert.Equal(t, want, eps[0].Url, cfg)
+		}
+	}
+}
+
 func TestRegionIsDefault(t *testing.T) {
 	assert.False(t, ToRegion(nil).IsDefault())
 	assert.False(t, ToRegion(&corev1.Region{}).IsDefault())

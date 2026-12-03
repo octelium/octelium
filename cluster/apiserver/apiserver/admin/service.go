@@ -513,6 +513,11 @@ func (s *Server) validateServiceConfig(ctx context.Context,
 		cfg = rscutils.GetMergedServiceConfig(cfg, svc)
 	}
 
+	if spec.Mode == corev1.Service_Spec_KUBERNETES &&
+		(cfg.Upstream == nil || cfg.Upstream.Type == nil) {
+		return grpcutils.InvalidArg("KUBERNETES mode requires the upstream to be set to the Kubernetes API server")
+	}
+
 	if cfg.Tls != nil {
 		if len(cfg.Tls.TrustedCAs) > 0 {
 			if len(cfg.Tls.TrustedCAs) > 32 {
@@ -1232,54 +1237,9 @@ func (s *Server) setServiceMetadataStatus(ctx context.Context, svc *corev1.Servi
 		return nil
 	}
 
-	setCfgK8s := func(cfg *corev1.Service_Spec_Config) error {
-
-		if cfg.GetKubernetes() == nil || cfg.GetKubernetes().GetKubeconfig() == nil {
-			return nil
-		}
-		k8s := cfg.GetKubernetes()
-
-		sec, err := s.octeliumC.CoreC().GetSecret(ctx, &rmetav1.GetOptions{Name: k8s.GetKubeconfig().GetFromSecret()})
-		if err != nil {
-			if grpcerr.IsNotFound(err) {
-				return serr.InvalidArg("The Secret %s does not exist", k8s.GetKubeconfig().GetFromSecret())
-			}
-			return serr.InternalWithErr(err)
-		}
-
-		kubeconfig, err := k8sutils.UnmarshalKubeConfigFromYAML(ucorev1.ToSecret(sec).GetValueBytes())
-		if err != nil {
-			return serr.InvalidArg("Could not parse Kubeconfig form the Secret: %s", k8s.GetKubeconfig().GetFromSecret())
-		}
-
-		if clstr := kubeconfig.GetCluster(k8s.GetKubeconfig().Context); clstr == nil {
-			return serr.InvalidArg("No Cluster found in the Kubeconfig")
-		} else {
-			specLabels[fmt.Sprintf("k8s-kubeconfig-url-%s", ucorev1.ToServiceConfig(cfg).GetRealName())] = clstr.Cluster.Server
-		}
-
-		if usr := kubeconfig.GetUser(k8s.GetKubeconfig().Context); usr == nil {
-			return serr.InvalidArg("No User found in the Kubeconfig")
-		} else {
-
-			/*
-				if usr.User.Token != "" {
-					specLabels[fmt.Sprintf("k8s-kubeconfig-has-token-%s", ucorev1.ToServiceConfig(cfg).GetRealName())] = "true"
-				}
-			*/
-		}
-		return nil
-	}
-
 	if svc.Spec.Config != nil {
 		if err := setCfgHostUser(svc.Spec.Config); err != nil {
 			return err
-		}
-
-		if svc.Spec.Config.GetKubernetes() != nil {
-			if err := setCfgK8s(svc.Spec.Config); err != nil {
-				return err
-			}
 		}
 	}
 
@@ -1287,12 +1247,6 @@ func (s *Server) setServiceMetadataStatus(ctx context.Context, svc *corev1.Servi
 		for _, cfg := range svc.Spec.DynamicConfig.Configs {
 			if err := setCfgHostUser(cfg); err != nil {
 				return err
-			}
-
-			if cfg.GetKubernetes() != nil {
-				if err := setCfgK8s(cfg); err != nil {
-					return err
-				}
 			}
 		}
 	}

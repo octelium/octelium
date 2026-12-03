@@ -831,13 +831,6 @@ func (l *Service) GetAllUpstreamEndpointsByConfig(cfg *corev1.Service_Spec_Confi
 		return ret
 	}
 
-	if cfg != nil && l.Metadata != nil && l.Metadata.SpecLabels != nil &&
-		l.Metadata.SpecLabels[fmt.Sprintf("k8s-kubeconfig-url-%s", ToServiceConfig(cfg).GetRealName())] != "" {
-		ret = append(ret, &corev1.Service_Spec_Config_Upstream_Loadbalance_Endpoint{
-			Url: l.Metadata.SpecLabels[fmt.Sprintf("k8s-kubeconfig-url-%s", ToServiceConfig(cfg).GetRealName())],
-		})
-	}
-
 	if cfg == nil || cfg.GetUpstream() == nil {
 		return nil
 	}

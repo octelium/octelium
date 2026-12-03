@@ -2987,7 +2987,7 @@ func TestServiceConfigModes(t *testing.T) {
 		value string
 	}{
 		{corev1.Service_Spec_HTTP, `{"http":{}}`},
-		{corev1.Service_Spec_KUBERNETES, `{"kubernetes":{"bearerToken":{"fromSecret":"secret"}}}`},
+		{corev1.Service_Spec_KUBERNETES, `{"upstream":{"url":"https://kubernetes.example.com:6443"},"kubernetes":{"bearerToken":{"fromSecret":"secret"}}}`},
 		{corev1.Service_Spec_SOCKS5, `{"socks5":{}}`},
 		{corev1.Service_Spec_MCP, `{"mcp":{}}`},
 		{corev1.Service_Spec_LLM, `{"llm":{}}`},
@@ -3275,7 +3275,7 @@ func TestServiceSecretReferences(t *testing.T) {
 		mode  corev1.Service_Spec_Mode
 		value string
 	}{
-		{corev1.Service_Spec_KUBERNETES, `{"kubernetes":{"clientCertificate":{"fromSecret":"secret"}}}`},
+		{corev1.Service_Spec_KUBERNETES, `{"upstream":{"url":"https://kubernetes.example.com:6443"},"kubernetes":{"clientCertificate":{"fromSecret":"secret"}}}`},
 		{corev1.Service_Spec_SOCKS5, `{"socks5":{"auth":{"usernamePassword":{"username":"user","password":{"fromSecret":"secret"}}}}}`},
 		{corev1.Service_Spec_SSH, `{"ssh":{"auth":{"password":{"fromSecret":"secret"}}}}`},
 		{corev1.Service_Spec_SSH, `{"ssh":{"auth":{"privateKey":{"fromSecret":"secret"}}}}`},
@@ -3292,7 +3292,7 @@ func TestServiceSecretReferences(t *testing.T) {
 	}
 }
 
-func TestServiceKubeconfigMetadata(t *testing.T) {
+func TestServiceKubernetesUpstream(t *testing.T) {
 	const kubeconfig = `apiVersion: v1
 kind: Config
 clusters:
@@ -3320,15 +3320,46 @@ current-context: context
 		}
 		return nil
 	})
-	cfg := tstServiceConfig(t, `{"kubernetes":{"kubeconfig":{"fromSecret":"secret"}}}`)
-	svc := &corev1.Service{Metadata: &metav1.Metadata{Name: "kubernetes.default"}, Spec: &corev1.Service_Spec{Mode: corev1.Service_Spec_KUBERNETES, Port: 8443, Config: cfg}, Status: &corev1.Service_Status{}}
+	for _, value := range []string{
+		`{}`,
+		`{"kubernetes":{"kubeconfig":{"fromSecret":"secret"}}}`,
+		`{"kubernetes":{"kubeconfig":{"fromSecret":"secret","context":"context"}}}`,
+		`{"upstream":{},"kubernetes":{"kubeconfig":{"fromSecret":"secret"}}}`,
+		`{"kubernetes":{"bearerToken":{"fromSecret":"secret"}}}`,
+		`{"kubernetes":{"clientCertificate":{"fromSecret":"secret"}}}`,
+	} {
+		svc := &corev1.Service{Spec: &corev1.Service_Spec{Mode: corev1.Service_Spec_KUBERNETES}}
+		for _, skipRscCheck := range []bool{false, true} {
+			err := s.ValidateServiceConfig(t.Context(), tstServiceConfig(t, value), svc, skipRscCheck)
+			assert.Equal(t, codes.InvalidArgument, status.Code(err), value)
+		}
+	}
+
+	cfg := tstServiceConfig(t, `{"upstream":{"url":"https://kubernetes.internal:6443"},"kubernetes":{"kubeconfig":{"fromSecret":"secret"}}}`)
+	svc := &corev1.Service{
+		Metadata: &metav1.Metadata{Name: "kubernetes.default", SpecLabels: map[string]string{"k8s-kubeconfig-url-default": "https://kubernetes.example.com:6443"}},
+		Spec:     &corev1.Service_Spec{Mode: corev1.Service_Spec_KUBERNETES, Config: cfg},
+		Status:   &corev1.Service_Status{},
+	}
 	require.Nil(t, s.ValidateServiceConfig(t.Context(), cfg, svc, false))
 	require.Nil(t, s.setServiceMetadataStatus(t.Context(), svc))
-	assert.Equal(t, "https://kubernetes.example.com:6443", svc.Metadata.SpecLabels["k8s-kubeconfig-url-default"])
+	assert.Empty(t, svc.Metadata.SpecLabels)
+	assert.Equal(t, uint32(6443), svc.Status.Port)
+	eps := ucorev1.ToService(svc).GetAllUpstreamEndpoints()
+	require.Equal(t, 1, len(eps))
+	assert.Equal(t, "https://kubernetes.internal:6443", eps[0].Url)
+
+	child := tstServiceConfig(t, `{"name":"child","parent":"default","kubernetes":{"kubeconfig":{"fromSecret":"secret","context":"context"}}}`)
+	svc.Spec.DynamicConfig = &corev1.Service_Spec_DynamicConfig{Configs: []*corev1.Service_Spec_Config{child}}
+	assert.Nil(t, s.ValidateServiceConfig(t.Context(), child, svc, false))
+	svc.Spec.Config = tstServiceConfig(t, `{"kubernetes":{"kubeconfig":{"fromSecret":"secret"}}}`)
+	assert.Equal(t, codes.InvalidArgument, status.Code(s.ValidateServiceConfig(t.Context(), child, svc, false)))
+	child.Upstream = cfg.Upstream
+	assert.Nil(t, s.ValidateServiceConfig(t.Context(), child, svc, false))
+
 	for _, data := range []string{"{", "apiVersion: v1", strings.ReplaceAll(kubeconfig, "user: user", "user: missing-user")} {
 		content = data
 		assert.NotNil(t, s.ValidateServiceConfig(t.Context(), cfg, svc, false))
-		assert.NotNil(t, s.setServiceMetadataStatus(t.Context(), svc))
 	}
 	ca, err := utils_cert.GenerateCARoot()
 	require.Nil(t, err)
@@ -3489,7 +3520,8 @@ func TestServiceModeValidation(t *testing.T) {
 				Status:   &corev1.Service_Status{},
 			}
 			err := s.validateService(t.Context(), svc)
-			if mode >= corev1.Service_Spec_TCP && mode <= corev1.Service_Spec_RDP {
+			if mode >= corev1.Service_Spec_TCP && mode <= corev1.Service_Spec_RDP &&
+				mode != corev1.Service_Spec_KUBERNETES {
 				assert.Nil(t, err)
 			} else {
 				assert.Equal(t, codes.InvalidArgument, status.Code(err))

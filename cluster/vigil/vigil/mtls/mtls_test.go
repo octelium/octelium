@@ -138,6 +138,11 @@ users:
 
 	svc.Spec.Mode = corev1.Service_Spec_KUBERNETES
 	svc.Spec.Config = &corev1.Service_Spec_Config{
+		Upstream: &corev1.Service_Spec_Config_Upstream{
+			Type: &corev1.Service_Spec_Config_Upstream_Url{
+				Url: "https://example.com:6443",
+			},
+		},
 
 		Type: &corev1.Service_Spec_Config_Kubernetes_{
 			Kubernetes: &corev1.Service_Spec_Config_Kubernetes{
