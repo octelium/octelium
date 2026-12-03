@@ -24,6 +24,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httputil"
+	"net/url"
 	"slices"
 	"strings"
 	"time"
@@ -102,6 +103,8 @@ func getUpstreamPath(svc *corev1.Service, upstreamPath, reqPath string) string {
 				ucorev1.ToServiceConfig(svc.Spec.Config).GetLLMUpstreamProtocol()))
 	case ucorev1.ToService(svc).IsMCP():
 		return upstreamPath
+	case ucorev1.ToService(svc).IsKubernetes():
+		return upstreamPath + reqPath
 	default:
 		return reqPath
 	}
@@ -199,7 +202,8 @@ func (s *Server) getProxy(ctx context.Context) (http.Handler, error) {
 
 			if pth := getUpstreamPath(svc, upstream.GetPath(),
 				outReq.URL.Path); pth != outReq.URL.Path {
-				rawPath := getUpstreamPath(svc, upstream.GetPath(),
+				rawPath := getUpstreamPath(svc,
+					(&url.URL{Path: upstream.GetPath()}).EscapedPath(),
 					outReq.URL.EscapedPath())
 				outReq.URL.Path = pth
 				if rawPath != pth {

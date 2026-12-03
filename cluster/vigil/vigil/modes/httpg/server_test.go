@@ -2062,6 +2062,319 @@ contexts:
 	}
 }
 
+func TestServerK8sPathPrefix(t *testing.T) {
+	ctx := context.Background()
+
+	tst, err := tests.Initialize(nil)
+	assert.Nil(t, err, "%+v", err)
+	t.Cleanup(func() {
+		tst.Destroy()
+	})
+	fakeC := tst.C
+
+	{
+		cc, err := fakeC.OcteliumC.CoreV1Utils().GetClusterConfig(ctx)
+		assert.Nil(t, err)
+
+		cc.Status.Network.ClusterNetwork = &metav1.DualStackNetwork{
+			V4: "127.0.0.0/8",
+			V6: "::1/128",
+		}
+		_, err = fakeC.OcteliumC.CoreC().UpdateClusterConfig(ctx, cc)
+		assert.Nil(t, err)
+	}
+
+	adminSrv := admin.NewServer(&admin.Opts{
+		OcteliumC:  fakeC.OcteliumC,
+		IsEmbedded: true,
+	})
+	usrSrv := user.NewServer(fakeC.OcteliumC)
+
+	type upstreamResp struct {
+		URI           string `json:"uri"`
+		Authorization string `json:"authorization"`
+	}
+
+	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		resp, err := json.Marshal(&upstreamResp{
+			URI:           r.RequestURI,
+			Authorization: r.Header.Get("Authorization"),
+		})
+		if err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write(resp)
+	}))
+	t.Cleanup(upstreamSrv.Close)
+
+	createKubeconfig := func(server, token string) string {
+		sec, err := adminSrv.CreateSecret(ctx, &corev1.Secret{
+			Metadata: &metav1.Metadata{
+				Name: utilrand.GetRandomStringCanonical(8),
+			},
+			Spec: &corev1.Secret_Spec{},
+			Data: &corev1.Secret_Data{
+				Type: &corev1.Secret_Data_Value{
+					Value: fmt.Sprintf(`apiVersion: v1
+kind: Config
+current-context: ctx
+clusters:
+- name: cluster
+  cluster:
+    server: %s
+users:
+- name: user
+  user:
+    token: %s
+contexts:
+- name: ctx
+  context:
+    cluster: cluster
+    user: user
+`, server, token),
+				},
+			},
+		})
+		assert.Nil(t, err)
+
+		return sec.Metadata.Name
+	}
+
+	getKubeconfigConfig := func(name, secretName string) *corev1.Service_Spec_Config {
+		return &corev1.Service_Spec_Config{
+			Name: name,
+			Type: &corev1.Service_Spec_Config_Kubernetes_{
+				Kubernetes: &corev1.Service_Spec_Config_Kubernetes{
+					Type: &corev1.Service_Spec_Config_Kubernetes_Kubeconfig_{
+						Kubeconfig: &corev1.Service_Spec_Config_Kubernetes_Kubeconfig{
+							Type: &corev1.Service_Spec_Config_Kubernetes_Kubeconfig_FromSecret{
+								FromSecret: secretName,
+							},
+						},
+					},
+				},
+			},
+		}
+	}
+
+	getRule := func(ns, cfgName string) *corev1.Service_Spec_DynamicConfig_Rule {
+		return &corev1.Service_Spec_DynamicConfig_Rule{
+			Condition: &corev1.Condition{
+				Type: &corev1.Condition_Match{
+					Match: fmt.Sprintf(`ctx.request.kubernetes.namespace == "%s"`, ns),
+				},
+			},
+			Type: &corev1.Service_Spec_DynamicConfig_Rule_ConfigName{
+				ConfigName: cfgName,
+			},
+		}
+	}
+
+	tknSecret, err := adminSrv.CreateSecret(ctx, &corev1.Secret{
+		Metadata: &metav1.Metadata{
+			Name: utilrand.GetRandomStringCanonical(8),
+		},
+		Spec: &corev1.Secret_Spec{},
+		Data: &corev1.Secret_Data{
+			Type: &corev1.Secret_Data_Value{
+				Value: "token-explicit",
+			},
+		},
+	})
+	assert.Nil(t, err)
+
+	svc, err := adminSrv.CreateService(ctx, &corev1.Service{
+		Metadata: &metav1.Metadata{
+			Name: utilrand.GetRandomStringCanonical(6),
+		},
+		Spec: &corev1.Service_Spec{
+			IsPublic: true,
+			Port:     uint32(tests.GetPort()),
+			Mode:     corev1.Service_Spec_KUBERNETES,
+			Config: getKubeconfigConfig("",
+				createKubeconfig(upstreamSrv.URL+"/k8s/clusters/c-1/", "token-prefix")),
+			DynamicConfig: &corev1.Service_Spec_DynamicConfig{
+				Configs: []*corev1.Service_Spec_Config{
+					getKubeconfigConfig("root",
+						createKubeconfig(upstreamSrv.URL, "token-root")),
+					getKubeconfigConfig("escaped",
+						createKubeconfig(upstreamSrv.URL+"/k8s/clusters/c%201", "token-escaped")),
+					{
+						Name: "explicit",
+						Upstream: &corev1.Service_Spec_Config_Upstream{
+							Type: &corev1.Service_Spec_Config_Upstream_Url{
+								Url: upstreamSrv.URL + "/explicit/c-2",
+							},
+						},
+						Type: &corev1.Service_Spec_Config_Kubernetes_{
+							Kubernetes: &corev1.Service_Spec_Config_Kubernetes{
+								Type: &corev1.Service_Spec_Config_Kubernetes_BearerToken_{
+									BearerToken: &corev1.Service_Spec_Config_Kubernetes_BearerToken{
+										Type: &corev1.Service_Spec_Config_Kubernetes_BearerToken_FromSecret{
+											FromSecret: tknSecret.Metadata.Name,
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+				Rules: []*corev1.Service_Spec_DynamicConfig_Rule{
+					getRule("root", "root"),
+					getRule("escaped", "escaped"),
+					getRule("explicit", "explicit"),
+				},
+			},
+			Authorization: &corev1.Service_Spec_Authorization{
+				InlinePolicies: []*corev1.InlinePolicy{
+					{
+						Spec: &corev1.Policy_Spec{
+							Rules: []*corev1.Policy_Spec_Rule{
+								{
+									Effect: corev1.Policy_Spec_Rule_ALLOW,
+									Condition: &corev1.Condition{
+										Type: &corev1.Condition_Match{
+											Match: `ctx.request.kubernetes.namespace in ["a", "root", "escaped", "explicit"]`,
+										},
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	})
+	assert.Nil(t, err, "%+v", err)
+
+	svcV, err := fakeC.OcteliumC.CoreC().GetService(ctx, &rmetav1.GetOptions{Uid: svc.Metadata.Uid})
+	assert.Nil(t, err)
+
+	vCache, err := vcache.NewCache(ctx)
+	assert.Nil(t, err)
+	vCache.SetService(svcV)
+
+	octovigilC, err := octovigilc.NewClient(ctx, &octovigilc.Opts{
+		VCache:    vCache,
+		OcteliumC: fakeC.OcteliumC,
+	})
+	assert.Nil(t, err)
+
+	secretMan, err := secretman.New(ctx, fakeC.OcteliumC, vCache)
+	assert.Nil(t, err)
+
+	srv, err := New(ctx, &modes.Opts{
+		OcteliumC:  fakeC.OcteliumC,
+		VCache:     vCache,
+		OctovigilC: octovigilC,
+		SecretMan:  secretMan,
+		LBManager:  loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, secretMan),
+	})
+	assert.Nil(t, err)
+	err = srv.Run(ctx)
+	assert.Nil(t, err, "%+v", err)
+	t.Cleanup(func() {
+		srv.Close()
+	})
+
+	usr, err := tstuser.NewUser(fakeC.OcteliumC, adminSrv, usrSrv, nil)
+	assert.Nil(t, err)
+	err = usr.Connect()
+	assert.Nil(t, err, "%+v", err)
+
+	usr.Session.Status.Connection = &corev1.Session_Status_Connection{
+		Addresses: []*metav1.DualStackNetwork{
+			{
+				V4: "127.0.0.1/32",
+				V6: "::1/128",
+			},
+		},
+		Type:   corev1.Session_Status_Connection_WIREGUARD,
+		L3Mode: corev1.Session_Status_Connection_V4,
+	}
+
+	usr.Session, err = fakeC.OcteliumC.CoreC().UpdateSession(ctx, usr.Session)
+	assert.Nil(t, err)
+	usr.Resync()
+
+	srv.octovigilC.GetCache().SetSession(usr.Session)
+	usr.Resync()
+
+	time.Sleep(1 * time.Second)
+
+	client := &http.Client{Timeout: 5 * time.Second}
+
+	for _, tc := range []struct {
+		path          string
+		uri           string
+		authorization string
+	}{
+		{
+			path:          "/api/v1/namespaces/a/pods",
+			uri:           "/k8s/clusters/c-1/api/v1/namespaces/a/pods",
+			authorization: "Bearer token-prefix",
+		},
+		{
+			path:          "/api/v1/namespaces/a/pods?limit=10&labelSelector=app%3Dweb",
+			uri:           "/k8s/clusters/c-1/api/v1/namespaces/a/pods?limit=10&labelSelector=app%3Dweb",
+			authorization: "Bearer token-prefix",
+		},
+		{
+			path:          "/apis/apps/v1/namespaces/a/deployments/web",
+			uri:           "/k8s/clusters/c-1/apis/apps/v1/namespaces/a/deployments/web",
+			authorization: "Bearer token-prefix",
+		},
+		{
+			path:          "/api/v1/namespaces/a/services/web:80/proxy/x%2Fy",
+			uri:           "/k8s/clusters/c-1/api/v1/namespaces/a/services/web:80/proxy/x%2Fy",
+			authorization: "Bearer token-prefix",
+		},
+		{
+			path:          "/api/v1/namespaces/root/pods?watch=true",
+			uri:           "/api/v1/namespaces/root/pods?watch=true",
+			authorization: "Bearer token-root",
+		},
+		{
+			path:          "/api/v1/namespaces/escaped/services/web:80/proxy/x%2Fy",
+			uri:           "/k8s/clusters/c%201/api/v1/namespaces/escaped/services/web:80/proxy/x%2Fy",
+			authorization: "Bearer token-escaped",
+		},
+		{
+			path:          "/api/v1/namespaces/explicit/pods",
+			uri:           "/explicit/c-2/api/v1/namespaces/explicit/pods",
+			authorization: "Bearer token-explicit",
+		},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			resp, err := client.Get(fmt.Sprintf("http://localhost:%d%s",
+				ucorev1.ToService(svcV).RealPort(), tc.path))
+			require.Nil(t, err)
+			defer resp.Body.Close()
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+
+			var res upstreamResp
+			require.Nil(t, json.NewDecoder(resp.Body).Decode(&res))
+			assert.Equal(t, tc.uri, res.URI)
+			assert.Equal(t, tc.authorization, res.Authorization)
+		})
+	}
+
+	for _, pth := range []string{
+		"/api/v1/namespaces/b/pods",
+		"/k8s/clusters/c-1/api/v1/namespaces/a/pods",
+	} {
+		t.Run(pth, func(t *testing.T) {
+			resp, err := client.Get(fmt.Sprintf("http://localhost:%d%s",
+				ucorev1.ToService(svcV).RealPort(), pth))
+			require.Nil(t, err)
+			defer resp.Body.Close()
+			assert.Equal(t, http.StatusForbidden, resp.StatusCode)
+		})
+	}
+}
+
 func TestUserUpstream(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())

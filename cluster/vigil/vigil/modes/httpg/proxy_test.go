@@ -268,12 +268,28 @@ func TestGetUpstreamPathMCP(t *testing.T) {
 	assert.Equal(t, "/mcp", getUpstreamPath(svc, "", "/mcp"))
 }
 
+func TestGetUpstreamPathKubernetes(t *testing.T) {
+	svc := newUpstreamPathService(corev1.Service_Spec_KUBERNETES)
+
+	assert.Equal(t, "/k8s/clusters/c-1/api/v1/pods",
+		getUpstreamPath(svc, "/k8s/clusters/c-1", "/api/v1/pods"))
+	assert.Equal(t, "/k8s/clusters/c-1/apis/apps/v1/namespaces/default/deployments",
+		getUpstreamPath(svc, "/k8s/clusters/c-1", "/apis/apps/v1/namespaces/default/deployments"))
+	assert.Equal(t, "/k8s/clusters/c-1/api",
+		getUpstreamPath(svc, "/k8s/clusters/c-1", "/api"))
+	assert.Equal(t, "/k8s/clusters/c-1/",
+		getUpstreamPath(svc, "/k8s/clusters/c-1", "/"))
+	assert.Equal(t, "/k8s/clusters/c-1/api/v1/namespaces/default/services/svc:80/proxy/a%2Fb",
+		getUpstreamPath(svc, "/k8s/clusters/c-1", "/api/v1/namespaces/default/services/svc:80/proxy/a%2Fb"))
+
+	assert.Equal(t, "/api/v1/pods", getUpstreamPath(svc, "", "/api/v1/pods"))
+}
+
 func TestGetUpstreamPathOtherModes(t *testing.T) {
 	for _, mode := range []corev1.Service_Spec_Mode{
 		corev1.Service_Spec_HTTP,
 		corev1.Service_Spec_WEB,
 		corev1.Service_Spec_GRPC,
-		corev1.Service_Spec_KUBERNETES,
 	} {
 		svc := newUpstreamPathService(mode)
 
