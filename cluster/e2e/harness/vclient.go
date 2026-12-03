@@ -61,6 +61,8 @@ type VClientOpts struct {
 	KeepAlive  time.Duration
 	InitBudget time.Duration
 	IgnoreDNS  bool
+
+	PresharedKey bool
 }
 
 type eventRecord struct {
@@ -128,9 +130,10 @@ func (c *VClient) initRequest() *userv1.ConnectRequest {
 	return &userv1.ConnectRequest{
 		Type: &userv1.ConnectRequest_Initialize_{
 			Initialize: &userv1.ConnectRequest_Initialize{
-				L3Mode:         c.opts.L3Mode,
-				ConnectionType: c.opts.Tunnel,
-				IgnoreDNS:      c.opts.IgnoreDNS,
+				L3Mode:                c.opts.L3Mode,
+				ConnectionType:        c.opts.Tunnel,
+				IgnoreDNS:             c.opts.IgnoreDNS,
+				WireguardPresharedKey: c.opts.PresharedKey,
 			},
 		},
 	}

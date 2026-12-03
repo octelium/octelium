@@ -298,6 +298,7 @@ func TestVClientLifecycle(t *testing.T) {
 	require.NotNil(t, fc, "the server must see the access token")
 	assert.Equal(t, userv1.ConnectRequest_Initialize_V6, fc.init.L3Mode)
 	assert.Equal(t, userv1.ConnectRequest_Initialize_QUICV0, fc.init.ConnectionType)
+	assert.False(t, fc.init.WireguardPresharedKey)
 
 	state := c.State()
 	require.NotNil(t, state)
@@ -357,6 +358,32 @@ func TestVClientLifecycle(t *testing.T) {
 	waitFor(t, "the dedicated connection to be released", 5*time.Second, func() bool {
 		return pool.Len() == 0
 	})
+}
+
+func TestVClientPresharedKey(t *testing.T) {
+	api := newFakeAPI(t)
+	pool := newTestPool(t, api, 1)
+
+	for _, tc := range []struct {
+		name string
+		want bool
+	}{
+		{name: "enabled", want: true},
+		{name: "disabled"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sess := testSession("psk-" + tc.name)
+			c := NewVClient(sess, pool, VClientOpts{PresharedKey: tc.want})
+
+			require.NoError(t, c.Connect(t.Context()))
+
+			fc := api.srv.get(sess.AccessToken)
+			require.NotNil(t, fc)
+			assert.Equal(t, tc.want, fc.init.WireguardPresharedKey)
+
+			require.NoError(t, c.Disconnect(t.Context()))
+		})
+	}
 }
 
 func TestVClientInitTimeout(t *testing.T) {

@@ -37,6 +37,8 @@ import (
 	"github.com/octelium/octelium/apis/main/quicv0"
 	"github.com/octelium/octelium/apis/main/userv1"
 	"github.com/octelium/octelium/pkg/common/pbutils"
+	"github.com/octelium/octelium/pkg/utils/utilrand"
+	"github.com/octelium/octelium/pkg/utils/wgpsk"
 	"github.com/pkg/errors"
 	"github.com/quic-go/quic-go"
 	"github.com/stretchr/testify/assert"
@@ -120,6 +122,13 @@ func (g *testGateway) allowPeer(t *testing.T, pub wgtypes.Key, allowed ...string
 	}
 
 	require.NoError(t, g.dev.IpcSet(b.String()))
+}
+
+func (g *testGateway) setPeerPresharedKey(t *testing.T, pub wgtypes.Key, psk []byte) {
+	t.Helper()
+
+	require.NoError(t, g.dev.IpcSet(fmt.Sprintf("public_key=%s\npreshared_key=%s\n",
+		hex.EncodeToString(pub[:]), hex.EncodeToString(psk))))
 }
 
 func (g *testGateway) rotate(t *testing.T) {
@@ -247,6 +256,113 @@ func TestDataPlaneWireGuardRouting(t *testing.T) {
 		require.NoError(t, dp.UpdateGateways([]*userv1.Gateway{gw1.user(), gw2.user()}))
 		mustGet(t, dp, "http://10.91.0.1/")
 	})
+}
+
+func TestDataPlaneWireGuardPresharedKey(t *testing.T) {
+	gw := newTestWGGateway(t, "a7k2m9qx", []string{"10.91.0.0/24"}, netip.MustParseAddr("10.91.0.1"))
+
+	root := utilrand.GetRandomBytesMust(wgpsk.RootSize)
+	psk, err := wgpsk.DerivePresharedKey(root, gw.id)
+	require.NoError(t, err)
+
+	wrong := utilrand.GetRandomBytesMust(wgpsk.KeySize)
+
+	type testCase struct {
+		name       string
+		gatewayPSK bool
+		root       []byte
+		use        bool
+		override   func(gw *userv1.Gateway) []byte
+		want       bool
+		dp         *DataPlane
+		addr       string
+	}
+
+	tcs := []*testCase{
+		{
+			name:       "psk",
+			gatewayPSK: true,
+			root:       root,
+			use:        true,
+			want:       true,
+		},
+		{
+			name: "client without psk",
+			use:  true,
+			want: true,
+		},
+		{
+			name: "gateway without psk",
+			root: root,
+			want: true,
+		},
+		{
+			name:       "missing psk",
+			gatewayPSK: true,
+			root:       root,
+			use:        true,
+			override:   func(*userv1.Gateway) []byte { return nil },
+		},
+		{
+			name:       "wrong psk",
+			gatewayPSK: true,
+			root:       root,
+			use:        true,
+			override:   func(*userv1.Gateway) []byte { return wrong },
+		},
+		{
+			name:     "unexpected psk",
+			use:      true,
+			override: func(*userv1.Gateway) []byte { return psk },
+		},
+	}
+
+	for i, tc := range tcs {
+		state, key := testState(t, userv1.ConnectionState_V4)
+		tc.addr = fmt.Sprintf("100.65.0.%d", i+10)
+		state.Addresses = []*metav1.DualStackNetwork{{V4: tc.addr + "/32"}}
+		state.WireguardPresharedKeyRoot = tc.root
+
+		gw.allowPeer(t, key.PublicKey(), tc.addr+"/32")
+		if tc.gatewayPSK {
+			gw.setPeerPresharedKey(t, key.PublicKey(), psk)
+		}
+
+		usr := gw.user()
+		usr.Wireguard.UsePresharedKey = tc.use
+
+		tc.dp, err = NewDataPlane(state, []*userv1.Gateway{usr}, DataPlaneOpts{
+			PresharedKeyOverride: tc.override,
+		})
+		require.NoError(t, err)
+		t.Cleanup(tc.dp.Close)
+	}
+
+	for _, tc := range tcs {
+		t.Run(tc.name, func(t *testing.T) {
+			uapi := tc.dp.wgUAPI(tc.dp.Gateways())
+			switch {
+			case tc.override != nil:
+			case tc.gatewayPSK:
+				assert.Contains(t, uapi, "preshared_key="+hex.EncodeToString(psk)+"\n")
+			default:
+				assert.NotContains(t, uapi, "preshared_key=")
+			}
+
+			if tc.want {
+				body := mustGet(t, tc.dp, "http://10.91.0.1/")
+				assert.True(t, strings.HasPrefix(body, gw.id+" from "+tc.addr+":"), body)
+			} else {
+				code, _, err := tc.dp.Get(t.Context(), "http://10.91.0.1/", 2*time.Second)
+				assert.False(t, err == nil && code == http.StatusOK,
+					"the Gateway must reject a client whose preshared key differs from its own")
+			}
+
+			stats, err := tc.dp.Stats()
+			require.NoError(t, err)
+			assert.Equal(t, tc.want, !stats[gw.id].LastHandshake.IsZero())
+		})
+	}
 }
 
 func TestDataPlaneWireGuardL3Mode(t *testing.T) {

@@ -181,7 +181,7 @@ func wgDump(peers ...string) string {
 
 func TestParseWGDump(t *testing.T) {
 	out := wgDump(
-		"a2V5LWE= (none) 172.29.128.5:43210 100.65.1.1/32,fdee::1:0:101/128 1700000000 1024 2048 off",
+		"a2V5LWE= cHNrLWE= 172.29.128.5:43210 100.65.1.1/32,fdee::1:0:101/128 1700000000 1024 2048 off",
 		"a2V5LWI= (none) (none) (none) 0 0 0 off",
 	)
 
@@ -190,6 +190,7 @@ func TestParseWGDump(t *testing.T) {
 	require.Len(t, peers, 2)
 
 	assert.Equal(t, "a2V5LWE=", peers[0].PublicKey)
+	assert.Equal(t, "cHNrLWE=", peers[0].PresharedKey)
 	assert.Equal(t, "172.29.128.5:43210", peers[0].Endpoint)
 	assert.Equal(t, []netip.Prefix{
 		netip.MustParsePrefix("100.65.1.1/32"), netip.MustParsePrefix("fdee::1:0:101/128"),
@@ -198,6 +199,7 @@ func TestParseWGDump(t *testing.T) {
 	assert.Equal(t, uint64(2048), peers[0].TxBytes)
 	assert.False(t, peers[0].LatestHandshake.IsZero())
 
+	assert.Empty(t, peers[1].PresharedKey)
 	assert.Empty(t, peers[1].AllowedIPs)
 	assert.True(t, peers[1].LatestHandshake.IsZero())
 

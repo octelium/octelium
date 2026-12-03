@@ -443,6 +443,7 @@ func NewLeaks(before, after []uint32) []uint32 {
 
 type WGPeer struct {
 	PublicKey       string
+	PresharedKey    string
 	Endpoint        string
 	AllowedIPs      []netip.Prefix
 	LatestHandshake time.Time
@@ -472,6 +473,10 @@ func ParseWGDump(out string) ([]*WGPeer, error) {
 		}
 
 		peer := &WGPeer{PublicKey: fields[0], Endpoint: fields[2]}
+
+		if fields[1] != "(none)" {
+			peer.PresharedKey = fields[1]
+		}
 
 		if fields[3] != "(none)" {
 			for _, cidr := range strings.Split(fields[3], ",") {
@@ -618,6 +623,16 @@ func (h *H) GatewayWGPeers(ctx context.Context, gw *corev1.Gateway) ([]*WGPeer, 
 	if err != nil {
 		return nil, errors.Errorf("Could not dump the WireGuard device of the Gateway %s: %+v: %s",
 			gw.Metadata.Name, err, bytes.TrimSpace(out))
+	}
+
+	return ParseWGDump(string(out))
+}
+
+func (h *H) DeviceWGPeers(ctx context.Context, dev string) ([]*WGPeer, error) {
+	out, err := h.Output(ctx, fmt.Sprintf("sudo -n wg show %s dump", dev))
+	if err != nil {
+		return nil, errors.Errorf("Could not dump the WireGuard device %s: %+v: %s",
+			dev, err, bytes.TrimSpace(out))
 	}
 
 	return ParseWGDump(string(out))

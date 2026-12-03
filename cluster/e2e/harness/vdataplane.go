@@ -40,6 +40,7 @@ import (
 	"github.com/octelium/octelium/apis/main/quicv0"
 	"github.com/octelium/octelium/apis/main/userv1"
 	"github.com/octelium/octelium/pkg/common/pbutils"
+	"github.com/octelium/octelium/pkg/utils/wgpsk"
 	"github.com/pkg/errors"
 	"github.com/quic-go/quic-go"
 	"go.uber.org/zap"
@@ -70,6 +71,8 @@ type DataPlaneOpts struct {
 	KeepAliveSeconds int
 
 	EndpointOverride func(gw *userv1.Gateway) string
+
+	PresharedKeyOverride func(gw *userv1.Gateway) []byte
 }
 
 type GatewayStats struct {
@@ -86,11 +89,12 @@ type GatewayStats struct {
 }
 
 type DataPlane struct {
-	opts  DataPlaneOpts
-	key   []byte
-	addrs []netip.Addr
-	hasV4 bool
-	hasV6 bool
+	opts    DataPlaneOpts
+	key     []byte
+	pskRoot []byte
+	addrs   []netip.Addr
+	hasV4   bool
+	hasV6   bool
 
 	tun  tun.Device
 	tnet *netstack.Net
@@ -151,6 +155,7 @@ func NewDataPlane(state *userv1.ConnectionState, gws []*userv1.Gateway,
 	ret := &DataPlane{
 		opts:     o,
 		key:      bytes.Clone(state.X25519Key),
+		pskRoot:  bytes.Clone(state.WireguardPresharedKeyRoot),
 		addrs:    addrs,
 		tun:      tunDev,
 		tnet:     tnet,
@@ -255,6 +260,18 @@ func (d *DataPlane) gwPrefixes(gw *userv1.Gateway) []netip.Prefix {
 	return ret
 }
 
+func (d *DataPlane) presharedKey(gw *userv1.Gateway) ([]byte, error) {
+	if d.opts.PresharedKeyOverride != nil {
+		return d.opts.PresharedKeyOverride(gw), nil
+	}
+
+	if len(d.pskRoot) == 0 || !gw.Wireguard.UsePresharedKey {
+		return nil, nil
+	}
+
+	return wgpsk.DerivePresharedKey(d.pskRoot, gw.Id)
+}
+
 func (d *DataPlane) wgUAPI(gws []*userv1.Gateway) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "private_key=%s\n", hex.EncodeToString(d.key))
@@ -275,7 +292,15 @@ func (d *DataPlane) wgUAPI(gws []*userv1.Gateway) string {
 			continue
 		}
 
+		psk, err := d.presharedKey(gw)
+		if err != nil {
+			continue
+		}
+
 		fmt.Fprintf(&b, "public_key=%s\n", pub)
+		if len(psk) > 0 {
+			fmt.Fprintf(&b, "preshared_key=%s\n", hex.EncodeToString(psk))
+		}
 		fmt.Fprintf(&b, "endpoint=%s\n", endpoint)
 		fmt.Fprintf(&b, "persistent_keepalive_interval=%d\n", d.opts.KeepAliveSeconds)
 		b.WriteString("replace_allowed_ips=true\n")
