@@ -663,10 +663,23 @@ func TestServer(t *testing.T) {
 		clientConn, clientChans, clientReqs, err := ssh.NewClientConn(c, srvAddr, getClientConfig(t, fakeC.OcteliumC, "root"))
 		assert.Nil(t, err, "Could not create ssh client %+v", err)
 		sshC := ssh.NewClient(clientConn, clientChans, clientReqs)
+		assert.Equal(t, ssh.KeyExchangeMLKEM768X25519,
+			sshC.Conn.(ssh.AlgorithmsConnMetadata).Algorithms().KeyExchange)
 
 		_, err = sshC.NewSession()
 		assert.NotNil(t, err, "%+v", err)
 		sshC.Close()
+		c.Close()
+	}
+
+	for _, kex := range ssh.InsecureAlgorithms().KeyExchanges {
+		c, err := net.Dial("tcp", srvAddr)
+		require.Nil(t, err, "%+v", err)
+
+		clientConfig := getClientConfig(t, fakeC.OcteliumC, "root")
+		clientConfig.KeyExchanges = []string{kex}
+		_, _, _, err = ssh.NewClientConn(c, srvAddr, clientConfig)
+		assert.ErrorContains(t, err, "no common algorithm for key exchange", kex)
 		c.Close()
 	}
 

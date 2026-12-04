@@ -152,6 +152,56 @@ func TestServer(t *testing.T) {
 	assert.Contains(t, string(output), "ready:/")
 }
 
+func TestServerKeyExchanges(t *testing.T) {
+	undo := zap.ReplaceGlobals(zap.NewNop())
+	t.Cleanup(undo)
+
+	opts, caSigner := newTestOpts(t)
+	srv, sshC := newTestServerWithOpts(t, opts, caSigner)
+	assert.Equal(t, ssh.KeyExchangeMLKEM768X25519,
+		sshC.Conn.(ssh.AlgorithmsConnMetadata).Algorithms().KeyExchange)
+
+	srvAddr := srv.listeners[0].Addr().String()
+	dial := func(t *testing.T, kex string) (ssh.Conn, error) {
+		c, err := net.Dial("tcp", srvAddr)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			c.Close()
+		})
+
+		crt, err := makeHostCert(caSigner, ssh.UserCert)
+		require.NoError(t, err)
+
+		conn, _, _, err := ssh.NewClientConn(c, srvAddr, &ssh.ClientConfig{
+			Config: ssh.Config{
+				KeyExchanges: []string{kex},
+			},
+			User:            "user",
+			HostKeyCallback: ssh.FixedHostKey(opts.Signer.PublicKey()),
+			Auth: []ssh.AuthMethod{
+				ssh.PublicKeys(crt),
+			},
+		})
+		return conn, err
+	}
+
+	for _, kex := range ssh.SupportedAlgorithms().KeyExchanges {
+		t.Run(kex, func(t *testing.T) {
+			conn, err := dial(t, kex)
+			require.NoError(t, err)
+			defer conn.Close()
+			assert.Equal(t, kex, conn.(ssh.AlgorithmsConnMetadata).Algorithms().KeyExchange)
+		})
+	}
+
+	for _, kex := range ssh.InsecureAlgorithms().KeyExchanges {
+		t.Run(kex, func(t *testing.T) {
+			_, err := dial(t, kex)
+			assert.ErrorContains(t, err, "no common algorithm for key exchange")
+		})
+	}
+}
+
 func TestExecAndSignalExit(t *testing.T) {
 	_, sshC := newTestServer(t)
 

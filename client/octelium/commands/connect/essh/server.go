@@ -401,6 +401,9 @@ func NewServer(opts *Opts) (*Server, error) {
 	zap.L().Debug("Chosen host user", zap.Any("user", server.usr))
 
 	server.sshConfig = &ssh.ServerConfig{
+		Config: ssh.Config{
+			KeyExchanges: ssh.SupportedAlgorithms().KeyExchanges,
+		},
 		ServerVersion: "SSH-2.0-Octelium",
 
 		PublicKeyCallback: func(conn ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {

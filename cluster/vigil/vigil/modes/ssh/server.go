@@ -114,6 +114,9 @@ func New(ctx context.Context, opts *modes.Opts) (*Server, error) {
 	server.dctxMap.dctxMap = make(map[string]*dctx)
 
 	server.sshConfig = &ssh.ServerConfig{
+		Config: ssh.Config{
+			KeyExchanges: ssh.SupportedAlgorithms().KeyExchanges,
+		},
 		NoClientAuth:  true,
 		ServerVersion: "SSH-2.0-Octelium",
 	}
