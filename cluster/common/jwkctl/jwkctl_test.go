@@ -664,51 +664,41 @@ func TestToken(t *testing.T) {
 		}
 	}
 
-	{
-		{
-			_, err = jwkCtl.getUID(nil)
-			assert.NotNil(t, err)
-		}
-		{
-			_, err = jwkCtl.getUID([]byte{})
-			assert.NotNil(t, err)
-		}
-		{
-			_, err = jwkCtl.getUID(utilrand.GetRandomBytesMust(8))
-			assert.NotNil(t, err)
-		}
-		{
-			_, err = jwkCtl.getUID(utilrand.GetRandomBytesMust(16))
-			assert.NotNil(t, err)
-		}
-		{
-			uid, err := uuid.NewV7()
-			assert.Nil(t, err)
-			uidBytes, err := uid.MarshalBinary()
-			assert.Nil(t, err)
-			_, err = jwkCtl.getUID(uidBytes)
-			assert.NotNil(t, err)
-		}
-		{
-			uid, err := uuid.NewV6()
-			assert.Nil(t, err)
-			uidBytes, err := uid.MarshalBinary()
-			assert.Nil(t, err)
-			_, err = jwkCtl.getUID(uidBytes)
-			assert.NotNil(t, err)
-		}
+}
 
-		{
-			uid := uuid.New()
-			uidBytes, err := uid.MarshalBinary()
-			assert.Nil(t, err)
-			res, err := jwkCtl.getUID(uidBytes)
-			assert.Nil(t, err)
-			assert.Equal(t, res, uid.String())
-		}
+func TestGetUID(t *testing.T) {
+	jwkCtl := &Controller{}
+	valid := uuid.MustParse("f47ac10b-58cc-4372-a567-0e02b2c3d479")
+	version6 := uuid.MustParse("f47ac10b-58cc-6372-a567-0e02b2c3d479")
+	version7 := uuid.MustParse("f47ac10b-58cc-7372-a567-0e02b2c3d479")
+	invalidVariant := uuid.MustParse("f47ac10b-58cc-4372-c567-0e02b2c3d479")
 
+	for _, tc := range []struct {
+		name string
+		data []byte
+		want string
+	}{
+		{name: "Nil"},
+		{name: "Empty", data: []byte{}},
+		{name: "Short", data: valid[:8]},
+		{name: "Truncated", data: valid[:15]},
+		{name: "Long", data: append(valid[:], 0)},
+		{name: "Zero", data: make([]byte, 16)},
+		{name: "Version6", data: version6[:]},
+		{name: "Version7", data: version7[:]},
+		{name: "InvalidVariant", data: invalidVariant[:]},
+		{name: "Version4", data: valid[:], want: valid.String()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			uid, err := jwkCtl.getUID(tc.data)
+			if tc.want == "" {
+				assert.NotNil(t, err)
+			} else {
+				assert.Nil(t, err)
+			}
+			assert.Equal(t, tc.want, uid)
+		})
 	}
-
 }
 
 func TestRegexTokenT0(t *testing.T) {
