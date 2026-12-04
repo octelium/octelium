@@ -379,6 +379,105 @@ func TestDoInitConnectWireGuardPresharedKey(t *testing.T) {
 	})
 }
 
+type presharedKeyFallbackCore struct {
+	rcorev1.ResourceServiceClient
+	seedErr   error
+	seed      *corev1.Secret
+	seedReads int
+}
+
+func (c *presharedKeyFallbackCore) GetSecret(ctx context.Context, req *rmetav1.GetOptions, opts ...grpc.CallOption) (*corev1.Secret, error) {
+	if req.Name == wgutils.PresharedKeySeedSecretName {
+		c.seedReads++
+		if c.seedErr != nil {
+			return nil, c.seedErr
+		}
+		if c.seed != nil {
+			return c.seed, nil
+		}
+	}
+	return c.ResourceServiceClient.GetSecret(ctx, req, opts...)
+}
+
+type presharedKeyFallbackClient struct {
+	octeliumc.ClientInterface
+	core *presharedKeyFallbackCore
+}
+
+func (c *presharedKeyFallbackClient) CoreC() rcorev1.ResourceServiceClient {
+	return c.core
+}
+
+func TestDoInitConnectPresharedKeyFallbackAndRecovery(t *testing.T) {
+	tst, err := tests.Initialize(nil)
+	require.NoError(t, err)
+	t.Cleanup(func() { assert.NoError(t, tst.Destroy()) })
+	s, adminS := newFakeServers(tst.C)
+	usr, err := tstuser.NewUserWithType(tst.C.OcteliumC, adminS, s, nil,
+		corev1.User_Spec_HUMAN, corev1.Session_Status_CLIENT)
+	require.NoError(t, err)
+	seed, err := wgutils.GetPresharedKeySeed(t.Context(), tst.C.OcteliumC)
+	require.NoError(t, err)
+	core := &presharedKeyFallbackCore{ResourceServiceClient: tst.C.OcteliumC.CoreC()}
+	s.octeliumC = &presharedKeyFallbackClient{ClientInterface: tst.C.OcteliumC, core: core}
+	var previousKey, previousRoot []byte
+	for _, tc := range []struct {
+		name      string
+		request   bool
+		tunnel    userv1.ConnectRequest_Initialize_ConnectionType
+		seedErr   error
+		seed      *corev1.Secret
+		reads     int
+		protected bool
+	}{
+		{name: "protected", request: true, reads: 1, protected: true},
+		{name: "legacy-does-not-read-seed", seedErr: status.Error(codes.Unavailable, "seed unavailable")},
+		{name: "protected-again", request: true, reads: 1, protected: true},
+		{
+			name: "quic-does-not-read-seed", request: true,
+			tunnel: userv1.ConnectRequest_Initialize_QUICV0, seedErr: status.Error(codes.Unavailable, "seed unavailable"),
+		},
+		{name: "unavailable-seed", request: true, reads: 1, seedErr: status.Error(codes.Unavailable, "seed unavailable")},
+		{name: "forbidden-seed", request: true, reads: 1, seedErr: status.Error(codes.PermissionDenied, "seed forbidden")},
+		{
+			name: "invalid-seed", request: true, reads: 1,
+			seed: &corev1.Secret{Data: &corev1.Secret_Data{Type: &corev1.Secret_Data_ValueBytes{ValueBytes: []byte{1}}}},
+		},
+		{name: "recovered", request: true, reads: 1, protected: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			core.seedErr, core.seed, core.seedReads = tc.seedErr, tc.seed, 0
+			resp, err := s.DoInitConnect(usr.Ctx(), &userv1.ConnectRequest_Initialize{
+				WireguardPresharedKey: tc.request, ConnectionType: tc.tunnel,
+			})
+			require.NoError(t, err)
+			require.NotNil(t, resp.GetState())
+			assert.Equal(t, tc.reads, core.seedReads)
+			stored, err := tst.C.OcteliumC.CoreC().GetSession(t.Context(), &rmetav1.GetOptions{Uid: usr.Session.Metadata.Uid})
+			require.NoError(t, err)
+			require.True(t, stored.Status.IsConnected)
+			require.NotNil(t, stored.Status.Connection)
+			assert.Equal(t, tc.protected, stored.Status.Connection.WireguardPresharedKey)
+			private, err := wgtypes.NewKey(resp.GetState().X25519Key)
+			require.NoError(t, err)
+			public := private.PublicKey()
+			assert.Equal(t, public[:], stored.Status.Connection.X25519PublicKey)
+			assert.NotEqual(t, previousKey, public[:])
+			previousKey = public[:]
+			if tc.protected {
+				root, err := wgutils.DerivePresharedKeyRoot(seed, stored.Metadata.Uid, public[:])
+				require.NoError(t, err)
+				require.Equal(t, root, resp.GetState().WireguardPresharedKeyRoot)
+				assert.NotEqual(t, previousRoot, root)
+				previousRoot = root
+			} else {
+				assert.Empty(t, resp.GetState().WireguardPresharedKeyRoot)
+			}
+			usr.Resync()
+		})
+	}
+}
+
 func TestDoInitConnectEmbeddedServers(t *testing.T) {
 	ctx := context.Background()
 
