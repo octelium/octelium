@@ -15,9 +15,15 @@
 package controller
 
 import (
+	"bytes"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"io"
+	"net"
+	"net/http"
 	"net/netip"
+	"os"
 	"runtime"
 	"strconv"
 	"strings"
@@ -25,7 +31,10 @@ import (
 	"time"
 
 	"github.com/octelium/octelium/apis/client/cliconfigv1"
+	"github.com/octelium/octelium/apis/client/daemonv1"
+	"github.com/octelium/octelium/apis/main/authv1"
 	"github.com/octelium/octelium/apis/main/userv1"
+	"github.com/octelium/octelium/client/common/db"
 	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/octelium/octelium/pkg/utils/utilrand"
 	"github.com/octelium/octelium/pkg/utils/wgpsk"
@@ -352,6 +361,230 @@ func TestControllerNetstackPresharedKeyHandshake(t *testing.T) {
 					return hasTestHandshake(t, peerDev) || hasTestHandshake(t, c.dev)
 				}, 3*time.Second, 100*time.Millisecond)
 			}
+		})
+	}
+}
+
+type testPresharedKeyTransportGateway struct {
+	gw   *userv1.Gateway
+	dev  *device.Device
+	net  *netstack.Net
+	urls []string
+}
+
+func (g *testPresharedKeyTransportGateway) configure(t *testing.T, client wgtypes.Key, root []byte, enabled bool) {
+	t.Helper()
+	key, err := wgtypes.GeneratePrivateKey()
+	require.NoError(t, err)
+	g.gw.Wireguard.PublicKey = key.PublicKey().String()
+	g.gw.Wireguard.UsePresharedKey = enabled
+	var cfg strings.Builder
+	fmt.Fprintf(&cfg, "private_key=%s\nreplace_peers=true\npublic_key=%s\n",
+		hex.EncodeToString(key[:]), hex.EncodeToString(client[:]))
+	if enabled {
+		psk := getTestPresharedKey(t, root, g.gw.Id)
+		fmt.Fprintf(&cfg, "preshared_key=%s\n", hex.EncodeToString(psk[:]))
+	}
+	cfg.WriteString("allowed_ip=100.64.0.2/32\nallowed_ip=fd00::2/128\n")
+	require.NoError(t, g.dev.IpcSet(cfg.String()))
+}
+
+func newTestPresharedKeyTransportGateway(t *testing.T, id string, subnet int,
+	client wgtypes.Key, root []byte, mode userv1.ConnectionState_L3Mode) *testPresharedKeyTransportGateway {
+	t.Helper()
+	v4 := netip.MustParseAddr(fmt.Sprintf("100.64.%d.1", subnet))
+	v6 := netip.MustParseAddr(fmt.Sprintf("fd00:%d::1", subnet))
+	var addrs []netip.Addr
+	if mode != userv1.ConnectionState_V6 {
+		addrs = append(addrs, v4)
+	}
+	if mode != userv1.ConnectionState_V4 {
+		addrs = append(addrs, v6)
+	}
+	tun, tnet, err := netstack.CreateNetTUN(addrs, nil, 1280)
+	require.NoError(t, err)
+	dev := device.NewDevice(tun, conn.NewStdNetBind(), device.NewLogger(device.LogLevelSilent, ""))
+	t.Cleanup(dev.Close)
+	g := &testPresharedKeyTransportGateway{
+		gw: &userv1.Gateway{
+			Id:        id,
+			Addresses: []string{"127.0.0.1"},
+			CIDRs:     []string{fmt.Sprintf("100.64.%d.0/24", subnet), fmt.Sprintf("fd00:%d::/64", subnet)},
+			Wireguard: &userv1.Gateway_WireGuard{},
+		},
+		dev: dev,
+		net: tnet,
+	}
+	g.configure(t, client, root, true)
+	require.NoError(t, dev.Up())
+	uapi, err := dev.IpcGet()
+	require.NoError(t, err)
+	for line := range strings.SplitSeq(uapi, "\n") {
+		if raw, ok := strings.CutPrefix(line, "listen_port="); ok {
+			port, err := strconv.Atoi(raw)
+			require.NoError(t, err)
+			g.gw.Wireguard.Port = int32(port)
+		}
+	}
+	require.Positive(t, g.gw.Wireguard.Port)
+	for _, addr := range addrs {
+		lis, err := tnet.ListenTCP(&net.TCPAddr{IP: addr.AsSlice(), Port: 8080})
+		require.NoError(t, err)
+		server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("X-Gateway-ID", id)
+			io.Copy(w, r.Body)
+		})}
+		go server.Serve(lis)
+		t.Cleanup(func() { assert.NoError(t, server.Close()) })
+		g.urls = append(g.urls, "http://"+net.JoinHostPort(addr.String(), "8080"))
+	}
+	return g
+}
+
+func TestPresharedKeyTransportGatewayLifecycle(t *testing.T) {
+	for _, mode := range testControllerIPModes {
+		t.Run(mode.name, func(t *testing.T) {
+			c := newTestPlatformController(t, mode.mode)
+			c.isQUIC = false
+			c.c.Preferences.ConnectionType = cliconfigv1.Connection_Preferences_CONNECTION_TYPE_WG
+			c.c.Preferences.Mtu = 1280
+			root := utilrand.GetRandomBytesMust(32)
+			c.c.Connection.WireguardPresharedKeyRoot = root
+			first := newTestPresharedKeyTransportGateway(t, "gateway-one", 200, c.wgPrivateKey.PublicKey(), root, mode.mode)
+			second := newTestPresharedKeyTransportGateway(t, "gateway-two", 201, c.wgPrivateKey.PublicKey(), root, mode.mode)
+			c.c.Connection.Gateways = []*userv1.Gateway{
+				pbutils.Clone(first.gw).(*userv1.Gateway),
+				pbutils.Clone(second.gw).(*userv1.Gateway),
+			}
+			require.NoError(t, c.doInitDevNetstack(t.Context()))
+			t.Cleanup(func() { assert.NoError(t, c.Close()) })
+			transport := &http.Transport{DialContext: c.GetNetstackNet().DialContext, DisableKeepAlives: true}
+			t.Cleanup(transport.CloseIdleConnections)
+			client := &http.Client{Transport: transport, Timeout: 10 * time.Second}
+			payload := bytes.Repeat([]byte("wireguard-psk\x00\xff\x01"), 4096)
+			checkTraffic := func(t *testing.T) {
+				t.Helper()
+				for _, g := range []*testPresharedKeyTransportGateway{first, second} {
+					for _, url := range g.urls {
+						req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, url, bytes.NewReader(payload))
+						require.NoError(t, err)
+						resp, err := client.Do(req)
+						require.NoError(t, err, "%s", url)
+						body, err := io.ReadAll(io.LimitReader(resp.Body, int64(len(payload)+1)))
+						require.NoError(t, resp.Body.Close())
+						require.NoError(t, err)
+						require.Equal(t, http.StatusOK, resp.StatusCode)
+						require.Equal(t, g.gw.Id, resp.Header.Get("X-Gateway-ID"))
+						require.True(t, bytes.Equal(payload, body), "the encrypted request/response payload changed")
+					}
+				}
+			}
+			t.Run("protected-gateways", checkTraffic)
+			for _, tc := range []struct {
+				name string
+				use  bool
+			}{
+				{name: "gateway-rollback"},
+				{name: "gateway-upgrade", use: true},
+			} {
+				t.Run(tc.name, func(t *testing.T) {
+					previous := first.gw.Wireguard.PublicKey
+					first.configure(t, c.wgPrivateKey.PublicKey(), root, tc.use)
+					require.NotEqual(t, previous, first.gw.Wireguard.PublicKey)
+					require.NoError(t, c.UpdateGateway(t.Context(), pbutils.Clone(first.gw).(*userv1.Gateway)))
+					keys := getTestControllerPresharedKeys(t, c)
+					require.Len(t, keys, 2)
+					require.NotContains(t, keys, previous)
+					if tc.use {
+						assert.Equal(t, getTestPresharedKey(t, root, first.gw.Id), keys[first.gw.Wireguard.PublicKey])
+					} else {
+						assert.Equal(t, wgtypes.Key{}, keys[first.gw.Wireguard.PublicKey])
+					}
+					assert.Equal(t, getTestPresharedKey(t, root, second.gw.Id), keys[second.gw.Wireguard.PublicKey])
+					checkTraffic(t)
+				})
+			}
+		})
+	}
+}
+
+func TestControllerPresharedKeyIsNotPersisted(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("This test needs the Linux WireGuard netstack configuration")
+	}
+	for _, encrypted := range []bool{false, true} {
+		name := "plain-database"
+		if encrypted {
+			name = "encrypted-database"
+		}
+		t.Run(name, func(t *testing.T) {
+			opts := &db.Opts{Path: t.TempDir()}
+			if encrypted {
+				opts.EncryptionKey = utilrand.GetRandomBytesMust(32)
+			}
+			dbC, err := db.OpenWithOpts(opts)
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, dbC.Close()) })
+			require.NoError(t, dbC.SetSessionToken("example.com", &authv1.SessionToken{
+				AccessToken: "test-access-token", RefreshToken: "test-refresh-token",
+			}))
+			require.NoError(t, dbC.SetDomainSettings("example.com", &daemonv1.DomainSettings{
+				Domain: "example.com", AutoConnect: true,
+			}))
+			endpoint, err := net.ListenPacket("udp4", "127.0.0.1:0")
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, endpoint.Close()) })
+			cfg := genConnectionConfig(t, "example.com")
+			cfg.Connection.WireguardPresharedKeyRoot = utilrand.GetRandomBytesMust(32)
+			cfg.Connection.Dns.Servers = nil
+			cfg.Preferences.IgnoreDNS = true
+			cfg.Preferences.UserHome = t.TempDir()
+			gw := newTestPresharedKeyGateway(t, "gateway-one", true)
+			gw.Addresses = []string{"127.0.0.1"}
+			gw.Wireguard.Port = int32(endpoint.LocalAddr().(*net.UDPAddr).Port)
+			cfg.Connection.Gateways = []*userv1.Gateway{gw}
+			c, err := NewControllerWithDB(cfg, dbC)
+			require.NoError(t, err)
+			c.cleanupStore = &cleanupStore{dbC: dbC}
+			t.Cleanup(func() { assert.NoError(t, c.Close()) })
+			require.NoError(t, c.Start(t.Context()))
+			root := cfg.Connection.WireguardPresharedKeyRoot
+			psk := getTestPresharedKey(t, root, gw.Id)
+			require.Equal(t, psk, getTestControllerPresharedKeys(t, c)[gw.Wireguard.PublicKey])
+			require.Equal(t, root, c.GetConnectionConfig().Connection.WireguardPresharedKeyRoot)
+			check := func(t *testing.T) {
+				t.Helper()
+				raw, err := os.ReadFile(dbC.Path())
+				require.NoError(t, err)
+				stored, err := dbC.Get("example.com")
+				require.NoError(t, err)
+				require.Equal(t, "test-refresh-token", stored.SessionToken.RefreshToken)
+				require.True(t, stored.Settings.AutoConnect)
+				decoded, err := pbutils.Marshal(stored)
+				require.NoError(t, err)
+				for _, secret := range [][]byte{root, psk[:], cfg.Connection.X25519Key} {
+					for _, encoded := range [][]byte{
+						secret, []byte(hex.EncodeToString(secret)), []byte(base64.StdEncoding.EncodeToString(secret)),
+					} {
+						assert.False(t, bytes.Contains(raw, encoded), "the database contains connection key material")
+						assert.False(t, bytes.Contains(decoded, encoded), "the decoded state contains connection key material")
+					}
+				}
+			}
+			check(t)
+			cleanup, err := dbC.GetConnectionCleanup("example.com")
+			require.NoError(t, err)
+			require.NotNil(t, cleanup)
+			assert.Empty(t, cleanup.OpaqueData)
+			require.NoError(t, c.Close())
+			check(t)
+			reopened, err := db.OpenWithOpts(opts)
+			require.NoError(t, err)
+			t.Cleanup(func() { assert.NoError(t, reopened.Close()) })
+			stored, err := reopened.Get("example.com")
+			require.NoError(t, err)
+			assert.Nil(t, stored.ConnectionCleanup)
+			assert.Equal(t, "test-refresh-token", stored.SessionToken.RefreshToken)
 		})
 	}
 }

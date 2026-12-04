@@ -27,6 +27,7 @@ import (
 
 	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/apis/main/userv1"
+	"github.com/octelium/octelium/pkg/utils/utilrand"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/sys/windows"
@@ -319,4 +320,123 @@ func TestWindowsNativeWireGuardTraffic(t *testing.T) {
 	assert.NotZero(t, state.FirstPeer().LastHandshake)
 	assert.NotZero(t, state.FirstPeer().TxBytes)
 	assert.NotZero(t, state.FirstPeer().RxBytes)
+}
+
+func TestWindowsPresharedKeyDriverConfiguration(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		root bool
+	}{
+		{name: "negotiated", root: true},
+		{name: "legacy-client"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newTestPlatformController(t, userv1.ConnectionState_BOTH)
+			if tc.root {
+				c.c.Connection.WireguardPresharedKeyRoot = utilrand.GetRandomBytesMust(32)
+			}
+			first := newTestPresharedKeyGateway(t, "gateway-one", true)
+			second := newTestPresharedKeyGateway(t, "gateway-two", true)
+			plain := newTestPresharedKeyGateway(t, "gateway-legacy", false)
+			for _, gw := range []*userv1.Gateway{first, second, plain} {
+				gw.CIDRs = append(gw.CIDRs, "fd00:200::/64")
+			}
+			c.c.Connection.Gateways = []*userv1.Gateway{first, second, plain}
+			cfg, err := c.getWgConf()
+			require.NoError(t, err)
+			require.Len(t, cfg.Peers, 3)
+			interfaze, size := cfg.ToDriverConfiguration()
+			require.Positive(t, size)
+			require.EqualValues(t, 3, interfaze.PeerCount)
+			require.NotZero(t, interfaze.Flags&driver.InterfaceHasPrivateKey)
+			require.Equal(t, [32]byte(c.wgPrivateKey), interfaze.PrivateKey)
+			peer := interfaze.FirstPeer()
+			for i, gw := range c.c.Connection.Gateways {
+				pub, err := wgtypes.ParseKey(gw.Wireguard.PublicKey)
+				require.NoError(t, err)
+				assert.Equal(t, [32]byte(pub), peer.PublicKey)
+				want := wgtypes.Key{}
+				if tc.root && gw.Wireguard.UsePresharedKey {
+					want = getTestPresharedKey(t, c.c.Connection.WireguardPresharedKeyRoot, gw.Id)
+					assert.NotZero(t, peer.Flags&driver.PeerHasPresharedKey)
+				} else {
+					assert.Zero(t, peer.Flags&driver.PeerHasPresharedKey)
+				}
+				assert.Equal(t, [32]byte(want), peer.PresharedKey)
+				assert.Equal(t, [32]byte(want), [32]byte(cfg.Peers[i].PresharedKey))
+				require.EqualValues(t, 2, peer.AllowedIPsCount)
+				if i+1 < len(cfg.Peers) {
+					peer = peer.NextPeer()
+				}
+			}
+			if tc.root {
+				assert.NotEqual(t, cfg.Peers[0].PresharedKey, cfg.Peers[1].PresharedKey)
+			}
+		})
+	}
+}
+
+func TestWindowsNativePresharedKeyNegotiation(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		root    bool
+		capable bool
+	}{
+		{name: "protected", root: true, capable: true},
+		{name: "legacy-client", capable: true},
+		{name: "legacy-gateway", root: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newTestWindowsNativeController(t, userv1.ConnectionState_BOTH)
+			c.c.Preferences.KeepAliveSeconds = 1
+			root := utilrand.GetRandomBytesMust(32)
+			if tc.root {
+				c.c.Connection.WireguardPresharedKeyRoot = root
+			}
+			remote := newTestPresharedKeyTransportGateway(t, "native-psk", 200, c.wgPrivateKey.PublicKey(), root, userv1.ConnectionState_BOTH)
+			remote.configure(t, c.wgPrivateKey.PublicKey(), root, tc.root && tc.capable)
+			remote.gw.Wireguard.UsePresharedKey = tc.capable
+			c.c.Connection.Gateways = []*userv1.Gateway{remote.gw}
+			guid, err := c.getGUID()
+			require.NoError(t, err)
+			c.opts.adapter, err = driver.CreateAdapter("OcteliumNativePSK", "WireGuard", guid)
+			require.NoError(t, err)
+			require.NoError(t, checkWireGuardDLLVersion())
+			require.NoError(t, c.setWGDev())
+			require.NoError(t, c.doSetDevUp())
+			configuration, err := c.opts.adapter.Configuration()
+			require.NoError(t, err)
+			require.EqualValues(t, 1, configuration.PeerCount)
+			want := wgtypes.Key{}
+			if tc.root && tc.capable {
+				want = getTestPresharedKey(t, root, remote.gw.Id)
+			}
+			assert.Equal(t, [32]byte(want), configuration.FirstPeer().PresharedKey)
+			require.Eventually(t, func() bool {
+				current, err := c.opts.adapter.Configuration()
+				return err == nil && current.PeerCount == 1 && current.FirstPeer().LastHandshake != 0 && hasTestHandshake(t, remote.dev)
+			}, 15*time.Second, 50*time.Millisecond)
+		})
+	}
+}
+
+func TestWindowsPresharedKeyConfigurationRejectsInvalidContext(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		root []byte
+		id   string
+	}{
+		{name: "short-root", root: make([]byte, 31), id: "gateway-one"},
+		{name: "long-root", root: make([]byte, 33), id: "gateway-one"},
+		{name: "missing-gateway-id", root: make([]byte, 32)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newTestPlatformController(t, userv1.ConnectionState_BOTH)
+			c.c.Connection.WireguardPresharedKeyRoot = tc.root
+			c.c.Connection.Gateways = []*userv1.Gateway{newTestPresharedKeyGateway(t, tc.id, true)}
+			cfg, err := c.getWgConf()
+			require.Error(t, err)
+			assert.Nil(t, cfg)
+		})
+	}
 }

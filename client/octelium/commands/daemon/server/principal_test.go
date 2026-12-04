@@ -15,7 +15,10 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/hex"
 	"os"
 	"sync"
 	"sync/atomic"
@@ -345,6 +348,43 @@ func TestDomainConnectEventsIgnoreStaleGenerationAndCloneConfig(t *testing.T) {
 	assert.Nil(t, d.lastErr)
 	assert.False(t, canceled)
 	d.stopRefreshLoop()
+}
+
+func TestDomainPresharedKeySnapshotAndStatus(t *testing.T) {
+	p := newTestMemoryPrincipal(t)
+	d, err := p.getDomain("example.com")
+	require.NoError(t, err)
+	op, err := d.beginOperation(daemonv1.Operation_CONNECT, func() {})
+	require.NoError(t, err)
+	d.connGen = 1
+	var stopErr error
+	handler := d.getConnectEventHandler(op, 1, &stopErr, func() {})
+	root, private := bytes.Repeat([]byte{0xa7}, 32), bytes.Repeat([]byte{0x6b}, 32)
+	cfg := &cliconfigv1.Connection{
+		Connection: &userv1.ConnectionState{
+			WireguardPresharedKeyRoot: bytes.Clone(root), X25519Key: bytes.Clone(private),
+		},
+		Preferences: &cliconfigv1.Connection_Preferences{DeviceName: "test-device", IgnoreDNS: true},
+	}
+	handler(&connect.Event{Type: connect.EventTypeConnected, Connection: cfg})
+	t.Cleanup(d.stopRefreshLoop)
+	require.Equal(t, root, d.connCfg.Connection.WireguardPresharedKeyRoot)
+	require.Equal(t, private, d.connCfg.Connection.X25519Key)
+	cfg.Connection.WireguardPresharedKeyRoot[0] ^= 0xff
+	cfg.Connection.X25519Key[0] ^= 0xff
+	assert.Equal(t, root, d.connCfg.Connection.WireguardPresharedKeyRoot)
+	assert.Equal(t, private, d.connCfg.Connection.X25519Key)
+	state := d.toPB()
+	assert.Equal(t, "test-device", state.Connection.DeviceName)
+	encoded, err := proto.Marshal(state)
+	require.NoError(t, err)
+	for _, secret := range [][]byte{root, private} {
+		for _, key := range [][]byte{secret, []byte(hex.EncodeToString(secret)), []byte(base64.StdEncoding.EncodeToString(secret))} {
+			assert.False(t, bytes.Contains(encoded, key), "daemon status exposes connection key material")
+		}
+	}
+	handler(&connect.Event{Type: connect.EventTypeReconnecting})
+	assert.Nil(t, d.connCfg)
 }
 
 func TestDomainDisconnectWaitsForCleanupAndSupersedesConnect(t *testing.T) {
