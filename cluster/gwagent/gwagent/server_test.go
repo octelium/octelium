@@ -27,18 +27,25 @@ import (
 	goruntime "runtime"
 	"sync"
 	"testing"
+	"testing/synctest"
 
 	"github.com/octelium/octelium/apis/main/corev1"
+	"github.com/octelium/octelium/apis/rsc/rcorev1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/common/k8sutils"
+	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/octelium/octelium/cluster/common/vutils"
+	"github.com/octelium/octelium/cluster/common/wgutils"
 	gwtests "github.com/octelium/octelium/cluster/gwagent/internal/tests"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/vishvananda/netlink"
 	"github.com/vishvananda/netns"
 	"golang.org/x/sys/unix"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	k8scorev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	k8smetav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -49,6 +56,79 @@ import (
 	"k8s.io/client-go/rest"
 	k8stesting "k8s.io/client-go/testing"
 )
+
+type presharedKeySeedCore struct {
+	rcorev1.ResourceServiceClient
+	getSecret func(context.Context, *rmetav1.GetOptions) (*corev1.Secret, error)
+}
+
+func (c *presharedKeySeedCore) GetSecret(ctx context.Context, req *rmetav1.GetOptions, _ ...grpc.CallOption) (*corev1.Secret, error) {
+	return c.getSecret(ctx, req)
+}
+
+type presharedKeySeedClient struct {
+	octeliumc.ClientInterface
+	core *presharedKeySeedCore
+}
+
+func (c *presharedKeySeedClient) CoreC() rcorev1.ResourceServiceClient {
+	return c.core
+}
+
+func TestWireGuardPresharedKeySeedStartup(t *testing.T) {
+	seed := make([]byte, 32)
+	seed[0] = 1
+	valid := &corev1.Secret{Data: &corev1.Secret_Data{Type: &corev1.Secret_Data_ValueBytes{ValueBytes: seed}}}
+	unavailable := status.Error(codes.Unavailable, "resource server unavailable")
+	for _, tc := range []struct {
+		name     string
+		errors   []error
+		secret   *corev1.Secret
+		calls    int
+		enabled  bool
+		canceled bool
+	}{
+		{name: "available", secret: valid, calls: 1, enabled: true},
+		{name: "retry-and-recover", errors: []error{unavailable}, secret: valid, calls: 2, enabled: true},
+		{name: "missing", errors: []error{status.Error(codes.NotFound, "seed missing")}, calls: 1},
+		{name: "forbidden", errors: []error{status.Error(codes.PermissionDenied, "seed forbidden")}, calls: 1},
+		{
+			name: "malformed", calls: 1,
+			secret: &corev1.Secret{Data: &corev1.Secret_Data{Type: &corev1.Secret_Data_ValueBytes{ValueBytes: []byte{1}}}},
+		},
+		{
+			name: "retry-budget", calls: wgPSKSeedMaxAttempts,
+			errors: []error{unavailable, unavailable, unavailable, unavailable, unavailable},
+		},
+		{name: "canceled-backoff", errors: []error{unavailable}, calls: 1, canceled: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				var calls int
+				core := &presharedKeySeedCore{getSecret: func(_ context.Context, req *rmetav1.GetOptions) (*corev1.Secret, error) {
+					assert.Equal(t, wgutils.PresharedKeySeedSecretName, req.Name)
+					calls++
+					if tc.canceled {
+						cancel()
+					}
+					if calls <= len(tc.errors) {
+						return nil, tc.errors[calls-1]
+					}
+					return tc.secret, nil
+				}}
+				got := getWireGuardPresharedKeySeed(ctx, &presharedKeySeedClient{core: core})
+				assert.Equal(t, tc.calls, calls)
+				if tc.enabled {
+					assert.Equal(t, seed, got)
+				} else {
+					assert.Empty(t, got)
+				}
+			})
+		})
+	}
+}
 
 func TestDoIsPublicIP(t *testing.T) {
 	for _, addr := range []string{
