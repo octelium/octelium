@@ -27,6 +27,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"regexp"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,6 +37,7 @@ import (
 
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
+	"github.com/octelium/octelium/cluster/common/k8sutils"
 	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/cluster/e2e/harness"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
@@ -315,6 +317,78 @@ func testIngressTLSBoundaries(t *testing.T, h *harness.H) {
 			assert.NotEmpty(t, conn.ConnectionState().VerifiedChains)
 		})
 	}
+}
+
+func testIngressUpstreamTLS(t *testing.T, h *harness.H) {
+	h.Require(t, capHostPortIngress)
+	v := newVigilCtx(t, h)
+	v.svc.Spec.IsAnonymous = true
+	v.svc.Spec.IsTLS = true
+	v.svc = h.UpdateService(t, v.svc)
+	url := h.ServiceURL(v.svc)
+	h.Eventually(t, "the TLS Service to be served through the Ingress", redeployBudget,
+		func(ctx context.Context) error {
+			ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			got, err := h.StatusOf(ctx, h.HTTPNoRetry(), url)
+			if err != nil {
+				return err
+			}
+			if got != http.StatusOK {
+				return errUnexpectedStatus(got, http.StatusOK)
+			}
+			return nil
+		})
+	pods, err := h.ComponentPods(t.Context(), "ingress-dataplane")
+	require.Nil(t, err)
+	cluster := fmt.Sprintf("svc-%s", k8sutils.GetSvcHostname(v.svc))
+	stats := make(map[string]int)
+	for _, pod := range pods {
+		port := h.Port()
+		h.StartBackground(t, fmt.Sprintf("exec kubectl -n %s port-forward --address 127.0.0.1 pod/%s %d:11011",
+			vutils.K8sNS, pod.Name, port))
+		h.Eventually(t, fmt.Sprintf("the Envoy stats of %s", pod.Name), harness.DecisionBudget,
+			func(ctx context.Context) error {
+				podStats, err := getEnvoyClusterSSLStats(ctx, h, port, cluster)
+				if err != nil {
+					return err
+				}
+				for name, val := range podStats {
+					stats[name] += val
+				}
+				return nil
+			})
+	}
+	zap.L().Info("Envoy upstream TLS stats", zap.String("cluster", cluster), zap.Any("stats", stats))
+	assert.Positive(t, stats["versions.TLSv1.3"], "Envoy did not use TLS 1.3 to reach Vigil")
+	assert.Positive(t, stats["curves.X25519MLKEM768"], "Envoy did not use X25519MLKEM768 to reach Vigil")
+	assert.Zero(t, stats["versions.TLSv1.2"], "Envoy used TLS 1.2 to reach Vigil")
+}
+
+func getEnvoyClusterSSLStats(ctx context.Context, h *harness.H, port int, cluster string) (map[string]int, error) {
+	prefix := fmt.Sprintf("cluster.%s.ssl.", cluster)
+	res, err := h.HTTPNoRetry().R().SetContext(ctx).
+		SetQueryParam("filter", "^"+regexp.QuoteMeta(prefix)).
+		Get(fmt.Sprintf("http://127.0.0.1:%d/stats", port))
+	if err != nil {
+		return nil, err
+	}
+	if res.StatusCode() != http.StatusOK {
+		return nil, errUnexpectedStatus(res.StatusCode(), http.StatusOK)
+	}
+	ret := make(map[string]int)
+	for _, line := range strings.Split(res.String(), "\n") {
+		name, val, ok := strings.Cut(line, ": ")
+		if !ok || !strings.HasPrefix(name, prefix) {
+			continue
+		}
+		n, err := strconv.Atoi(strings.TrimSpace(val))
+		if err != nil {
+			continue
+		}
+		ret[strings.TrimPrefix(name, prefix)] = n
+	}
+	return ret, nil
 }
 
 func testIngressHTTPProtocolsLoad(t *testing.T, h *harness.H) {

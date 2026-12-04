@@ -166,6 +166,10 @@ func TestGetClusterProtocols(t *testing.T) {
 					assert.Nil(t, tlsCtx.ValidateAll())
 					assert.Equal(t, "app.example.com", tlsCtx.Sni)
 					assert.Equal(t, []string{"h2", "http/1.1"}, tlsCtx.CommonTlsContext.AlpnProtocols)
+					assert.Equal(t, tlsv3.TlsParameters_TLSv1_2, tlsCtx.CommonTlsContext.TlsParams.TlsMinimumProtocolVersion)
+					assert.Equal(t, tlsv3.TlsParameters_TLSv1_3, tlsCtx.CommonTlsContext.TlsParams.TlsMaximumProtocolVersion)
+					assert.Empty(t, tlsCtx.CommonTlsContext.TlsParams.EcdhCurves)
+					assert.Empty(t, tlsCtx.CommonTlsContext.TlsParams.CipherSuites)
 				} else {
 					assert.Nil(t, clstr.TransportSocket)
 				}
@@ -228,6 +232,8 @@ func TestGetClustersServiceProtocols(t *testing.T) {
 			var tlsCtx tlsv3.UpstreamTlsContext
 			require.Nil(t, clstr.TransportSocket.GetTypedConfig().UnmarshalTo(&tlsCtx))
 			assert.Equal(t, "app.team.example.com", tlsCtx.Sni)
+			assert.Equal(t, tlsv3.TlsParameters_TLSv1_2, tlsCtx.CommonTlsContext.TlsParams.TlsMinimumProtocolVersion)
+			assert.Equal(t, tlsv3.TlsParameters_TLSv1_3, tlsCtx.CommonTlsContext.TlsParams.TlsMaximumProtocolVersion)
 			assert.True(t, pbutils.IsEqual(before, svc))
 			health := rscs[1].(*clusterv3.Cluster)
 			assert.Equal(t, healthCheckCluster, health.Name)

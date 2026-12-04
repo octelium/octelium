@@ -249,6 +249,10 @@ func getTransportSocket(hostname string) (*core.TransportSocket, error) {
 	upstreamTLSCtx := &tlsv3.UpstreamTlsContext{
 		CommonTlsContext: &tlsv3.CommonTlsContext{
 			AlpnProtocols: []string{"h2", "http/1.1"},
+			TlsParams: &tlsv3.TlsParameters{
+				TlsMinimumProtocolVersion: tlsv3.TlsParameters_TLSv1_2,
+				TlsMaximumProtocolVersion: tlsv3.TlsParameters_TLSv1_3,
+			},
 		},
 		Sni: hostname,
 	}
