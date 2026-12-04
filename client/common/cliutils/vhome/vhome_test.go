@@ -47,6 +47,9 @@ func TestGetOcteliumHomeFromUserHome(t *testing.T) {
 
 	if runtime.GOOS == "linux" {
 		t.Setenv("XDG_CONFIG_HOME", "")
+		for _, key := range []string{"SUDO_UID", "SUDO_USER", "PKEXEC_UID"} {
+			t.Setenv(key, "")
+		}
 
 		usrHome, err := os.UserHomeDir()
 		assert.Nil(t, err)
@@ -70,6 +73,9 @@ func TestGetOcteliumHome(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, "mem", ret)
 	t.Setenv("OCTELIUM_HOME", "")
+	for _, key := range []string{"SUDO_UID", "SUDO_USER", "PKEXEC_UID"} {
+		t.Setenv(key, "")
+	}
 	dir := t.TempDir()
 	switch runtime.GOOS {
 	case "windows":
@@ -87,6 +93,75 @@ func TestGetOcteliumHome(t *testing.T) {
 		suffix = "Octelium"
 	}
 	assert.Equal(t, path.Join(dir, suffix), ret)
+}
+
+func TestGetOcteliumHomeInvokingUser(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows does not have an invoking OS user")
+	}
+
+	t.Setenv("OCTELIUM_HOME", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	for _, key := range []string{"SUDO_UID", "SUDO_USER", "PKEXEC_UID"} {
+		t.Setenv(key, "")
+	}
+
+	dir := t.TempDir()
+	t.Setenv("HOME", dir)
+
+	want, err := GetOcteliumHomeFromUserHome(dir)
+	require.NoError(t, err)
+
+	if os.Getuid() != 0 {
+		usr, err := user.Current()
+		require.NoError(t, err)
+
+		for _, uid := range []string{usr.Uid, "0"} {
+			t.Setenv("SUDO_UID", uid)
+			ret, err := GetOcteliumHome()
+			require.NoError(t, err)
+			assert.Equal(t, want, ret)
+		}
+		return
+	}
+
+	root, err := user.LookupId("0")
+	require.NoError(t, err)
+	rootHome, err := GetOcteliumHomeFromUserHome(root.HomeDir)
+	require.NoError(t, err)
+
+	t.Setenv("SUDO_UID", "0")
+	ret, err := GetOcteliumHome()
+	require.NoError(t, err)
+	assert.Equal(t, rootHome, ret)
+
+	t.Setenv("SUDO_UID", "")
+	t.Setenv("PKEXEC_UID", "0")
+	ret, err = GetOcteliumHome()
+	require.NoError(t, err)
+	assert.Equal(t, rootHome, ret)
+
+	t.Setenv("OCTELIUM_HOME", "custom-home")
+	ret, err = GetOcteliumHome()
+	require.NoError(t, err)
+	assert.Equal(t, "custom-home", ret)
+	t.Setenv("OCTELIUM_HOME", "")
+
+	t.Setenv("PKEXEC_UID", "octelium-invalid-user-id")
+	ret, err = GetOcteliumHome()
+	require.NoError(t, err)
+	assert.Equal(t, want, ret)
+
+	t.Setenv("PKEXEC_UID", "0")
+	t.Setenv("HOME", root.HomeDir+"/")
+	t.Setenv("XDG_CONFIG_HOME", dir)
+	ret, err = GetOcteliumHome()
+	require.NoError(t, err)
+	if runtime.GOOS == "linux" {
+		assert.Equal(t, path.Join(dir, "octelium"), ret)
+	} else {
+		assert.Equal(t, rootHome, ret)
+	}
 }
 
 func TestGetOcteliumUserHome(t *testing.T) {

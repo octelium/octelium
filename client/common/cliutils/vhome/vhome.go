@@ -28,6 +28,11 @@ func GetOcteliumHome() (string, error) {
 		return ret, nil
 	}
 
+	if usr, err := GetInvokingUser(); err == nil && usr != nil && usr.HomeDir != "" &&
+		path.Clean(usr.HomeDir) != path.Clean(os.Getenv("HOME")) {
+		return GetOcteliumHomeFromUserHome(usr.HomeDir)
+	}
+
 	homeDir, err := os.UserConfigDir()
 	if err != nil {
 		return "", err
