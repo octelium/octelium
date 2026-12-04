@@ -121,6 +121,7 @@ func Phases() []Phase {
 		{"GatewayConnection", testGatewayConnection},
 		{"GatewayReconnect", testGatewayReconnect},
 		{"GatewayPresharedKey", testGatewayPresharedKey},
+		{"GatewayPresharedKeyLifecycle", testGatewayPresharedKeyLifecycle},
 		{"GatewayQUICInvalidInit", testGatewayQUICInvalidInit},
 		{"MultiNodeGateways", testMultiNodeGateways},
 		{"OcteliumCommands", testOcteliumCommands},

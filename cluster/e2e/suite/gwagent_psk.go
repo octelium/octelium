@@ -17,6 +17,7 @@
 package suite
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"fmt"
@@ -507,4 +508,214 @@ func testGatewayPresharedKey(t *testing.T, h *harness.H) {
 	})
 
 	t.Run("ClientsAfterChanges", checkPopulation)
+}
+
+func waitRetiredPresharedKeyPeers(t *testing.T, h *harness.H, gws []*corev1.Gateway, keys []string) {
+	t.Helper()
+	h.Eventually(t, "the Gateways to remove retired Connection peers", harness.ConnectBudget,
+		func(ctx context.Context) error {
+			for _, gw := range gws {
+				peers, err := h.GatewayWGPeers(ctx, gw)
+				if err != nil {
+					return err
+				}
+				for _, peer := range peers {
+					if slices.Contains(keys, peer.PublicKey) {
+						return errors.Errorf("the Gateway %s still accepts a retired Connection peer", gw.Metadata.Name)
+					}
+				}
+			}
+			return nil
+		})
+}
+
+func waitPresharedKeyTraffic(t *testing.T, h *harness.H, c *harness.VClient,
+	dp *harness.DataPlane, gws []*corev1.Gateway, url string) {
+	t.Helper()
+	h.Eventually(t, "the Connection to use the current Gateway keys and reach the Service", harness.ConnectBudget,
+		func(ctx context.Context) error {
+			if !c.IsConnected() {
+				return errors.Errorf("the client lost its Connect stream")
+			}
+			current := dp.Gateways()
+			stats, err := dp.Stats()
+			if err != nil {
+				return err
+			}
+			for _, gw := range gws {
+				idx := slices.IndexFunc(current, func(cur *userv1.Gateway) bool { return cur.Id == gw.Status.Id })
+				if idx < 0 || current[idx].GetWireguard().GetPublicKey() != gw.Status.Wireguard.PublicKey {
+					return errors.Errorf("the client has not applied the current key of the Gateway %s", gw.Metadata.Name)
+				}
+				if stats[gw.Status.Id].LastHandshake.IsZero() {
+					return errors.Errorf("the client has no handshake with the Gateway %s", gw.Metadata.Name)
+				}
+			}
+			return pskGet(ctx, dp, url)
+		})
+}
+
+func testGatewayPresharedKeyLifecycle(t *testing.T, h *harness.H) {
+	gws := h.Gateways(t)
+	require.NotEmpty(t, gws)
+	for _, gw := range gws {
+		require.NotNil(t, gw.Status.Wireguard)
+		require.NotEmpty(t, gw.Status.Wireguard.PresharedKeyPublicKey)
+		require.Equal(t, gw.Status.Wireguard.PublicKey, gw.Status.Wireguard.PresharedKeyPublicKey)
+	}
+	_, url := pskTarget(t, h)
+	fleet, err := h.NewFleet(t.Context(), harness.FleetOpts{Sessions: 2, Users: 1})
+	require.NoError(t, err)
+	t.Cleanup(func() { fleet.Close(context.Background()) })
+	dialer, err := h.IngressDialer(h.APIServerName())
+	require.NoError(t, err)
+	pool := harness.NewVConnPool(dialer, 1)
+	t.Cleanup(pool.Close)
+	inspect := h.CanInspectWireGuard(t.Context()) == nil
+	if !inspect {
+		t.Log("wireguard-tools are unavailable; checking transport behavior without inspecting Gateway peers")
+	}
+	dataPlane := func(t *testing.T, c *harness.VClient) *harness.DataPlane {
+		t.Helper()
+		dp, err := c.DataPlane(harness.DataPlaneOpts{KeepAliveSeconds: 1})
+		require.NoError(t, err)
+		t.Cleanup(dp.Close)
+		waitPresharedKeyTraffic(t, h, c, dp, gws, url)
+		return dp
+	}
+
+	t.Run("GatewayRestart", func(t *testing.T) {
+		protected := pskConnect(t, h, pool, fleet.Sessions[0], userv1.ConnectRequest_Initialize_WIREGUARD, true)
+		plain := pskConnect(t, h, pool, fleet.Sessions[1], userv1.ConnectRequest_Initialize_WIREGUARD, false)
+		protectedDP, plainDP := dataPlane(t, protected), dataPlane(t, plain)
+		state := protected.State()
+		require.Len(t, state.WireguardPresharedKeyRoot, wgpsk.RootSize)
+		oldKeys := make(map[string]string, len(gws))
+		for _, gw := range gws {
+			oldKeys[gw.Status.Id] = gw.Status.Wireguard.PublicKey
+		}
+		h.RestartComponent(t, "gwagent")
+		h.Eventually(t, "every Gateway to publish a fresh PSK-capable key", harness.ConnectBudget,
+			func(ctx context.Context) error {
+				current, err := h.ListGateways(ctx)
+				if err != nil {
+					return err
+				}
+				if len(current) != len(oldKeys) {
+					return errors.Errorf("the Gateway count changed during restart")
+				}
+				for _, gw := range current {
+					old, ok := oldKeys[gw.Status.Id]
+					wg := gw.Status.GetWireguard()
+					if !ok || wg.GetPublicKey() == "" || old == wg.GetPublicKey() || wg.GetPresharedKeyPublicKey() != wg.GetPublicKey() {
+						return errors.Errorf("the Gateway %s has not published its replacement key and marker", gw.Metadata.Name)
+					}
+				}
+				gws = current
+				return nil
+			})
+		waitPresharedKeyTraffic(t, h, protected, protectedDP, gws, url)
+		waitPresharedKeyTraffic(t, h, plain, plainDP, gws, url)
+		assert.True(t, bytes.Equal(state.WireguardPresharedKeyRoot, protected.State().WireguardPresharedKeyRoot))
+		assert.True(t, bytes.Equal(state.X25519Key, protected.State().X25519Key))
+		assert.Equal(t, 1, protected.Connects())
+		assert.Equal(t, 1, plain.Connects())
+		assertPSKState(t, h, protected, true)
+		assertPSKState(t, h, plain, false)
+		if inspect {
+			pub, err := protected.X25519PublicKey()
+			require.NoError(t, err)
+			waitGatewayPSK(t, h, gws, pub, pskDerived(state.WireguardPresharedKeyRoot))
+			pub, err = plain.X25519PublicKey()
+			require.NoError(t, err)
+			waitGatewayPSK(t, h, gws, pub, pskAbsent)
+		}
+	})
+
+	t.Run("Reconnect", func(t *testing.T) {
+		var retired []string
+		var previousRoot []byte
+		for _, tc := range []struct {
+			name string
+			psk  bool
+		}{
+			{name: "protected", psk: true},
+			{name: "without-psk"},
+			{name: "protected-again", psk: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				c := pskConnect(t, h, pool, fleet.Sessions[0], userv1.ConnectRequest_Initialize_WIREGUARD, tc.psk)
+				assertPSKState(t, h, c, tc.psk)
+				pub, err := c.X25519PublicKey()
+				require.NoError(t, err)
+				key := base64.StdEncoding.EncodeToString(pub)
+				require.NotContains(t, retired, key)
+				dp := dataPlane(t, c)
+				if inspect {
+					waitRetiredPresharedKeyPeers(t, h, gws, retired)
+					check := pskAbsent
+					if tc.psk {
+						check = pskDerived(c.State().WireguardPresharedKeyRoot)
+					}
+					waitGatewayPSK(t, h, gws, pub, check)
+				}
+				if tc.psk && len(previousRoot) > 0 {
+					require.False(t, bytes.Equal(previousRoot, c.State().WireguardPresharedKeyRoot), "reconnect reused a PSK root")
+					staleRoot := bytes.Clone(previousRoot)
+					bad, err := c.DataPlane(harness.DataPlaneOpts{PresharedKeyOverride: func(gw *userv1.Gateway) []byte {
+						key, err := wgpsk.DerivePresharedKey(staleRoot, gw.Id)
+						if err != nil {
+							return nil
+						}
+						return key
+					}})
+					require.NoError(t, err)
+					t.Cleanup(bad.Close)
+					h.Consistently(t, "the Gateways to reject the PSK from the previous Connection", pskRejectWindow,
+						func(ctx context.Context) error { return pskRejected(ctx, bad, url) })
+					bad.Close()
+					waitPresharedKeyTraffic(t, h, c, dp, gws, url)
+				}
+				if tc.psk {
+					previousRoot = c.State().WireguardPresharedKeyRoot
+				}
+				dp.Close()
+				require.NoError(t, c.Disconnect(t.Context()))
+				retired = append(retired, key)
+				if inspect {
+					waitRetiredPresharedKeyPeers(t, h, gws, retired)
+				}
+			})
+		}
+	})
+
+	t.Run("Takeover", func(t *testing.T) {
+		for _, protectedFirst := range []bool{true, false} {
+			t.Run(fmt.Sprintf("protected-first-%t", protectedFirst), func(t *testing.T) {
+				first := pskConnect(t, h, pool, fleet.Sessions[0], userv1.ConnectRequest_Initialize_WIREGUARD, protectedFirst)
+				dataPlane(t, first)
+				old, err := first.X25519PublicKey()
+				require.NoError(t, err)
+				second := pskConnect(t, h, pool, fleet.Sessions[0], userv1.ConnectRequest_Initialize_WIREGUARD, !protectedFirst)
+				ctx, cancel := context.WithTimeout(t.Context(), harness.ConnectBudget)
+				defer cancel()
+				require.NoError(t, first.WaitDone(ctx))
+				require.True(t, first.DisconnectedByServer())
+				require.NoError(t, first.Disconnect(ctx))
+				assertPSKState(t, h, second, !protectedFirst)
+				dataPlane(t, second)
+				pub, err := second.X25519PublicKey()
+				require.NoError(t, err)
+				require.False(t, bytes.Equal(old, pub), "takeover reused the client public key")
+				if inspect {
+					waitRetiredPresharedKeyPeers(t, h, gws, []string{base64.StdEncoding.EncodeToString(old)})
+					check := pskAbsent
+					if !protectedFirst {
+						check = pskDerived(second.State().WireguardPresharedKeyRoot)
+					}
+					waitGatewayPSK(t, h, gws, pub, check)
+				}
+			})
+		}
+	})
 }
