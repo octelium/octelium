@@ -203,9 +203,6 @@ func TestGetPresharedKey(t *testing.T) {
 		},
 	}
 
-	gwKey, err := wgtypes.GeneratePrivateKey()
-	require.Nil(t, err)
-
 	{
 		ctl := &Wg{gw: gwObj}
 		for _, usePresharedKey := range []bool{false, true} {
@@ -214,7 +211,7 @@ func TestGetPresharedKey(t *testing.T) {
 			require.NotNil(t, ret)
 			assert.Equal(t, wgtypes.Key{}, *ret)
 		}
-		assert.Empty(t, ctl.getPresharedKeyPublicKey(gwKey))
+		assert.False(t, ctl.usePresharedKey())
 	}
 
 	{
@@ -241,7 +238,7 @@ func TestGetPresharedKey(t *testing.T) {
 		require.Nil(t, err)
 		assert.NotEqual(t, *ret, *other)
 
-		assert.Equal(t, gwKey.PublicKey().String(), ctl.getPresharedKeyPublicKey(gwKey))
+		assert.True(t, ctl.usePresharedKey())
 
 		invalid := newPresharedKeySession(t, true, "100.65.0.10/32")
 		invalid.Status.Connection.X25519PublicKey = []byte{1, 2, 3}
@@ -309,7 +306,7 @@ func TestWgPresharedKey(t *testing.T) {
 	rotated, err := client.CoreC().GetGateway(ctx, &rmetav1.GetOptions{Name: ctl.gwName})
 	require.Nil(t, err)
 	assert.NotEqual(t, key.PublicKey().String(), rotated.Status.Wireguard.PublicKey)
-	assert.Equal(t, rotated.Status.Wireguard.PublicKey, rotated.Status.Wireguard.PresharedKeyPublicKey)
+	assert.True(t, rotated.Status.Wireguard.UsePresharedKey)
 	assert.True(t, vutils.GatewayToUser(rotated).Wireguard.UsePresharedKey)
 	assertPeers()
 
@@ -887,6 +884,7 @@ func TestWgKeyRotation(t *testing.T) {
 			require.Nil(t, err)
 			assert.Equal(t, tc.expected, before.PrivateKey != after.PrivateKey)
 			assert.Equal(t, after.PublicKey.String(), updated.Status.Wireguard.PublicKey)
+			assert.False(t, updated.Status.Wireguard.UsePresharedKey)
 			assert.Equal(t, before.ListenPort, after.ListenPort)
 			assert.Equal(t, before.Peers, after.Peers)
 			assert.Equal(t, tc.expected, updated.Status.Wireguard.KeyRotatedAt.AsTime().After(rotatedAt.AsTime()))

@@ -167,7 +167,7 @@ func TestCertificateReadiness(t *testing.T) {
 }
 
 func TestGatewayToUser(t *testing.T) {
-	newGW := func(publicKey, presharedKeyPublicKey string) *corev1.Gateway {
+	newGW := func(publicKey string, usePresharedKey bool) *corev1.Gateway {
 		return &corev1.Gateway{
 			Status: &corev1.Gateway_Status{
 				Id:        "gw123456",
@@ -178,16 +178,16 @@ func TestGatewayToUser(t *testing.T) {
 					V6: "fd00::/112",
 				},
 				Wireguard: &corev1.Gateway_Status_WireGuard{
-					Port:                  53820,
-					PublicKey:             publicKey,
-					PresharedKeyPublicKey: presharedKeyPublicKey,
+					Port:            53820,
+					PublicKey:       publicKey,
+					UsePresharedKey: usePresharedKey,
 				},
 			},
 		}
 	}
 
 	{
-		gw := vutils.GatewayToUser(newGW("pub-1", ""))
+		gw := vutils.GatewayToUser(newGW("pub-1", false))
 		assert.Equal(t, "gw123456", gw.Id)
 		assert.Equal(t, "octelium-gw-gw123456.example.com", gw.Hostname)
 		assert.Equal(t, []string{"1.2.3.4"}, gw.Addresses)
@@ -199,18 +199,9 @@ func TestGatewayToUser(t *testing.T) {
 	}
 
 	{
-		gw := vutils.GatewayToUser(newGW("pub-1", "pub-1"))
+		gw := vutils.GatewayToUser(newGW("pub-1", true))
+		assert.Equal(t, "pub-1", gw.Wireguard.PublicKey)
 		assert.True(t, gw.Wireguard.UsePresharedKey)
-	}
-
-	{
-		gw := vutils.GatewayToUser(newGW("pub-2", "pub-1"))
-		assert.False(t, gw.Wireguard.UsePresharedKey)
-	}
-
-	{
-		gw := vutils.GatewayToUser(newGW("", ""))
-		assert.False(t, gw.Wireguard.UsePresharedKey)
 	}
 }
 

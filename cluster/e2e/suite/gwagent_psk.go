@@ -232,8 +232,8 @@ func testGatewayPresharedKey(t *testing.T, h *harness.H) {
 
 	for _, gw := range gws {
 		require.NotNil(t, gw.Status.Wireguard)
-		require.Equal(t, gw.Status.Wireguard.PublicKey, gw.Status.Wireguard.PresharedKeyPublicKey,
-			"the Gateway %s does not support preshared keys for its current WireGuard key", gw.Metadata.Name)
+		require.True(t, gw.Status.Wireguard.UsePresharedKey,
+			"the Gateway %s does not support preshared keys", gw.Metadata.Name)
 	}
 
 	inspect := h.CanInspectWireGuard(t.Context()) == nil
@@ -560,8 +560,7 @@ func testGatewayPresharedKeyLifecycle(t *testing.T, h *harness.H) {
 	require.NotEmpty(t, gws)
 	for _, gw := range gws {
 		require.NotNil(t, gw.Status.Wireguard)
-		require.NotEmpty(t, gw.Status.Wireguard.PresharedKeyPublicKey)
-		require.Equal(t, gw.Status.Wireguard.PublicKey, gw.Status.Wireguard.PresharedKeyPublicKey)
+		require.True(t, gw.Status.Wireguard.UsePresharedKey)
 	}
 	_, url := pskTarget(t, h)
 	fleet, err := h.NewFleet(t.Context(), harness.FleetOpts{Sessions: 2, Users: 1})
@@ -607,8 +606,8 @@ func testGatewayPresharedKeyLifecycle(t *testing.T, h *harness.H) {
 				for _, gw := range current {
 					old, ok := oldKeys[gw.Status.Id]
 					wg := gw.Status.GetWireguard()
-					if !ok || wg.GetPublicKey() == "" || old == wg.GetPublicKey() || wg.GetPresharedKeyPublicKey() != wg.GetPublicKey() {
-						return errors.Errorf("the Gateway %s has not published its replacement key and marker", gw.Metadata.Name)
+					if !ok || wg.GetPublicKey() == "" || old == wg.GetPublicKey() || !wg.GetUsePresharedKey() {
+						return errors.Errorf("the Gateway %s has not published its replacement key with preshared keys", gw.Metadata.Name)
 					}
 				}
 				gws = current

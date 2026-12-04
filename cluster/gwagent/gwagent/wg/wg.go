@@ -242,12 +242,8 @@ func (wg *Wg) getPresharedKey(sess *corev1.Session) (*wgtypes.Key, error) {
 	return &ret, nil
 }
 
-func (wg *Wg) getPresharedKeyPublicKey(privateKey wgtypes.Key) string {
-	if len(wg.pskSeed) == 0 {
-		return ""
-	}
-
-	return privateKey.PublicKey().String()
+func (wg *Wg) usePresharedKey() bool {
+	return len(wg.pskSeed) > 0
 }
 
 func (wg *Wg) doAddConnection(sess *corev1.Session) error {
@@ -427,7 +423,7 @@ func (wg *Wg) doRotateKey(ctx context.Context, gw *corev1.Gateway) error {
 	}
 
 	gw.Status.Wireguard.PublicKey = privateKey.PublicKey().String()
-	gw.Status.Wireguard.PresharedKeyPublicKey = wg.getPresharedKeyPublicKey(privateKey)
+	gw.Status.Wireguard.UsePresharedKey = wg.usePresharedKey()
 	gw.Status.Wireguard.KeyRotatedAt = pbutils.Now()
 
 	_, err = wg.octeliumC.CoreC().UpdateGateway(ctx, gw)

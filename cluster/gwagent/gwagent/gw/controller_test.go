@@ -1095,17 +1095,9 @@ func TestInitGateway(t *testing.T) {
 		assert.Equal(t, gw.Status.GetIndex(), updated.Status.GetIndex())
 		assert.Equal(t, rotatedKey.PublicKey().String(), updated.Status.Wireguard.PublicKey)
 		assert.Equal(t, []string{"5.6.7.8"}, updated.Status.PublicIPs)
-		assert.Empty(t, updated.Status.Wireguard.PresharedKeyPublicKey)
+		assert.False(t, updated.Status.Wireguard.UsePresharedKey)
 		assert.False(t, vutils.GatewayToUser(updated).Wireguard.UsePresharedKey)
 	}
-}
-
-func TestGetPresharedKeyPublicKey(t *testing.T) {
-	privateKey, err := wgtypes.GeneratePrivateKey()
-	require.Nil(t, err)
-
-	assert.Empty(t, getPresharedKeyPublicKey(privateKey, false))
-	assert.Equal(t, privateKey.PublicKey().String(), getPresharedKeyPublicKey(privateKey, true))
 }
 
 func TestInitGatewayPresharedKey(t *testing.T) {
@@ -1140,7 +1132,7 @@ func TestInitGatewayPresharedKey(t *testing.T) {
 	id := gw.Status.Id
 	require.NotEmpty(t, id)
 	assert.Equal(t, key.PublicKey().String(), gw.Status.Wireguard.PublicKey)
-	assert.Equal(t, key.PublicKey().String(), gw.Status.Wireguard.PresharedKeyPublicKey)
+	assert.True(t, gw.Status.Wireguard.UsePresharedKey)
 	assert.True(t, vutils.GatewayToUser(gw).Wireguard.UsePresharedKey)
 	assert.Equal(t, id, vutils.GatewayToUser(gw).Id)
 
@@ -1148,29 +1140,14 @@ func TestInitGatewayPresharedKey(t *testing.T) {
 	gw = getGW()
 	assert.Equal(t, id, gw.Status.Id)
 	assert.Equal(t, key.PublicKey().String(), gw.Status.Wireguard.PublicKey)
-	assert.Empty(t, gw.Status.Wireguard.PresharedKeyPublicKey)
+	assert.False(t, gw.Status.Wireguard.UsePresharedKey)
 	assert.False(t, vutils.GatewayToUser(gw).Wireguard.UsePresharedKey)
 
 	key = initGW(true)
 	gw = getGW()
-	assert.Equal(t, key.PublicKey().String(), gw.Status.Wireguard.PresharedKeyPublicKey)
-	assert.True(t, vutils.GatewayToUser(gw).Wireguard.UsePresharedKey)
-
-	{
-		legacyKey, err := wgtypes.GeneratePrivateKey()
-		require.Nil(t, err)
-		gw.Status.Wireguard.PublicKey = legacyKey.PublicKey().String()
-		_, err = client.CoreC().UpdateGateway(ctx, gw)
-		require.Nil(t, err)
-		gw = getGW()
-		assert.Equal(t, key.PublicKey().String(), gw.Status.Wireguard.PresharedKeyPublicKey)
-		assert.False(t, vutils.GatewayToUser(gw).Wireguard.UsePresharedKey)
-	}
-
-	key = initGW(true)
-	gw = getGW()
 	assert.Equal(t, id, gw.Status.Id)
-	assert.Equal(t, key.PublicKey().String(), gw.Status.Wireguard.PresharedKeyPublicKey)
+	assert.Equal(t, key.PublicKey().String(), gw.Status.Wireguard.PublicKey)
+	assert.True(t, gw.Status.Wireguard.UsePresharedKey)
 	assert.True(t, vutils.GatewayToUser(gw).Wireguard.UsePresharedKey)
 }
 

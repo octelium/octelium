@@ -235,10 +235,9 @@ func GatewayToUser(gw *corev1.Gateway) *userv1.Gateway {
 		Addresses: gw.Status.PublicIPs,
 
 		Wireguard: &userv1.Gateway_WireGuard{
-			Port:      int32(gw.Status.Wireguard.Port),
-			PublicKey: gw.Status.Wireguard.PublicKey,
-			UsePresharedKey: gw.Status.Wireguard.PresharedKeyPublicKey != "" &&
-				gw.Status.Wireguard.PresharedKeyPublicKey == gw.Status.Wireguard.PublicKey,
+			Port:            int32(gw.Status.Wireguard.Port),
+			PublicKey:       gw.Status.Wireguard.PublicKey,
+			UsePresharedKey: gw.Status.Wireguard.UsePresharedKey,
 		},
 		Quicv0: func() *userv1.Gateway_QUICV0 {
 			if gw.Status.Quicv0 == nil {
