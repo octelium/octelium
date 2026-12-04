@@ -755,3 +755,51 @@ func TestClientLocalDNSBindRetryE2E(t *testing.T) {
 	assert.Equal(t, 1, strings.Count(p.output.String(), "Connected successfully"))
 	assertTestReliabilityCommandReleased(t, dnsAddr, publishedAddr)
 }
+
+func TestClientContainerGVisorSkipsLocalDNSE2E(t *testing.T) {
+	if testing.Short() {
+		t.Skip("building and exercising the client executable")
+	}
+	if runtime.GOOS != "linux" {
+		t.Skip("these tests force the Linux gVisor implementation and use Unix signals")
+	}
+	binary := filepath.Join(t.TempDir(), "octelium")
+	build := exec.CommandContext(t.Context(), "go", "build", "-o", binary, "..")
+	out, err := build.CombinedOutput()
+	require.NoError(t, err, "%s", out)
+	dnsAddr, publishedAddr := getTestReliabilityCommandAddrs(t)
+	_, publishedPort, err := net.SplitHostPort(publishedAddr)
+	require.NoError(t, err)
+	srv := &testCommandAPI{
+		connectFn: func(stream userv1.MainService_ConnectServer) error {
+			if _, err := stream.Recv(); err != nil {
+				return err
+			}
+			if err := stream.Send(testCommandInitialState()); err != nil {
+				return err
+			}
+			<-stream.Context().Done()
+			return nil
+		},
+		getServiceFn: func(_ context.Context, req *metav1.GetOptions) (*userv1.Service, error) {
+			return testReliabilityCommandService(req), nil
+		},
+	}
+	socket := newTestCommandSocket(t)
+	startTestReliabilityCommandAPI(t, socket, srv)
+	p := startTestCommand(t, binary, []string{"OCTELIUM_AUTH_PROXY_SOCKET=" + socket, "OCTELIUM_CONTAINER_MODE=true"},
+		"connect", "--domain", "example.com", "--homedir", t.TempDir(), "--ip-mode", "v4",
+		"--no-dns", "--implementation", "gvisor", "--localdns-addr", dnsAddr,
+		"-p", "web:127.0.0.1:"+publishedPort)
+	require.Eventually(t, func() bool {
+		return testReliabilityCommandListening(publishedAddr)
+	}, 15*time.Second, 20*time.Millisecond)
+	packetConn, err := net.ListenPacket("udp", dnsAddr)
+	require.NoError(t, err, "a gVisor Connection in a container must not start the local DNS server")
+	require.NoError(t, packetConn.Close())
+	requireTestReliabilityCommandRunning(t, p)
+	require.NoError(t, p.cmd.Process.Signal(syscall.SIGTERM))
+	require.NoError(t, p.wait(t, 5*time.Second))
+	assert.Equal(t, 1, strings.Count(p.output.String(), "Connected successfully"))
+	assertTestReliabilityCommandReleased(t, dnsAddr, publishedAddr)
+}

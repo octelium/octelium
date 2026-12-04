@@ -16,6 +16,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
@@ -24,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -32,6 +34,7 @@ import (
 	"github.com/octelium/octelium/apis/client/cliconfigv1"
 	"github.com/octelium/octelium/apis/main/userv1"
 	"github.com/octelium/octelium/client/common/db"
+	"github.com/octelium/octelium/client/octelium/commands/connect/dnssrv"
 	"github.com/octelium/octelium/pkg/utils/utilrand"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -731,6 +734,144 @@ func TestControllerLocalDNSInvalidAddressIsNotRetried(t *testing.T) {
 	assert.Nil(t, c.localDNSRetryCancel)
 	assert.Nil(t, c.localDNSRetryDoneCh)
 	assert.False(t, c.c.Preferences.LocalDNS.IsEnabled)
+}
+
+func getTestLocalDNSPermissionDeniedAddr(t *testing.T) string {
+	t.Helper()
+	addr := "127.0.0.1:1"
+	lis, err := net.ListenPacket("udp", addr)
+	if err == nil {
+		require.NoError(t, lis.Close())
+		t.Skip("This test needs binding a privileged port to be denied")
+	}
+	if !errors.Is(err, syscall.EACCES) {
+		t.Skipf("Binding a privileged port failed without a permission error: %v", err)
+	}
+	return addr
+}
+
+func TestIsLocalDNSListenErrPermanent(t *testing.T) {
+	bindErr := func(errno syscall.Errno) error {
+		return fmt.Errorf("Could not listen on the local DNS address: %w", &net.OpError{
+			Op: "listen", Net: "udp", Err: os.NewSyscallError("bind", errno),
+		})
+	}
+	assert.True(t, isLocalDNSListenErrPermanent(bindErr(syscall.EACCES)))
+	assert.True(t, isLocalDNSListenErrPermanent(bindErr(syscall.EPERM)))
+	assert.False(t, isLocalDNSListenErrPermanent(bindErr(syscall.EADDRINUSE)))
+	assert.False(t, isLocalDNSListenErrPermanent(bindErr(syscall.EADDRNOTAVAIL)))
+	assert.False(t, isLocalDNSListenErrPermanent(errors.New("Timed out waiting for the local DNS server to listen")))
+	assert.False(t, isLocalDNSListenErrPermanent(nil))
+}
+
+func TestControllerLocalDNSPermissionDeniedIsNotRetried(t *testing.T) {
+	addr := getTestLocalDNSPermissionDeniedAddr(t)
+	c := newTestPlatformController(t, userv1.ConnectionState_V4)
+	c.c.Preferences.LocalDNS = &cliconfigv1.Connection_Preferences_LocalDNS{
+		IsEnabled: true, ListenAddress: addr,
+	}
+	c.startLocalDNSServer()
+	assert.Nil(t, c.localDNSSrv)
+	assert.Nil(t, c.localDNSRetryCancel)
+	assert.Nil(t, c.localDNSRetryDoneCh)
+	assert.False(t, c.c.Preferences.LocalDNS.IsEnabled)
+}
+
+func TestControllerLocalDNSRetryStopsOnPermissionDenied(t *testing.T) {
+	addr := getTestLocalDNSPermissionDeniedAddr(t)
+	c := newTestPlatformController(t, userv1.ConnectionState_V4)
+	c.c.Preferences.LocalDNS = &cliconfigv1.Connection_Preferences_LocalDNS{ListenAddress: addr}
+	srv, err := dnssrv.NewDNSServer(&dnssrv.Opts{
+		ClusterDomain: "example.com",
+		HasV4:         true,
+		DNSGetter:     c,
+		ListenAddr:    addr,
+	})
+	require.NoError(t, err)
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		c.retryLocalDNSServer(t.Context(), srv, false)
+	}()
+	select {
+	case <-doneCh:
+	case <-time.After(5 * time.Second):
+		require.FailNow(t, "the local DNS retry must stop on a permission error")
+	}
+	assert.Nil(t, c.localDNSSrv)
+	assert.False(t, c.c.Preferences.LocalDNS.IsEnabled)
+}
+
+func TestControllerContainerLocalDNSServerOutsideNetstackMode(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		container bool
+		netstack  bool
+		isEnabled bool
+		want      bool
+	}{
+		{"machine", false, false, false, false},
+		{"container", true, false, false, true},
+		{"container-netstack", true, true, false, false},
+		{"explicit-netstack", false, true, true, true},
+		{"explicit-container-netstack", true, true, true, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			addr := getTestReliabilityUDPAddr(t)
+			c := newTestPlatformController(t, userv1.ConnectionState_V4)
+			c.isNetstack = tt.netstack
+			if tt.container {
+				c.c.Preferences.RuntimeMode = cliconfigv1.Connection_Preferences_CONTAINER
+			}
+			c.c.Preferences.LocalDNS = &cliconfigv1.Connection_Preferences_LocalDNS{
+				IsEnabled: tt.isEnabled, ListenAddress: addr,
+			}
+			t.Cleanup(func() {
+				c.stopLocalDNSRetry()
+				if c.localDNSSrv != nil {
+					assert.NoError(t, c.localDNSSrv.Close())
+				}
+			})
+			c.startLocalDNSServer()
+			assert.Equal(t, tt.want, c.localDNSSrv != nil)
+			assert.Equal(t, tt.want, c.c.Preferences.LocalDNS.IsEnabled)
+			assert.Nil(t, c.localDNSRetryCancel)
+			lis, err := net.ListenPacket("udp", addr)
+			if err == nil {
+				require.NoError(t, lis.Close())
+			}
+			assert.Equal(t, tt.want, err != nil)
+		})
+	}
+}
+
+func TestControllerStartSkipsContainerLocalDNSServerInNetstackMode(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("This test needs the Linux WireGuard netstack configuration")
+	}
+	addr := getTestReliabilityUDPAddr(t)
+	connCfg := genConnectionConfig(t, "example.com")
+	connCfg.Connection.Dns.Servers = []string{"100.64.0.53"}
+	connCfg.Preferences.IgnoreDNS = true
+	connCfg.Preferences.UserHome = t.TempDir()
+	connCfg.Preferences.RuntimeMode = cliconfigv1.Connection_Preferences_CONTAINER
+	connCfg.Preferences.LocalDNS = &cliconfigv1.Connection_Preferences_LocalDNS{ListenAddress: addr}
+	c, err := NewController(connCfg)
+	require.NoError(t, err)
+	c.resolvConf.path = filepath.Join(t.TempDir(), "resolv.conf")
+	t.Cleanup(func() { c.Close() })
+	require.NoError(t, c.Start(t.Context()))
+	assert.True(t, c.isNetstack)
+	cfg := c.GetConnectionConfig()
+	assert.False(t, cfg.Preferences.LocalDNS.IsEnabled)
+	assert.True(t, cfg.Preferences.IgnoreDNS)
+	assert.Nil(t, c.localDNSSrv)
+	assert.Nil(t, c.localDNSRetryCancel)
+	assert.True(t, net.ParseIP("100.64.0.53").Equal(c.getCurrentDNS()))
+	lis, err := net.ListenPacket("udp", addr)
+	require.NoError(t, err, "a gVisor netstack Connection must not start the container local DNS server")
+	require.NoError(t, lis.Close())
+	require.NoError(t, c.Close())
 }
 
 func TestControllerReliabilityKnownIssues(t *testing.T) {

@@ -613,8 +613,15 @@ func (s *Server) Run() error {
 
 	errCh := make(chan error, 1)
 	go func() {
-		if err := srv.ListenAndServe(); err != nil {
+		err := srv.ListenAndServe()
+		if err == nil {
+			return
+		}
+
+		select {
+		case <-startedCh:
 			zap.L().Warn("Failed to serve local DNS", zap.Error(err))
+		default:
 			errCh <- err
 		}
 	}()
@@ -622,7 +629,7 @@ func (s *Server) Run() error {
 	select {
 	case <-startedCh:
 	case err := <-errCh:
-		return errors.Errorf("Could not listen on the local DNS address %s: %+v", s.listenAddr, err)
+		return errors.Wrapf(err, "Could not listen on the local DNS address %s", s.listenAddr)
 	case <-time.After(listenTimeout):
 		return errors.Errorf("Timed out waiting for the local DNS server to listen on %s",
 			s.listenAddr)

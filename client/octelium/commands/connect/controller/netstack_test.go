@@ -385,6 +385,46 @@ func TestControllerCloseWithNetstackTUN(t *testing.T) {
 	assert.ErrorIs(t, err, os.ErrClosed)
 }
 
+func TestNetstackLookupUsesClusterDNSServers(t *testing.T) {
+	c := newTestNetstackCtl(t)
+	t.Cleanup(func() { assert.Nil(t, c.nsTun.Close()) })
+	c.c.Connection.Dns = &userv1.DNS{Servers: []string{"100.64.0.53"}}
+	c.c.Preferences.LocalDNS = &cliconfigv1.Connection_Preferences_LocalDNS{
+		IsEnabled: true, ListenAddress: "127.0.0.100:53",
+	}
+	require.NoError(t, c.setDNS())
+	require.True(t, net.ParseIP("127.0.0.100").Equal(c.getCurrentDNS()))
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	go (*Net)(c.nsTun).LookupContextHost(ctx, "svc.default.local.example.com")
+
+	dstCh := make(chan string, 1)
+	go func() {
+		buf := [][]byte{make([]byte, 65535)}
+		sizes := []int{0}
+		for {
+			if _, err := c.nsTun.Read(buf, sizes, 0); err != nil {
+				return
+			}
+			pkt := buf[0][:sizes[0]]
+			if len(pkt) < header.IPv4MinimumSize || header.IPVersion(pkt) != header.IPv4Version ||
+				header.IPv4(pkt).TransportProtocol() != header.UDPProtocolNumber {
+				continue
+			}
+			dstCh <- header.IPv4(pkt).DestinationAddress().String()
+			return
+		}
+	}()
+
+	select {
+	case dst := <-dstCh:
+		assert.Equal(t, "100.64.0.53", dst, "the gVisor resolver must query the Cluster DNS servers")
+	case <-ctx.Done():
+		require.FailNow(t, "the gVisor resolver did not send any DNS query")
+	}
+}
+
 func testControllerNetstackAddresses(c *Controller) []string {
 	var ret []string
 	for _, addr := range c.nsTun.stack.AllAddresses()[1] {

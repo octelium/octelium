@@ -18,7 +18,9 @@ import (
 	"context"
 	"net"
 	"os"
+	"runtime"
 	"strings"
+	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -27,6 +29,8 @@ import (
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 )
 
 func newTestCachedMsg(domain string, ttl uint32) *dns.Msg {
@@ -253,6 +257,36 @@ func TestServerRunReportsBindFailure(t *testing.T) {
 	assert.Nil(t, err)
 
 	assert.NotNil(t, srv.Run())
+	assert.Nil(t, srv.Close())
+}
+
+func TestServerRunBindFailureKeepsItsCause(t *testing.T) {
+	core, logs := observer.New(zap.WarnLevel)
+	undo := zap.ReplaceGlobals(zap.New(core))
+	defer undo()
+
+	blocker, err := net.ListenPacket("udp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer blocker.Close()
+	addr := blocker.LocalAddr().String()
+
+	srv, err := NewDNSServer(&Opts{
+		ClusterDomain: "example.com",
+		ListenAddr:    addr,
+		HasV4:         true,
+		DNSGetter:     &tstDNSGetter{},
+	})
+	require.NoError(t, err)
+
+	err = srv.Run()
+	require.Error(t, err)
+	var opErr *net.OpError
+	assert.ErrorAs(t, err, &opErr)
+	if runtime.GOOS != "windows" {
+		assert.ErrorIs(t, err, syscall.EADDRINUSE)
+	}
+	assert.Contains(t, err.Error(), "Could not listen on the local DNS address "+addr)
+	assert.Zero(t, logs.Len(), "a bind failure is reported by the caller")
 	assert.Nil(t, srv.Close())
 }
 

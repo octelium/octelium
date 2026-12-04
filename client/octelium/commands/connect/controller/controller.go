@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/octelium/octelium/apis/client/cliconfigv1"
@@ -242,8 +243,6 @@ func (c *Controller) Start(ctx context.Context) error {
 		return err
 	}
 
-	c.startLocalDNSServer()
-
 	if err := c.doStart(ctx); err != nil {
 		return err
 	}
@@ -293,8 +292,17 @@ func (c *Controller) Start(ctx context.Context) error {
 }
 
 func (c *Controller) startLocalDNSServer() {
-	if c.c.Preferences.LocalDNS == nil || !c.c.Preferences.LocalDNS.IsEnabled {
+	if c.c.Preferences.LocalDNS == nil {
 		return
+	}
+
+	if !c.c.Preferences.LocalDNS.IsEnabled {
+		if !c.isContainerMode() || c.isNetstack {
+			return
+		}
+
+		zap.L().Debug("Container mode. Enabling the local DNS server")
+		c.c.Preferences.LocalDNS.IsEnabled = true
 	}
 
 	isIgnoreDNS := c.c.Preferences.IgnoreDNS
@@ -333,8 +341,18 @@ func (c *Controller) startLocalDNSServer() {
 
 	if err := c.localDNSSrv.Run(); err != nil {
 		disable(err)
+		if isLocalDNSListenErrPermanent(err) {
+			if err := localDNSServer.Close(); err != nil {
+				zap.L().Debug("Could not close the local DNS server", zap.Error(err))
+			}
+			return
+		}
 		c.startLocalDNSRetry(localDNSServer, isIgnoreDNS)
 	}
+}
+
+func isLocalDNSListenErrPermanent(err error) bool {
+	return stderrors.Is(err, syscall.EACCES) || stderrors.Is(err, syscall.EPERM)
 }
 
 const (
@@ -375,6 +393,12 @@ func (c *Controller) retryLocalDNSServer(ctx context.Context, srv *dnssrv.Server
 		}
 
 		if err := srv.Run(); err != nil {
+			if isLocalDNSListenErrPermanent(err) {
+				zap.L().Warn("Could not start the local DNS server. Stopped retrying",
+					zap.Int("attempt", attempt), zap.Error(err))
+				closeSrv()
+				return
+			}
 			zap.L().Debug("Could not start the local DNS server yet. Retrying...",
 				zap.Int("attempt", attempt), zap.Error(err))
 			continue

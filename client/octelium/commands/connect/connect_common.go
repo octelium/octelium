@@ -321,8 +321,7 @@ func (c *Connector) getConnectionConfig(ctx context.Context,
 
 			LocalDNS: &cliconfigv1.Connection_Preferences_LocalDNS{
 				IsEnabled: c.opts.UseLocalDNS || c.isFullDNS() ||
-					os.Getenv("OCTELIUM_LOCAL_DNS_SERVER") == "true" ||
-					cliutils.IsContainerRuntime(),
+					os.Getenv("OCTELIUM_LOCAL_DNS_SERVER") == "true",
 				ListenAddress: func() string {
 					if c.opts.LocalDNSListenAddr != "" {
 						if _, _, err := net.SplitHostPort(c.opts.LocalDNSListenAddr); err == nil {

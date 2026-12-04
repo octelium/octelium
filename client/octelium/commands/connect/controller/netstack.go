@@ -671,9 +671,12 @@ func (tnet *Net) LookupContextHost(ctx context.Context, host string) ([]string, 
 		return []string{host[:zlen]}, nil
 	}
 
-	tnet.ctl.dnsServers.Lock()
-	servers := append([]net.IP(nil), tnet.ctl.dnsServers.servers...)
-	tnet.ctl.dnsServers.Unlock()
+	var servers []net.IP
+	for _, server := range tnet.ctl.GetClusterDNSServers() {
+		if ip := net.ParseIP(server); ip != nil {
+			servers = append(servers, ip)
+		}
+	}
 
 	type lookupResult struct {
 		addrs []net.IP

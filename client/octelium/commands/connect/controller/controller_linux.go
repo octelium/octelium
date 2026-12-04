@@ -58,6 +58,8 @@ func (c *Controller) doStart(ctx context.Context) error {
 		return err
 	}
 
+	c.startLocalDNSServer()
+
 	if err := c.setDNS(); err != nil {
 		return err
 	}

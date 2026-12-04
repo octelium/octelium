@@ -881,6 +881,19 @@ func TestGetConnectionConfigDNSAndImplementationModes(t *testing.T) {
 	}
 }
 
+func TestGetConnectionConfigContainerRuntimeDoesNotForceLocalDNS(t *testing.T) {
+	clearTestConnectEnv(t)
+	t.Setenv("OCTELIUM_CONTAINER_MODE", "true")
+	c, err := NewConnector("example.com", &Opts{ImplementationMode: "gvisor", LocalDNSListenAddr: "127.0.0.1:1053"})
+	require.NoError(t, err)
+	cfg, _, err := c.getConnectionConfig(t.Context(), testStateStream(&userv1.ConnectionState{L3Mode: userv1.ConnectionState_V4}), nil)
+	require.NoError(t, err)
+	assert.False(t, cfg.Preferences.LocalDNS.IsEnabled)
+	assert.Equal(t, "127.0.0.1:1053", cfg.Preferences.LocalDNS.ListenAddress)
+	assert.Equal(t, runtime.GOOS == "linux",
+		cfg.Preferences.RuntimeMode == cliconfigv1.Connection_Preferences_CONTAINER)
+}
+
 func TestConnectEnvironmentFeatureFlags(t *testing.T) {
 	clearTestConnectEnv(t)
 	for _, value := range []string{"true", "false", "TRUE", "1", ""} {

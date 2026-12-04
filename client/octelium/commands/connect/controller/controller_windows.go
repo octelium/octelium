@@ -75,6 +75,8 @@ func (c *Controller) doStart(ctx context.Context) error {
 		return err
 	}
 
+	c.startLocalDNSServer()
+
 	if err := c.doInitDev(ctx); err != nil {
 		return errors.Errorf("Could not init dev: %+v", err)
 	}
