@@ -103,6 +103,10 @@ func TestIngressEnvoyBootstrapDiscovery(t *testing.T) {
 						require.Contains(t, cluster, "transport_socket")
 						tls := cluster["transport_socket"].(map[string]any)["typed_config"].(map[string]any)["common_tls_context"].(map[string]any)
 						assert.Equal(t, []any{"h2"}, tls["alpn_protocols"])
+						assert.Equal(t, map[string]any{
+							"tls_minimum_protocol_version": "TLSv1_2",
+							"tls_maximum_protocol_version": "TLSv1_3",
+						}, tls["tls_params"])
 						assert.Contains(t, tls, "tls_certificate_sds_secret_configs")
 						assert.Contains(t, tls, "validation_context_sds_secret_config")
 					} else {

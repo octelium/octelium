@@ -111,6 +111,7 @@ func Phases() []Phase {
 		{"IngressCompression", testIngressCompression},
 		{"IngressTLSBoundaries", testIngressTLSBoundaries},
 		{"IngressUpstreamTLS", testIngressUpstreamTLS},
+		{"IngressXDSTLS", testIngressXDSTLS},
 		{"IngressHTTPProtocolsLoad", testIngressHTTPProtocolsLoad},
 		{"IngressHTTPValidation", testIngressHTTPValidation},
 		{"IngressCertificateRotation", testIngressCertificateRotation},

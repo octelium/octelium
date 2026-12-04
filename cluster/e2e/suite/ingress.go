@@ -339,10 +339,25 @@ func testIngressUpstreamTLS(t *testing.T, h *harness.H) {
 			}
 			return nil
 		})
+	stats := getIngressEnvoySSLStats(t, h, fmt.Sprintf("svc-%s", k8sutils.GetSvcHostname(v.svc)))
+	assert.Positive(t, stats["versions.TLSv1.3"], "Envoy did not use TLS 1.3 to reach Vigil")
+	assert.Positive(t, stats["curves.X25519MLKEM768"], "Envoy did not use X25519MLKEM768 to reach Vigil")
+	assert.Zero(t, stats["versions.TLSv1.2"], "Envoy used TLS 1.2 to reach Vigil")
+}
+
+func testIngressXDSTLS(t *testing.T, h *harness.H) {
+	h.Require(t, capSPIFFE)
+	stats := getIngressEnvoySSLStats(t, h, "xds_cluster")
+	assert.Positive(t, stats["versions.TLSv1.3"], "Envoy did not use TLS 1.3 to reach the xDS server")
+	assert.Positive(t, stats["curves.X25519MLKEM768"], "Envoy did not use X25519MLKEM768 to reach the xDS server")
+	assert.Zero(t, stats["versions.TLSv1.2"], "Envoy used TLS 1.2 to reach the xDS server")
+}
+
+func getIngressEnvoySSLStats(t *testing.T, h *harness.H, cluster string) map[string]int {
+	t.Helper()
 	pods, err := h.ComponentPods(t.Context(), "ingress-dataplane")
 	require.Nil(t, err)
-	cluster := fmt.Sprintf("svc-%s", k8sutils.GetSvcHostname(v.svc))
-	stats := make(map[string]int)
+	ret := make(map[string]int)
 	for _, pod := range pods {
 		port := h.Port()
 		h.StartBackground(t, fmt.Sprintf("exec kubectl -n %s port-forward --address 127.0.0.1 pod/%s %d:11011",
@@ -354,15 +369,13 @@ func testIngressUpstreamTLS(t *testing.T, h *harness.H) {
 					return err
 				}
 				for name, val := range podStats {
-					stats[name] += val
+					ret[name] += val
 				}
 				return nil
 			})
 	}
-	zap.L().Info("Envoy upstream TLS stats", zap.String("cluster", cluster), zap.Any("stats", stats))
-	assert.Positive(t, stats["versions.TLSv1.3"], "Envoy did not use TLS 1.3 to reach Vigil")
-	assert.Positive(t, stats["curves.X25519MLKEM768"], "Envoy did not use X25519MLKEM768 to reach Vigil")
-	assert.Zero(t, stats["versions.TLSv1.2"], "Envoy used TLS 1.2 to reach Vigil")
+	zap.L().Info("Envoy cluster TLS stats", zap.String("cluster", cluster), zap.Any("stats", ret))
+	return ret
 }
 
 func getEnvoyClusterSSLStats(ctx context.Context, h *harness.H, port int, cluster string) (map[string]int, error) {

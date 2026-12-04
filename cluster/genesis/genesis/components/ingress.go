@@ -147,6 +147,9 @@ static_resources:
                   common_tls_context:
                       alpn_protocols:
                           - h2
+                      tls_params:
+                          tls_minimum_protocol_version: TLSv1_2
+                          tls_maximum_protocol_version: TLSv1_3
                       tls_certificate_sds_secret_configs:
                           - name: default
                             sds_config:
