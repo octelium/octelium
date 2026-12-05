@@ -41,7 +41,7 @@ import (
 )
 
 const (
-	pskEnv = "OCTELIUM_WG_PSK=true"
+	pskDisabledEnv = "OCTELIUM_WG_PSK_MODE=disabled"
 
 	pskRejectWindow = 15 * time.Second
 	pskGetTimeout   = 3 * time.Second
@@ -334,22 +334,26 @@ func testGatewayPresharedKey(t *testing.T, h *harness.H) {
 		for _, tc := range []struct {
 			name string
 			mode string
+			args []string
 			env  []string
 			want bool
 			caps []scenario.Capability
 		}{
 			{
 				name: "PresharedKey",
-				env:  []string{pskEnv},
 				want: true,
 			},
 			{
-				name: "WithoutPresharedKey",
+				name: "Disabled",
+				args: []string{"--wg-psk-mode disabled"},
+			},
+			{
+				name: "DisabledEnv",
+				env:  []string{pskDisabledEnv},
 			},
 			{
 				name: "QUICv0",
 				mode: "quicv0",
-				env:  []string{pskEnv},
 				caps: []scenario.Capability{capQUICv0},
 			},
 		} {
@@ -359,6 +363,7 @@ func testGatewayPresharedKey(t *testing.T, h *harness.H) {
 				conn := h.Connect(t, harness.ConnectOpts{
 					TunnelMode: tc.mode,
 					Publish:    map[string]int{svc.Metadata.Name: h.Port()},
+					Args:       tc.args,
 					Env:        tc.env,
 				})
 
@@ -391,7 +396,6 @@ func testGatewayPresharedKey(t *testing.T, h *harness.H) {
 		h.Connect(t, harness.ConnectOpts{
 			Root: true,
 			Args: []string{"--no-dns", "--implementation kernel"},
-			Env:  []string{pskEnv},
 		})
 
 		dev, err := h.TunDevice(t)

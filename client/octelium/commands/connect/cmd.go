@@ -59,6 +59,8 @@ type args struct {
 
 	TunnelMode string
 
+	WGPSKMode string
+
 	SSHTrustUsers []string
 }
 
@@ -166,6 +168,12 @@ This mode implicitly enables the local DNS server.`)
 
 	Cmd.PersistentFlags().BoolVar(&cmdArgs.UseESOCKS5, "esocks5", false, "Run embedded SOCKS5 server")
 
+	Cmd.PersistentFlags().StringVar(&cmdArgs.WGPSKMode, "wg-psk-mode", "",
+		`The WireGuard preshared key mode. The current available values are "enabled" which mixes a per-Session preshared key
+into the WireGuard handshake with every Gateway that supports it to protect the tunnel against future quantum computers (i.e. the default mode)
+and "disabled" which never uses a preshared key. You can also set the mode via the OCTELIUM_WG_PSK_MODE environment variable.
+This flag has no effect in the "quicv0" tunnel mode.`)
+
 	Cmd.PersistentFlags().StringSliceVar(&cmdArgs.SSHTrustUsers, "ssh-trust-user", nil,
 		`Trust the Cluster SSH CA in the authorized_keys file of the given host OS user while serving Services.
 This lets the served SSH Services log in as that user (e.g. "root") to an SSH server running on this host.
@@ -191,6 +199,11 @@ func (a *args) toOpts() (*Opts, error) {
 		LocalDNSListenAddr: a.LocalDNSListenAddr,
 		UseFullDNS:         a.UseFullDNS,
 		TunnelMode:         a.TunnelMode,
+		WGPSKMode:          a.WGPSKMode,
+	}
+
+	if _, err := isWGPSKModeEnabled(a.WGPSKMode); err != nil {
+		return nil, err
 	}
 
 	sshTrustUsers, err := controller.ValidateSSHTrustUsers(a.SSHTrustUsers)

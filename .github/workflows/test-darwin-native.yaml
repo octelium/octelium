@@ -1,0 +1,57 @@
+name: test-darwin-native
+
+permissions:
+  contents: read
+
+on:
+  workflow_call:
+  pull_request:
+    paths:
+      - 'client/**'
+      - 'apis/**'
+      - 'pkg/**'
+      - 'go.work*'
+      - '.github/workflows/test-darwin-native.yaml'
+  push:
+    branches: [master, main, 'dev*']
+    paths:
+      - 'client/**'
+      - 'apis/**'
+      - 'pkg/**'
+      - 'go.work*'
+      - '.github/workflows/test-darwin-native.yaml'
+
+jobs:
+  test:
+    name: Native macOS TUN (${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [macos-latest, macos-26-intel]
+    env:
+      CGO_ENABLED: '0'
+      GOFLAGS: '-mod=readonly'
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e
+        with:
+          go-version-file: go.work
+          cache-dependency-path: '**/go.sum'
+
+      - name: Build controller tests
+        run: |
+          set -euo pipefail
+          mkdir -p native-tests
+          go test -c -o native-tests/controller.test ./client/octelium/commands/connect/controller
+
+      - name: Run native TUN controller tests
+        run: |
+          set -euo pipefail
+          sudo env OCTELIUM_TEST_DARWIN_NATIVE=1 ./native-tests/controller.test -test.v -test.timeout=5m '-test.run=^TestDarwinNative'

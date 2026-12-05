@@ -45,10 +45,17 @@ type Opts struct {
 
 	TunnelMode string
 
+	WGPSKMode string
+
 	MTU int32
 
 	OnEvent func(ev *Event)
 }
+
+const (
+	wgPSKModeEnabled  = "enabled"
+	wgPSKModeDisabled = "disabled"
+)
 
 type PublishedService struct {
 	Name    string
@@ -85,6 +92,10 @@ func NewConnector(domain string, opts *Opts) (*Connector, error) {
 		opts = &Opts{}
 	}
 
+	if _, err := isWGPSKModeEnabled(opts.WGPSKMode); err != nil {
+		return nil, err
+	}
+
 	return &Connector{
 		domain: domain,
 		opts:   opts,
@@ -101,6 +112,33 @@ func (c *Connector) setEvent(ev *Event) {
 
 func (c *Connector) isQUICV0() bool {
 	return c.opts.TunnelMode == "quicv0" || os.Getenv("OCTELIUM_QUIC") == "true"
+}
+
+func (c *Connector) isWGPSK() bool {
+	if c.isQUICV0() {
+		return false
+	}
+
+	ret, err := isWGPSKModeEnabled(c.opts.WGPSKMode)
+	return err == nil && ret
+}
+
+func isWGPSKModeEnabled(mode string) (bool, error) {
+	src := "--wg-psk-mode"
+	if mode == "" {
+		mode = os.Getenv("OCTELIUM_WG_PSK_MODE")
+		src = "OCTELIUM_WG_PSK_MODE"
+	}
+
+	switch mode {
+	case "", wgPSKModeEnabled:
+		return true, nil
+	case wgPSKModeDisabled:
+		return false, nil
+	default:
+		return false, errors.Errorf("Invalid %s value: %q. The available values are %q and %q",
+			src, mode, wgPSKModeEnabled, wgPSKModeDisabled)
+	}
 }
 
 func (c *Connector) isFullDNS() bool {

@@ -405,7 +405,7 @@ func clearTestConnectEnv(t *testing.T) {
 		"OCTELIUM_QUIC", "OCTELIUM_FULL_DNS", "OCTELIUM_KEEPALIVE", "OCTELIUM_MTU",
 		"OCTELIUM_ESSH", "OCTELIUM_ESSH_USER", "OCTELIUM_ESSH_PORT", "OCTELIUM_ESSH_IP_ADDRS",
 		"OCTELIUM_ESOCKS5", "OCTELIUM_ESOCKS5_PORT", "OCTELIUM_ESOCKS5_IP_ADDRS",
-		"OCTELIUM_LOCAL_DNS_SERVER", "OCTELIUM_WG_PSK",
+		"OCTELIUM_LOCAL_DNS_SERVER", "OCTELIUM_WG_PSK_MODE",
 	} {
 		t.Setenv(key, "")
 	}
@@ -439,6 +439,7 @@ func TestArgsToOptsPreservesPublishedServiceOrder(t *testing.T) {
 		L3Mode: "v6", IgnoreDNS: true, ServeServices: []string{"ssh.ns1"},
 		ImplementationMode: "gvisor", UseESSH: true, ESSHUser: "alice", UseESOCKS5: true,
 		UseLocalDNS: true, LocalDNSListenAddr: "[::1]:1053", UseFullDNS: true, TunnelMode: "quicv0",
+		WGPSKMode:       "disabled",
 		PublishServices: []string{"web:65535", "dns.ns1:[::1]:1053", "web:127.0.0.1:8080"},
 	}
 	o, err := a.toOpts()
@@ -447,6 +448,7 @@ func TestArgsToOptsPreservesPublishedServiceOrder(t *testing.T) {
 		L3Mode: "v6", IgnoreDNS: true, ServeServices: []string{"ssh.ns1"},
 		ImplementationMode: "gvisor", UseESSH: true, ESSHUser: "alice", UseESOCKS5: true,
 		UseLocalDNS: true, LocalDNSListenAddr: "[::1]:1053", UseFullDNS: true, TunnelMode: "quicv0",
+		WGPSKMode: "disabled",
 		PublishServices: []*PublishedService{
 			{Name: "web", Address: "localhost", Port: 65535},
 			{Name: "dns.ns1", Address: "::1", Port: 1053},
@@ -633,20 +635,28 @@ func TestSendInitializeRequestNegotiation(t *testing.T) {
 func TestSendInitializeRequestWireGuardPresharedKey(t *testing.T) {
 	for _, tt := range []struct {
 		name       string
+		mode       string
 		env        string
+		quicEnv    string
 		tunnelMode string
 		want       bool
 	}{
-		{name: "unset", env: "", want: false},
-		{name: "enabled", env: "true", want: true},
-		{name: "disabled", env: "false", want: false},
-		{name: "invalid", env: "1", want: false},
-		{name: "quicv0", env: "true", tunnelMode: "quicv0", want: false},
+		{name: "default", want: true},
+		{name: "enabled", mode: "enabled", want: true},
+		{name: "disabled", mode: "disabled", want: false},
+		{name: "envEnabled", env: "enabled", want: true},
+		{name: "envDisabled", env: "disabled", want: false},
+		{name: "flagOverridesEnvDisabled", mode: "enabled", env: "disabled", want: true},
+		{name: "flagOverridesEnvEnabled", mode: "disabled", env: "enabled", want: false},
+		{name: "quicv0", tunnelMode: "quicv0", want: false},
+		{name: "quicv0Enabled", mode: "enabled", tunnelMode: "quicv0", want: false},
+		{name: "quicv0Env", mode: "enabled", quicEnv: "true", want: false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			clearTestConnectEnv(t)
-			t.Setenv("OCTELIUM_WG_PSK", tt.env)
-			c, err := NewConnector("example.com", &Opts{L3Mode: "both", TunnelMode: tt.tunnelMode})
+			t.Setenv("OCTELIUM_WG_PSK_MODE", tt.env)
+			t.Setenv("OCTELIUM_QUIC", tt.quicEnv)
+			c, err := NewConnector("example.com", &Opts{L3Mode: "both", TunnelMode: tt.tunnelMode, WGPSKMode: tt.mode})
 			require.NoError(t, err)
 			var got *userv1.ConnectRequest
 			require.NoError(t, c.sendInitializeRequest(&testConnectStream{sendFn: func(req *userv1.ConnectRequest) error {
@@ -654,6 +664,60 @@ func TestSendInitializeRequestWireGuardPresharedKey(t *testing.T) {
 				return nil
 			}}, nil))
 			assert.Equal(t, tt.want, got.GetInitialize().GetWireguardPresharedKey())
+		})
+	}
+}
+
+func TestWGPSKModeValidation(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		mode string
+		env  string
+		err  string
+	}{
+		{name: "flagTrue", mode: "true", err: `Invalid --wg-psk-mode value: "true"`},
+		{name: "flagCase", mode: "Disabled", err: `Invalid --wg-psk-mode value: "Disabled"`},
+		{name: "flagTypo", mode: "disable", env: "disabled", err: `Invalid --wg-psk-mode value: "disable"`},
+		{name: "envTypo", env: "disable", err: `Invalid OCTELIUM_WG_PSK_MODE value: "disable"`},
+		{name: "envFalse", env: "false", err: `Invalid OCTELIUM_WG_PSK_MODE value: "false"`},
+		{name: "envSpace", env: " disabled", err: `Invalid OCTELIUM_WG_PSK_MODE value: " disabled"`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			clearTestConnectEnv(t)
+			t.Setenv("OCTELIUM_WG_PSK_MODE", tt.env)
+
+			c, err := NewConnector("example.com", &Opts{WGPSKMode: tt.mode})
+			assert.ErrorContains(t, err, tt.err)
+			assert.Nil(t, c)
+
+			o, err := (&args{WGPSKMode: tt.mode}).toOpts()
+			assert.ErrorContains(t, err, tt.err)
+			assert.Nil(t, o)
+		})
+	}
+
+	for _, tt := range []struct {
+		name string
+		mode string
+		env  string
+	}{
+		{name: "default"},
+		{name: "flagEnabled", mode: "enabled"},
+		{name: "flagDisabled", mode: "disabled"},
+		{name: "envEnabled", env: "enabled"},
+		{name: "envDisabled", env: "disabled"},
+		{name: "flagIgnoresInvalidEnv", mode: "disabled", env: "invalid"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			clearTestConnectEnv(t)
+			t.Setenv("OCTELIUM_WG_PSK_MODE", tt.env)
+
+			_, err := NewConnector("example.com", &Opts{WGPSKMode: tt.mode})
+			assert.NoError(t, err)
+
+			o, err := (&args{WGPSKMode: tt.mode}).toOpts()
+			require.NoError(t, err)
+			assert.Equal(t, tt.mode, o.WGPSKMode)
 		})
 	}
 }
