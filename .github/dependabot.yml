@@ -1,7 +1,9 @@
 version: 2
 updates:
   - package-ecosystem: npm
-    directory: /cluster/portal/portal/web/package
+    directories:
+      - /cluster/portal/portal/web/package
+      - /cluster/authserver/authserver/web/package
     schedule:
       interval: weekly
     cooldown:

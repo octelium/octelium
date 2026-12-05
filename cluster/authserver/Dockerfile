@@ -1,7 +1,7 @@
 FROM node:24 AS builder-web
 
 COPY cluster/authserver/authserver/web/package /build
-RUN cd /build && npm install && npm run build
+RUN cd /build && npm ci && npm run build
 
 FROM golang:1.27.4 AS builder
 RUN mkdir /build
