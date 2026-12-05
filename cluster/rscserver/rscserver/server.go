@@ -397,9 +397,9 @@ func (s *Server) Stop() {
 }
 
 func (s *Server) getClusterConfig(ctx context.Context) (*corev1.ClusterConfig, error) {
-	ccI, err := s.doGet(ctx, &rmetav1.GetOptions{
+	ccI, err := s.doGetWithCache(ctx, &rmetav1.GetOptions{
 		Name: "default",
-	}, ucorev1.API, ucorev1.Version, ucorev1.KindClusterConfig)
+	}, ucorev1.API, ucorev1.Version, ucorev1.KindClusterConfig, false)
 	if err != nil {
 		return nil, err
 	}

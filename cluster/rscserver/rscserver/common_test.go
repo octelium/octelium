@@ -1447,6 +1447,46 @@ func TestResourceCacheLifecycle(t *testing.T) {
 	assert.Equal(t, codes.Internal, status.Code(err))
 }
 
+func TestGetClusterConfigDoesNotSetCache(t *testing.T) {
+	srv := newTestServer(t, nil)
+	ctx := t.Context()
+
+	obj, err := srv.CreateResource(ctx, &corev1.ClusterConfig{
+		Metadata: &metav1.Metadata{
+			Name:            "default",
+			Uid:             vutils.UUIDv4(),
+			ResourceVersion: vutils.UUIDv7(),
+		},
+		Spec:   &corev1.ClusterConfig_Spec{},
+		Status: &corev1.ClusterConfig_Status{},
+	}, "core", "v1", ucorev1.KindClusterConfig)
+	require.Nil(t, err)
+	t.Cleanup(func() { srv.doDeleteCache(context.Background(), obj, "core", "v1", ucorev1.KindClusterConfig) })
+
+	key := getObjectKeyByUID(obj.GetMetadata().Uid)
+	exists, err := srv.redisC.Exists(ctx, key).Result()
+	require.Nil(t, err)
+	require.Equal(t, int64(1), exists)
+
+	srv.doDeleteCache(ctx, obj, "core", "v1", ucorev1.KindClusterConfig)
+
+	cc, err := srv.getClusterConfig(ctx)
+	require.Nil(t, err)
+	assert.True(t, proto.Equal(obj, cc))
+
+	exists, err = srv.redisC.Exists(ctx, key).Result()
+	require.Nil(t, err)
+	assert.Equal(t, int64(0), exists)
+
+	got, err := srv.GetResource(ctx, &rmetav1.GetOptions{Name: "default"}, "core", "v1", ucorev1.KindClusterConfig)
+	require.Nil(t, err)
+	assert.True(t, proto.Equal(obj, got))
+
+	exists, err = srv.redisC.Exists(ctx, key).Result()
+	require.Nil(t, err)
+	assert.Equal(t, int64(1), exists)
+}
+
 func TestResourceCacheUnavailable(t *testing.T) {
 	srv := newTestServer(t, nil)
 	ctx := t.Context()

@@ -98,6 +98,10 @@ func checkGetOptions(req *rmetav1.GetOptions) error {
 }
 
 func (s *Server) doGet(ctx context.Context, req *rmetav1.GetOptions, api, version, kind string) (umetav1.ResourceObjectI, error) {
+	return s.doGetWithCache(ctx, req, api, version, kind, true)
+}
+
+func (s *Server) doGetWithCache(ctx context.Context, req *rmetav1.GetOptions, api, version, kind string, setCache bool) (umetav1.ResourceObjectI, error) {
 
 	if err := checkGetOptions(req); err != nil {
 		return nil, rerr.InvalidWithErr(err)
@@ -168,7 +172,9 @@ func (s *Server) doGet(ctx context.Context, req *rmetav1.GetOptions, api, versio
 		}
 	}
 
-	s.doSetCache(ctx, ret, api, version, kind)
+	if setCache {
+		s.doSetCache(ctx, ret, api, version, kind)
+	}
 
 	return ret, nil
 }
