@@ -1,0 +1,26 @@
+version: 2
+updates:
+  - package-ecosystem: npm
+    directory: /cluster/portal/portal/web/package
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 14
+      semver-major-days: 14
+      semver-minor-days: 14
+      semver-patch-days: 3
+    ignore:
+      - dependency-name: typescript
+        update-types:
+          - version-update:semver-major
+    groups:
+      mantine:
+        patterns:
+          - "@mantine/*"
+      tailwindcss:
+        patterns:
+          - "@tailwindcss/*"
+          - tailwindcss
+      typescript-eslint:
+        patterns:
+          - "@typescript-eslint/*"
