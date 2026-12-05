@@ -115,6 +115,7 @@ func TestComponentUpgradesPreserveReplicaCounts(t *testing.T) {
 					previous.ResourceVersion = "1"
 					previous.Spec.Replicas = new(count)
 					previous.Spec.Template.Spec.Containers[0].Image = "previous-release"
+					previous.Status = appsv1.DeploymentStatus{Replicas: count, UpdatedReplicas: count, AvailableReplicas: count}
 					require.NoError(t, client.Tracker().Add(previous))
 				}
 				for range 2 {

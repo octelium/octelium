@@ -42,7 +42,7 @@ func getRscServerService() *k8scorev1.Service {
 		},
 		Spec: k8scorev1.ServiceSpec{
 			Type:     k8scorev1.ServiceTypeClusterIP,
-			Selector: getComponentLabels(componentRscServer),
+			Selector: getComponentPodLabels(componentRscServer),
 			Ports: []k8scorev1.ServicePort{
 				{
 					Protocol: k8scorev1.ProtocolTCP,
@@ -74,7 +74,7 @@ func getRscServerDeployment(o *CommonOpts) *appsv1.Deployment {
 			},
 			Template: k8scorev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
-					Labels:      getComponentLabels(componentRscServer),
+					Labels:      getComponentPodLabels(componentRscServer),
 					Annotations: getAnnotations(),
 				},
 				Spec: k8scorev1.PodSpec{
@@ -183,6 +183,10 @@ func getRscServerNetworkPolicy(c *corev1.ClusterConfig) *networkingv1.NetworkPol
 func CreateRscServer(ctx context.Context, o *CommonOpts) error {
 
 	if _, err := k8sutils.CreateOrUpdateDeployment(ctx, o.K8sC, getRscServerDeployment(o)); err != nil {
+		return err
+	}
+
+	if err := k8sutils.WaitReadinessDeployment(ctx, o.K8sC, getComponentName(componentRscServer)); err != nil {
 		return err
 	}
 

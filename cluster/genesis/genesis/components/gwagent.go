@@ -61,7 +61,7 @@ func getGatewayAgentDaemonSet(o *CommonOpts) *appsv1.DaemonSet {
 
 			Template: k8scorev1.PodTemplateSpec{
 				ObjectMeta: metav1.ObjectMeta{
-					Labels:      getComponentLabels(componentGWAgent),
+					Labels:      getComponentPodLabels(componentGWAgent),
 					Annotations: getAnnotations(),
 				},
 				Spec: k8scorev1.PodSpec{

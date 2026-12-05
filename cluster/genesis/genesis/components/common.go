@@ -21,6 +21,7 @@ import (
 	"fmt"
 
 	"github.com/octelium/octelium/apis/main/corev1"
+	"github.com/octelium/octelium/cluster/common/components"
 	"github.com/octelium/octelium/cluster/common/k8sutils"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/vutils"
@@ -218,6 +219,12 @@ func getComponentLabels(arg string) map[string]string {
 		"octelium.com/component":      arg,
 		"octelium.com/component-type": "cluster",
 	}
+}
+
+func getComponentPodLabels(arg string) map[string]string {
+	ret := getComponentLabels(arg)
+	ret["octelium.com/component-namespace"] = components.ComponentNamespaceOctelium
+	return ret
 }
 
 func getAnnotations() map[string]string {
