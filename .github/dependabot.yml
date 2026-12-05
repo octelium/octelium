@@ -4,6 +4,7 @@ updates:
     directories:
       - /cluster/portal/portal/web/package
       - /cluster/authserver/authserver/web/package
+      - /cluster/vigil/vigil/modes/webrdp/web/package
     schedule:
       interval: weekly
     cooldown:
