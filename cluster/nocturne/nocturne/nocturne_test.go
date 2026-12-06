@@ -17,9 +17,22 @@
 package nocturne
 
 import (
+	"context"
+	"slices"
 	"testing"
+	"time"
 
+	"github.com/octelium/octelium/apis/cluster/cclusterv1"
+	"github.com/octelium/octelium/apis/main/corev1"
+	"github.com/octelium/octelium/apis/rsc/rmetav1"
+	"github.com/octelium/octelium/cluster/apiserver/apiserver/admin"
+	"github.com/octelium/octelium/cluster/apiserver/apiserver/user"
+	"github.com/octelium/octelium/cluster/common/tests"
+	"github.com/octelium/octelium/cluster/common/tests/tstuser"
+	"github.com/octelium/octelium/cluster/common/upstream"
 	"github.com/octelium/octelium/cluster/common/vutils"
+	sesscontroller "github.com/octelium/octelium/cluster/nocturne/nocturne/controllers/sessions"
+	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	k8scorev1 "k8s.io/api/core/v1"
@@ -91,4 +104,127 @@ func TestInformerFactoriesAreNamespaced(t *testing.T) {
 	nodes, err := nodeInformer.Lister().List(labels.Everything())
 	require.NoError(t, err)
 	assert.Len(t, nodes, 1)
+}
+
+type testSessionController struct {
+	*sesscontroller.Controller
+	uid       string
+	addedCh   chan struct{}
+	deletedCh chan error
+}
+
+func newTestSessionController(ctl *sesscontroller.Controller, uid string) *testSessionController {
+	return &testSessionController{
+		Controller: ctl,
+		uid:        uid,
+		addedCh:    make(chan struct{}, 1),
+		deletedCh:  make(chan error, 1),
+	}
+}
+
+func (c *testSessionController) OnAdd(ctx context.Context, sess *corev1.Session) error {
+	err := c.Controller.OnAdd(ctx, sess)
+	if sess.Metadata.Uid == c.uid {
+		select {
+		case c.addedCh <- struct{}{}:
+		default:
+		}
+	}
+	return err
+}
+
+func (c *testSessionController) OnDelete(ctx context.Context, sess *corev1.Session) error {
+	err := c.Controller.OnDelete(ctx, sess)
+	if sess.Metadata.Uid == c.uid {
+		select {
+		case c.deletedCh <- err:
+		default:
+		}
+	}
+	return err
+}
+
+func TestRunSessionControllerDefaultRegionOnly(t *testing.T) {
+	tst, err := tests.Initialize(nil)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		tst.Destroy()
+	})
+	fakeC := tst.C
+
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+
+	adminSrv := admin.NewServer(&admin.Opts{
+		OcteliumC:  fakeC.OcteliumC,
+		IsEmbedded: true,
+	})
+	usrSrv := user.NewServer(fakeC.OcteliumC)
+
+	getActiveIndexes := func() []uint32 {
+		cfg, err := fakeC.OcteliumC.CoreC().GetConfig(ctx, &rmetav1.GetOptions{Name: "sys:conn-info"})
+		require.NoError(t, err)
+
+		ret := &cclusterv1.ClusterConnInfo{}
+		require.NoError(t, pbutils.StructToMessage(cfg.Data.GetAttrs(), ret))
+		return ret.ActiveIndexesWG
+	}
+
+	connect := func() (*tstuser.User, uint32) {
+		usr, err := tstuser.NewUser(fakeC.OcteliumC, adminSrv, usrSrv, nil)
+		require.NoError(t, err)
+		require.NoError(t, usr.Connect())
+
+		indexes := upstream.GetConnectionIndexes(usr.Session)
+		require.Len(t, indexes, 1)
+		require.Contains(t, getActiveIndexes(), indexes[0].Index)
+		return usr, indexes[0].Index
+	}
+
+	deleteSession := func(usr *tstuser.User) {
+		_, err := fakeC.OcteliumC.CoreC().DeleteSession(ctx, &rmetav1.DeleteOptions{Uid: usr.Session.Metadata.Uid})
+		require.NoError(t, err)
+	}
+
+	t.Setenv("OCTELIUM_REGION_NAME", "west")
+
+	westUsr, westIdx := connect()
+	westCtl := newTestSessionController(sesscontroller.NewController(fakeC.OcteliumC), westUsr.Session.Metadata.Uid)
+	require.NoError(t, runSessionController(ctx, fakeC.OcteliumC, westCtl))
+
+	deleteSession(westUsr)
+
+	select {
+	case <-westCtl.addedCh:
+		require.FailNow(t, "a non-default Region must not watch Sessions")
+	case <-westCtl.deletedCh:
+		require.FailNow(t, "a non-default Region must not release the addresses of a deleted Session")
+	case <-time.After(3 * time.Second):
+	}
+	assert.Contains(t, getActiveIndexes(), westIdx)
+
+	t.Setenv("OCTELIUM_REGION_NAME", "default")
+
+	defaultUsr, defaultIdx := connect()
+	defaultCtl := newTestSessionController(sesscontroller.NewController(fakeC.OcteliumC), defaultUsr.Session.Metadata.Uid)
+	require.NoError(t, runSessionController(ctx, fakeC.OcteliumC, defaultCtl))
+
+	select {
+	case <-defaultCtl.addedCh:
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "the default Region did not start watching Sessions")
+	}
+
+	deleteSession(defaultUsr)
+
+	select {
+	case err := <-defaultCtl.deletedCh:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "the default Region did not process the deleted Session")
+	}
+
+	active := getActiveIndexes()
+	assert.False(t, slices.Contains(active, defaultIdx))
+	assert.Contains(t, active, westIdx)
 }

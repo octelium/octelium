@@ -23,6 +23,7 @@ import (
 	kubeinformers "k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 
+	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/common/commoninit"
 	"github.com/octelium/octelium/cluster/common/healthcheck"
@@ -77,7 +78,6 @@ func Run(ctx context.Context) error {
 
 	usrCtl := usrcontroller.NewController(octeliumC)
 	svcCtl := svccontroller.NewController(octeliumC, k8sC)
-	sessCtl := sesscontroller.NewController(octeliumC)
 	devCtl := devcontroller.NewController(octeliumC)
 
 	{
@@ -95,10 +95,6 @@ func Run(ctx context.Context) error {
 			return err
 		}
 
-		if err := watcher.Session(ctx, nil, sessCtl.OnAdd, sessCtl.OnUpdate, sessCtl.OnDelete); err != nil {
-			return err
-		}
-
 		if err := watcher.ClusterConfig(ctx, nil, cccontroller.NewController(octeliumC, k8sC).OnUpdate); err != nil {
 			return err
 		}
@@ -110,13 +106,38 @@ func Run(ctx context.Context) error {
 	nodeInformerFactory.Start(stopCh)
 
 	go podCtl.Run(ctx, 2)
-	go sessCtl.Run(ctx)
+
+	if err := runSessionController(ctx, octeliumC, sesscontroller.NewController(octeliumC)); err != nil {
+		return err
+	}
 
 	healthcheck.Run(vutils.HealthCheckPortMain)
 	zap.L().Info("Nocturne is now running...")
 
 	<-ctx.Done()
 	close(stopCh)
+
+	return nil
+}
+
+type sessionController interface {
+	OnAdd(ctx context.Context, sess *corev1.Session) error
+	OnUpdate(ctx context.Context, new, old *corev1.Session) error
+	OnDelete(ctx context.Context, sess *corev1.Session) error
+	Run(ctx context.Context)
+}
+
+func runSessionController(ctx context.Context,
+	octeliumC octeliumc.ClientInterface, ctl sessionController) error {
+	if !vutils.IsDefaultRegion() {
+		return nil
+	}
+
+	if err := watchers.NewCoreV1(octeliumC).Session(ctx, nil, ctl.OnAdd, ctl.OnUpdate, ctl.OnDelete); err != nil {
+		return err
+	}
+
+	go ctl.Run(ctx)
 
 	return nil
 }
