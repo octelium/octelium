@@ -886,6 +886,8 @@ func Run(ctx context.Context) error {
 		return err
 	}
 
+	go s.runSweep(ctx)
+
 	healthcheck.Run(vutils.HealthCheckPortMain)
 	zap.L().Info("Octovigil is now running")
 

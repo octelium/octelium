@@ -44,12 +44,12 @@ type Cache struct {
 	maps       *cache.Cache[proto.Message, map[string]any]
 }
 
-type keyedStore[T any] struct {
+type keyedStore[T umetav1.ResourceObjectI] struct {
 	sync.RWMutex
 	m map[string]T
 }
 
-func newKeyedStore[T any]() keyedStore[T] {
+func newKeyedStore[T umetav1.ResourceObjectI]() keyedStore[T] {
 	return keyedStore[T]{m: make(map[string]T)}
 }
 
@@ -77,12 +77,25 @@ func (s *keyedStore[T]) del(keys []string, val T) []T {
 	ret := []T{val}
 	s.Lock()
 	for _, k := range keys {
-		if old, ok := s.m[k]; ok {
+		if old, ok := s.m[k]; ok && old.GetMetadata().GetUid() == val.GetMetadata().GetUid() {
 			ret = append(ret, old)
+			delete(s.m, k)
 		}
-		delete(s.m, k)
 	}
 	s.Unlock()
+	return ret
+}
+
+func (s *keyedStore[T]) list() []T {
+	s.RLock()
+	defer s.RUnlock()
+
+	var ret []T
+	for k, v := range s.m {
+		if k == v.GetMetadata().GetUid() {
+			ret = append(ret, v)
+		}
+	}
 	return ret
 }
 
@@ -137,6 +150,10 @@ func (c *Cache) DeleteUser(usr *corev1.User) error {
 	return nil
 }
 
+func (c *Cache) ListUsers() []*corev1.User {
+	return c.users.list()
+}
+
 func (c *Cache) SetDevice(device *corev1.Device) error {
 	deleteMaps(c, c.devices.set([]string{device.Metadata.Uid}, device))
 	return nil
@@ -153,6 +170,10 @@ func (c *Cache) GetDevice(uid string) (*corev1.Device, error) {
 func (c *Cache) DeleteDevice(device *corev1.Device) error {
 	deleteMaps(c, c.devices.del([]string{device.Metadata.Uid}, device))
 	return nil
+}
+
+func (c *Cache) ListDevices() []*corev1.Device {
+	return c.devices.list()
 }
 
 func (c *Cache) SetService(svc *corev1.Service) error {
@@ -173,6 +194,10 @@ func (c *Cache) DeleteService(svc *corev1.Service) error {
 	return nil
 }
 
+func (c *Cache) ListServices() []*corev1.Service {
+	return c.services.list()
+}
+
 func (c *Cache) SetGroup(group *corev1.Group) error {
 	deleteMaps(c, c.groups.set([]string{group.Metadata.Uid, group.Metadata.Name}, group))
 	return nil
@@ -189,6 +214,10 @@ func (c *Cache) GetGroup(key string) (*corev1.Group, error) {
 func (c *Cache) DeleteGroup(group *corev1.Group) error {
 	deleteMaps(c, c.groups.del([]string{group.Metadata.Uid, group.Metadata.Name}, group))
 	return nil
+}
+
+func (c *Cache) ListGroups() []*corev1.Group {
+	return c.groups.list()
 }
 
 func (c *Cache) SetPolicy(p *corev1.Policy) error {
@@ -209,6 +238,10 @@ func (c *Cache) DeletePolicy(p *corev1.Policy) error {
 	return nil
 }
 
+func (c *Cache) ListPolicies() []*corev1.Policy {
+	return c.policies.list()
+}
+
 func (c *Cache) SetNamespace(ns *corev1.Namespace) error {
 	deleteMaps(c, c.namespaces.set([]string{ns.Metadata.Uid, ns.Metadata.Name}, ns))
 	return nil
@@ -225,6 +258,10 @@ func (c *Cache) GetNamespace(key string) (*corev1.Namespace, error) {
 func (c *Cache) DeleteNamespace(ns *corev1.Namespace) error {
 	deleteMaps(c, c.namespaces.del([]string{ns.Metadata.Uid, ns.Metadata.Name}, ns))
 	return nil
+}
+
+func (c *Cache) ListNamespaces() []*corev1.Namespace {
+	return c.namespaces.list()
 }
 
 func (c *Cache) SetSession(sess *corev1.Session) error {
@@ -292,7 +329,7 @@ func (c *Cache) DeleteSession(sess *corev1.Session) error {
 
 	if oldIPKeys, ok := c.sessions.ipKeys[uid]; ok {
 		for _, key := range oldIPKeys {
-			delete(c.sessions.m, key)
+			c.sessions.del(key, uid)
 		}
 		delete(c.sessions.ipKeys, uid)
 	}
@@ -300,18 +337,37 @@ func (c *Cache) DeleteSession(sess *corev1.Session) error {
 	if sess.Status.Connection != nil {
 		for _, addr := range sess.Status.Connection.Addresses {
 			if addr.V4 != "" {
-				delete(c.sessions.m, umetav1.ToDualStackNetwork(addr).ToIP().Ipv4)
+				c.sessions.del(umetav1.ToDualStackNetwork(addr).ToIP().Ipv4, uid)
 			}
 			if addr.V6 != "" {
-				delete(c.sessions.m, umetav1.ToDualStackNetwork(addr).ToIP().Ipv6)
+				c.sessions.del(umetav1.ToDualStackNetwork(addr).ToIP().Ipv6, uid)
 			}
 		}
 	}
 
-	delete(c.sessions.m, uid)
-	delete(c.sessions.m, sess.Metadata.Name)
+	c.sessions.del(uid, uid)
+	c.sessions.del(sess.Metadata.Name, uid)
 
 	return nil
+}
+
+func (s *sessionStore) del(key, uid string) {
+	if cur, ok := s.m[key]; ok && cur.Metadata.Uid == uid {
+		delete(s.m, key)
+	}
+}
+
+func (c *Cache) ListSessions() []*corev1.Session {
+	c.sessions.RLock()
+	defer c.sessions.RUnlock()
+
+	var ret []*corev1.Session
+	for k, v := range c.sessions.m {
+		if k == v.Metadata.Uid {
+			ret = append(ret, v)
+		}
+	}
+	return ret
 }
 
 func (c *Cache) GetUserMap(usr *corev1.User) (map[string]any, error) {

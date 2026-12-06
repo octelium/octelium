@@ -243,6 +243,104 @@ func TestSessionCacheLifecycle(t *testing.T) {
 	}
 }
 
+func TestCacheDeleteKeepsReusedKeys(t *testing.T) {
+	c, err := NewCache()
+	assert.Nil(t, err)
+	t.Cleanup(func() { c.Close() })
+
+	oldGrp := &corev1.Group{Metadata: &metav1.Metadata{Uid: "old-uid", Name: "grp"}}
+	newGrp := &corev1.Group{Metadata: &metav1.Metadata{Uid: "new-uid", Name: "grp"}}
+	assert.Nil(t, c.SetGroup(oldGrp))
+	assert.Nil(t, c.SetGroup(newGrp))
+	assert.Nil(t, c.DeleteGroup(oldGrp))
+	_, err = c.GetGroup("old-uid")
+	assert.ErrorIs(t, err, ErrNotFound)
+	for _, key := range []string{"new-uid", "grp"} {
+		got, err := c.GetGroup(key)
+		assert.Nil(t, err)
+		assert.Same(t, newGrp, got)
+	}
+
+	addrs := []*metav1.DualStackNetwork{{V4: "100.64.0.2/32", V6: "fd00::2/128"}}
+	oldSess := &corev1.Session{
+		Metadata: &metav1.Metadata{Uid: "old-sess-uid", Name: "old-sess"},
+		Status:   &corev1.Session_Status{Connection: &corev1.Session_Status_Connection{Addresses: addrs}},
+	}
+	newSess := &corev1.Session{
+		Metadata: &metav1.Metadata{Uid: "new-sess-uid", Name: "new-sess"},
+		Status:   &corev1.Session_Status{Connection: &corev1.Session_Status_Connection{Addresses: addrs}},
+	}
+	assert.Nil(t, c.SetSession(oldSess))
+	assert.Nil(t, c.SetSession(newSess))
+	assert.Nil(t, c.DeleteSession(oldSess))
+	for _, key := range []string{"old-sess-uid", "old-sess"} {
+		_, err := c.GetSession(key)
+		assert.ErrorIs(t, err, ErrNotFound)
+	}
+	for _, key := range []string{"new-sess-uid", "new-sess", "100.64.0.2", "fd00::2"} {
+		got, err := c.GetSession(key)
+		assert.Nil(t, err)
+		assert.Same(t, newSess, got)
+	}
+	assert.Nil(t, c.DeleteSession(newSess))
+	assert.Empty(t, c.sessions.m)
+	assert.Empty(t, c.sessions.ipKeys)
+}
+
+func TestCacheList(t *testing.T) {
+	c, err := NewCache()
+	assert.Nil(t, err)
+	t.Cleanup(func() { c.Close() })
+
+	assert.Empty(t, c.ListUsers())
+	assert.Empty(t, c.ListDevices())
+	assert.Empty(t, c.ListServices())
+	assert.Empty(t, c.ListGroups())
+	assert.Empty(t, c.ListPolicies())
+	assert.Empty(t, c.ListNamespaces())
+	assert.Empty(t, c.ListSessions())
+
+	md := func(idx int) *metav1.Metadata {
+		return &metav1.Metadata{Uid: fmt.Sprintf("uid-%d", idx), Name: fmt.Sprintf("name-%d", idx)}
+	}
+
+	usrs := []*corev1.User{{Metadata: md(1)}, {Metadata: md(2)}}
+	devices := []*corev1.Device{{Metadata: md(3)}, {Metadata: md(4)}}
+	svcs := []*corev1.Service{{Metadata: md(5)}, {Metadata: md(6)}}
+	grps := []*corev1.Group{{Metadata: md(7)}, {Metadata: md(8)}}
+	policies := []*corev1.Policy{{Metadata: md(9)}, {Metadata: md(10)}}
+	nss := []*corev1.Namespace{{Metadata: md(11)}, {Metadata: md(12)}}
+	sessions := []*corev1.Session{
+		{Metadata: md(13), Status: &corev1.Session_Status{}},
+		{Metadata: md(14), Status: &corev1.Session_Status{Connection: &corev1.Session_Status_Connection{
+			Addresses: []*metav1.DualStackNetwork{{V4: "100.64.0.14/32", V6: "fd00::14/128"}},
+		}}},
+	}
+
+	for idx := range 2 {
+		assert.Nil(t, c.SetUser(usrs[idx]))
+		assert.Nil(t, c.SetDevice(devices[idx]))
+		assert.Nil(t, c.SetService(svcs[idx]))
+		assert.Nil(t, c.SetGroup(grps[idx]))
+		assert.Nil(t, c.SetPolicy(policies[idx]))
+		assert.Nil(t, c.SetNamespace(nss[idx]))
+		assert.Nil(t, c.SetSession(sessions[idx]))
+	}
+
+	assert.ElementsMatch(t, usrs, c.ListUsers())
+	assert.ElementsMatch(t, devices, c.ListDevices())
+	assert.ElementsMatch(t, svcs, c.ListServices())
+	assert.ElementsMatch(t, grps, c.ListGroups())
+	assert.ElementsMatch(t, policies, c.ListPolicies())
+	assert.ElementsMatch(t, nss, c.ListNamespaces())
+	assert.ElementsMatch(t, sessions, c.ListSessions())
+
+	assert.Nil(t, c.DeleteGroup(grps[0]))
+	assert.Nil(t, c.DeleteSession(sessions[1]))
+	assert.Equal(t, grps[1:], c.ListGroups())
+	assert.Equal(t, sessions[:1], c.ListSessions())
+}
+
 func TestDownstreamCacheDependencies(t *testing.T) {
 	for _, mode := range []string{"Empty", "Missing", "PartialGroups", "Complete", "Deleted"} {
 		t.Run(mode, func(t *testing.T) {
