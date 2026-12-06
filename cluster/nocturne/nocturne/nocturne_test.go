@@ -24,6 +24,7 @@ import (
 
 	"github.com/octelium/octelium/apis/cluster/cclusterv1"
 	"github.com/octelium/octelium/apis/main/corev1"
+	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/admin"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/user"
@@ -31,8 +32,13 @@ import (
 	"github.com/octelium/octelium/cluster/common/tests/tstuser"
 	"github.com/octelium/octelium/cluster/common/upstream"
 	"github.com/octelium/octelium/cluster/common/vutils"
+	devcontroller "github.com/octelium/octelium/cluster/nocturne/nocturne/controllers/devices"
 	sesscontroller "github.com/octelium/octelium/cluster/nocturne/nocturne/controllers/sessions"
+	usrcontroller "github.com/octelium/octelium/cluster/nocturne/nocturne/controllers/users"
+	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	"github.com/octelium/octelium/pkg/common/pbutils"
+	"github.com/octelium/octelium/pkg/grpcerr"
+	"github.com/octelium/octelium/pkg/utils/utilrand"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	k8scorev1 "k8s.io/api/core/v1"
@@ -227,4 +233,184 @@ func TestRunSessionControllerDefaultRegionOnly(t *testing.T) {
 	active := getActiveIndexes()
 	assert.False(t, slices.Contains(active, defaultIdx))
 	assert.Contains(t, active, westIdx)
+}
+
+type testController[T umetav1.ResourceObjectI] struct {
+	resourceController[T]
+	uid       string
+	addedCh   chan struct{}
+	deletedCh chan error
+}
+
+func newTestController[T umetav1.ResourceObjectI](ctl resourceController[T], uid string) *testController[T] {
+	return &testController[T]{
+		resourceController: ctl,
+		uid:                uid,
+		addedCh:            make(chan struct{}, 1),
+		deletedCh:          make(chan error, 1),
+	}
+}
+
+func (c *testController[T]) OnAdd(ctx context.Context, itm T) error {
+	err := c.resourceController.OnAdd(ctx, itm)
+	if itm.GetMetadata().GetUid() == c.uid {
+		select {
+		case c.addedCh <- struct{}{}:
+		default:
+		}
+	}
+	return err
+}
+
+func (c *testController[T]) OnDelete(ctx context.Context, itm T) error {
+	err := c.resourceController.OnDelete(ctx, itm)
+	if itm.GetMetadata().GetUid() == c.uid {
+		select {
+		case c.deletedCh <- err:
+		default:
+		}
+	}
+	return err
+}
+
+func TestRunUserAndDeviceControllersDefaultRegionOnly(t *testing.T) {
+	tst, err := tests.Initialize(nil)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		tst.Destroy()
+	})
+	fakeC := tst.C
+
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+
+	coreC := fakeC.OcteliumC.CoreC()
+
+	createUser := func() *corev1.User {
+		usr, err := coreC.CreateUser(ctx, tests.GenUser(nil))
+		require.NoError(t, err)
+		return usr
+	}
+
+	createDevice := func(usr *corev1.User) *corev1.Device {
+		dev, err := coreC.CreateDevice(ctx, &corev1.Device{
+			Metadata: &metav1.Metadata{
+				Name: utilrand.GetRandomStringCanonical(8),
+			},
+			Spec: &corev1.Device_Spec{
+				State: corev1.Device_Spec_ACTIVE,
+			},
+			Status: &corev1.Device_Status{
+				UserRef:  umetav1.GetObjectReference(usr),
+				OsType:   corev1.Device_Status_LINUX,
+				Hostname: utilrand.GetRandomStringLowercase(10),
+				Id:       utilrand.GetRandomStringCanonical(12),
+			},
+		})
+		require.NoError(t, err)
+		return dev
+	}
+
+	createSession := func(usr *corev1.User, dev *corev1.Device) *corev1.Session {
+		sess := &corev1.Session{
+			Metadata: &metav1.Metadata{
+				Name: utilrand.GetRandomStringCanonical(8),
+			},
+			Spec: &corev1.Session_Spec{
+				State:     corev1.Session_Spec_ACTIVE,
+				ExpiresAt: pbutils.Timestamp(time.Now().Add(time.Hour)),
+			},
+			Status: &corev1.Session_Status{
+				UserRef: umetav1.GetObjectReference(usr),
+				Type:    corev1.Session_Status_CLIENT,
+			},
+		}
+		if dev != nil {
+			sess.Status.DeviceRef = umetav1.GetObjectReference(dev)
+		}
+
+		sess, err := coreC.CreateSession(ctx, sess)
+		require.NoError(t, err)
+		return sess
+	}
+
+	sessionExists := func(sess *corev1.Session) bool {
+		_, err := coreC.GetSession(ctx, &rmetav1.GetOptions{Uid: sess.Metadata.Uid})
+		if grpcerr.IsNotFound(err) {
+			return false
+		}
+		require.NoError(t, err)
+		return true
+	}
+
+	t.Setenv("OCTELIUM_REGION_NAME", "west")
+
+	westUsr := createUser()
+	westDev := createDevice(westUsr)
+	westSess := createSession(westUsr, westDev)
+
+	westUsrCtl := newTestController(usrcontroller.NewController(fakeC.OcteliumC), westUsr.Metadata.Uid)
+	westDevCtl := newTestController(devcontroller.NewController(fakeC.OcteliumC), westDev.Metadata.Uid)
+	require.NoError(t, runUserAndDeviceControllers(ctx, fakeC.OcteliumC, westUsrCtl, westDevCtl))
+
+	_, err = coreC.DeleteDevice(ctx, &rmetav1.DeleteOptions{Uid: westDev.Metadata.Uid})
+	require.NoError(t, err)
+	_, err = coreC.DeleteUser(ctx, &rmetav1.DeleteOptions{Uid: westUsr.Metadata.Uid})
+	require.NoError(t, err)
+
+	select {
+	case <-westUsrCtl.addedCh:
+		require.FailNow(t, "a non-default Region must not watch Users")
+	case <-westDevCtl.addedCh:
+		require.FailNow(t, "a non-default Region must not watch Devices")
+	case <-westUsrCtl.deletedCh:
+		require.FailNow(t, "a non-default Region must not cascade a deleted User")
+	case <-westDevCtl.deletedCh:
+		require.FailNow(t, "a non-default Region must not cascade a deleted Device")
+	case <-time.After(3 * time.Second):
+	}
+	assert.True(t, sessionExists(westSess))
+
+	t.Setenv("OCTELIUM_REGION_NAME", "default")
+
+	usr := createUser()
+	dev := createDevice(usr)
+	devSess := createSession(usr, dev)
+	usrSess := createSession(usr, nil)
+
+	usrCtl := newTestController(usrcontroller.NewController(fakeC.OcteliumC), usr.Metadata.Uid)
+	devCtl := newTestController(devcontroller.NewController(fakeC.OcteliumC), dev.Metadata.Uid)
+	require.NoError(t, runUserAndDeviceControllers(ctx, fakeC.OcteliumC, usrCtl, devCtl))
+
+	for _, ch := range []chan struct{}{usrCtl.addedCh, devCtl.addedCh} {
+		select {
+		case <-ch:
+		case <-time.After(10 * time.Second):
+			require.FailNow(t, "the default Region did not start watching Users and Devices")
+		}
+	}
+
+	_, err = coreC.DeleteDevice(ctx, &rmetav1.DeleteOptions{Uid: dev.Metadata.Uid})
+	require.NoError(t, err)
+
+	select {
+	case err := <-devCtl.deletedCh:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "the default Region did not process the deleted Device")
+	}
+	assert.False(t, sessionExists(devSess))
+	assert.True(t, sessionExists(usrSess))
+
+	_, err = coreC.DeleteUser(ctx, &rmetav1.DeleteOptions{Uid: usr.Metadata.Uid})
+	require.NoError(t, err)
+
+	select {
+	case err := <-usrCtl.deletedCh:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "the default Region did not process the deleted User")
+	}
+	assert.False(t, sessionExists(usrSess))
+	assert.True(t, sessionExists(westSess))
 }

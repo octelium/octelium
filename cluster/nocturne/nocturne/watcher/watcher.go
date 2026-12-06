@@ -245,10 +245,12 @@ func (w *Watcher) doCheckAuthenticator(ctx context.Context, authn *corev1.Authen
 }
 
 func (w *Watcher) Run(ctx context.Context) {
+	if !vutils.IsDefaultRegion() {
+		return
+	}
+
 	go w.runSessions(ctx)
 	go w.runCredentials(ctx)
-	if vutils.IsDefaultRegion() {
-		go w.runJWKSecret(ctx)
-	}
+	go w.runJWKSecret(ctx)
 	go w.runAuthenticator(ctx)
 }

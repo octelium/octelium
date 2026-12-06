@@ -433,13 +433,13 @@ func TestWatcherRunCancelled(t *testing.T) {
 	})
 }
 
-func TestWatcherRunJWKSecretOnlyInDefaultRegion(t *testing.T) {
+func TestWatcherRunOnlyInDefaultRegion(t *testing.T) {
 	for _, tc := range []struct {
 		region string
-		lists  int
+		lists  map[string]int
 	}{
-		{"default", 1},
-		{"eu", 0},
+		{"default", map[string]int{"Session": 3, "Credential": 2, "Authenticator": 1, "Secret": 1}},
+		{"eu", map[string]int{}},
 	} {
 		t.Run(tc.region, func(t *testing.T) {
 			t.Setenv("OCTELIUM_REGION_NAME", tc.region)
@@ -447,26 +447,32 @@ func TestWatcherRunJWKSecretOnlyInDefaultRegion(t *testing.T) {
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
 				var mu sync.Mutex
-				lists := 0
+				lists := map[string]int{}
+				list := func(kind string) {
+					mu.Lock()
+					defer mu.Unlock()
+					lists[kind]++
+				}
 				coreC := &fakeCoreC{
 					listSession: func(*rmetav1.ListOptions) (*corev1.SessionList, error) {
+						list("Session")
 						return &corev1.SessionList{}, nil
 					},
 					listCredential: func(*rmetav1.ListOptions) (*corev1.CredentialList, error) {
+						list("Credential")
 						return &corev1.CredentialList{}, nil
 					},
 					listAuthenticator: func(*rmetav1.ListOptions) (*corev1.AuthenticatorList, error) {
+						list("Authenticator")
 						return &corev1.AuthenticatorList{}, nil
 					},
 					listSecret: func(*rmetav1.ListOptions) (*corev1.SecretList, error) {
-						mu.Lock()
-						defer mu.Unlock()
-						lists++
+						list("Secret")
 						return &corev1.SecretList{}, nil
 					},
 				}
 				InitWatcher(&fakeOcteliumC{coreC: coreC}).Run(ctx)
-				time.Sleep(10 * time.Minute)
+				time.Sleep(15 * time.Minute)
 				synctest.Wait()
 				mu.Lock()
 				assert.Equal(t, tc.lists, lists)

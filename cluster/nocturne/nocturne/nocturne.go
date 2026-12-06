@@ -76,20 +76,10 @@ func Run(ctx context.Context) error {
 	k8sservicecontroller.NewController(k8sC, octeliumC, kubeInformerFactory.Core().V1().Services())
 	nodecontroller.NewController(k8sC, octeliumC, nodeInformerFactory.Core().V1().Nodes())
 
-	usrCtl := usrcontroller.NewController(octeliumC)
 	svcCtl := svccontroller.NewController(octeliumC, k8sC)
-	devCtl := devcontroller.NewController(octeliumC)
 
 	{
 		watcher := watchers.NewCoreV1(octeliumC)
-
-		if err := watcher.User(ctx, nil, usrCtl.OnAdd, usrCtl.OnUpdate, usrCtl.OnDelete); err != nil {
-			return err
-		}
-
-		if err := watcher.Device(ctx, nil, devCtl.OnAdd, devCtl.OnUpdate, devCtl.OnDelete); err != nil {
-			return err
-		}
 
 		if err := watcher.Service(ctx, nil, svcCtl.OnAdd, svcCtl.OnUpdate, svcCtl.OnDelete); err != nil {
 			return err
@@ -107,6 +97,11 @@ func Run(ctx context.Context) error {
 
 	go podCtl.Run(ctx, 2)
 
+	if err := runUserAndDeviceControllers(ctx, octeliumC,
+		usrcontroller.NewController(octeliumC), devcontroller.NewController(octeliumC)); err != nil {
+		return err
+	}
+
 	if err := runSessionController(ctx, octeliumC, sesscontroller.NewController(octeliumC)); err != nil {
 		return err
 	}
@@ -116,6 +111,31 @@ func Run(ctx context.Context) error {
 
 	<-ctx.Done()
 	close(stopCh)
+
+	return nil
+}
+
+type resourceController[T any] interface {
+	OnAdd(ctx context.Context, itm T) error
+	OnUpdate(ctx context.Context, new, old T) error
+	OnDelete(ctx context.Context, itm T) error
+}
+
+func runUserAndDeviceControllers(ctx context.Context, octeliumC octeliumc.ClientInterface,
+	usrCtl resourceController[*corev1.User], devCtl resourceController[*corev1.Device]) error {
+	if !vutils.IsDefaultRegion() {
+		return nil
+	}
+
+	watcher := watchers.NewCoreV1(octeliumC)
+
+	if err := watcher.User(ctx, nil, usrCtl.OnAdd, usrCtl.OnUpdate, usrCtl.OnDelete); err != nil {
+		return err
+	}
+
+	if err := watcher.Device(ctx, nil, devCtl.OnAdd, devCtl.OnUpdate, devCtl.OnDelete); err != nil {
+		return err
+	}
 
 	return nil
 }
