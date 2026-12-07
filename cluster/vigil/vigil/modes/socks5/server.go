@@ -77,10 +77,7 @@ type Server struct {
 	lbManager *loadbalancer.LBManager
 	secretMan *secretman.SecretManager
 
-	crtMan struct {
-		mu  sync.RWMutex
-		crt *corev1.Secret
-	}
+	crtMan    ocrypto.TLSCertificateManager
 	tlsCfgMan struct {
 		tlsCfg *tls.Config
 		mu     sync.RWMutex
@@ -139,9 +136,7 @@ func (s *Server) svc() *corev1.Service {
 }
 
 func (s *Server) SetClusterCertificate(crt *corev1.Secret) error {
-	s.crtMan.mu.Lock()
-	defer s.crtMan.mu.Unlock()
-	s.crtMan.crt = crt
+	s.crtMan.Set(crt)
 	return nil
 }
 
@@ -522,23 +517,14 @@ func (s *Server) setTLSConfig(ctx context.Context) error {
 		return err
 	}
 
-	s.crtMan.mu.Lock()
-	s.crtMan.crt = crt
-	s.crtMan.mu.Unlock()
+	s.crtMan.Set(crt)
 
 	s.tlsCfgMan.mu.Lock()
 	s.tlsCfgMan.tlsCfg = &tls.Config{
-		ClientAuth: tls.NoClientCert,
-		MinVersion: tls.VersionTLS12,
-		MaxVersion: tls.VersionTLS13,
-		GetCertificate: func(chi *tls.ClientHelloInfo) (*tls.Certificate, error) {
-			s.crtMan.mu.RLock()
-			defer s.crtMan.mu.RUnlock()
-			if s.crtMan.crt == nil {
-				return nil, nil
-			}
-			return ocrypto.GetTLSCertificate(s.crtMan.crt)
-		},
+		ClientAuth:     tls.NoClientCert,
+		MinVersion:     tls.VersionTLS12,
+		MaxVersion:     tls.VersionTLS13,
+		GetCertificate: s.crtMan.GetCertificate,
 	}
 	s.tlsCfgMan.mu.Unlock()
 

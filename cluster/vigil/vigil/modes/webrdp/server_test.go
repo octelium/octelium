@@ -18,6 +18,7 @@ package webrdp
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"io"
 	"net"
@@ -31,7 +32,9 @@ import (
 	"github.com/octelium/octelium/apis/cluster/coctovigilv1"
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
+	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/admin"
+	"github.com/octelium/octelium/cluster/common/ocrypto"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/octelium/octelium/cluster/common/vutils"
@@ -890,4 +893,44 @@ func TestWebSocketRequiresUpstreamTLSTrust(t *testing.T) {
 		t.Fatal("The upstream must not be dialed without an upstream TLS trust")
 	default:
 	}
+}
+
+func TestTLSCertificate(t *testing.T) {
+	ctx := context.Background()
+
+	tst, err := tests.Initialize(nil)
+	assert.Nil(t, err, "%+v", err)
+	t.Cleanup(func() {
+		tst.Destroy()
+	})
+	fakeC := tst.C
+
+	clusterCrt, err := fakeC.OcteliumC.CoreC().GetSecret(ctx, &rmetav1.GetOptions{Name: vutils.ClusterCertSecretName})
+	assert.Nil(t, err)
+	expected, err := ocrypto.GetTLSCertificate(clusterCrt)
+	assert.Nil(t, err)
+
+	srv := &Server{octeliumC: fakeC.OcteliumC}
+	tlsCfg, err := srv.getTLSConfig(ctx)
+	assert.Nil(t, err)
+
+	crt, err := tlsCfg.GetCertificate(&tls.ClientHelloInfo{})
+	assert.Nil(t, err, "%+v", err)
+	assert.Equal(t, expected.Certificate, crt.Certificate)
+	cur, err := tlsCfg.GetCertificate(&tls.ClientHelloInfo{})
+	assert.Nil(t, err)
+	assert.Same(t, crt, cur)
+
+	err = srv.SetClusterCertificate(nil)
+	assert.Nil(t, err)
+	cur, err = tlsCfg.GetCertificate(&tls.ClientHelloInfo{})
+	assert.NotNil(t, err)
+	assert.Nil(t, cur)
+
+	err = srv.SetClusterCertificate(clusterCrt)
+	assert.Nil(t, err)
+	cur, err = tlsCfg.GetCertificate(&tls.ClientHelloInfo{})
+	assert.Nil(t, err, "%+v", err)
+	assert.Equal(t, expected.Certificate, cur.Certificate)
+	assert.NotSame(t, crt, cur)
 }

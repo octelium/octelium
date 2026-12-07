@@ -668,8 +668,12 @@ func TestQUICTLSConfig(t *testing.T) {
 				require.NotEmpty(t, crt.Certificate)
 			}
 			require.Nil(t, ctl.SetClusterCertificate(secret))
-			_, err = cfg.GetCertificate(&tls.ClientHelloInfo{})
+			crt, err = cfg.GetCertificate(&tls.ClientHelloInfo{})
+			require.Nil(t, err)
+			require.Nil(t, ctl.SetClusterCertificate(&maincorev1.Secret{}))
+			kept, err := cfg.GetCertificate(&tls.ClientHelloInfo{})
 			assert.Nil(t, err)
+			assert.Same(t, crt, kept)
 			require.Nil(t, ctl.SetClusterCertificate(nil))
 			_, err = cfg.GetCertificate(&tls.ClientHelloInfo{})
 			assert.NotNil(t, err)

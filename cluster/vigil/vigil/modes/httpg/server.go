@@ -91,10 +91,7 @@ type Server struct {
 	lbManager *loadbalancer.LBManager
 	secretMan *secretman.SecretManager
 
-	crtMan struct {
-		mu  sync.RWMutex
-		crt *corev1.Secret
-	}
+	crtMan       ocrypto.TLSCertificateManager
 	metricsStore *metricsStore
 
 	celEngine *celengine.CELEngine
@@ -118,10 +115,8 @@ func (s *Server) svc() *corev1.Service {
 }
 
 func (s *Server) SetClusterCertificate(crt *corev1.Secret) error {
-	s.crtMan.mu.Lock()
-	defer s.crtMan.mu.Unlock()
 	zap.L().Debug("Setting TLS Certificate")
-	s.crtMan.crt = crt
+	s.crtMan.Set(crt)
 	return nil
 }
 
@@ -212,9 +207,7 @@ func (s *Server) getTLSConfig(ctx context.Context, svc *corev1.Service) (*tls.Co
 		return nil, err
 	}
 
-	s.crtMan.mu.Lock()
-	s.crtMan.crt = crt
-	s.crtMan.mu.Unlock()
+	s.crtMan.Set(crt)
 
 	return &tls.Config{
 		MinVersion: tls.VersionTLS12,
@@ -229,12 +222,7 @@ func (s *Server) getTLSConfig(ctx context.Context, svc *corev1.Service) (*tls.Co
 
 		CipherSuites: nil,
 
-		GetCertificate: func(chi *tls.ClientHelloInfo) (*tls.Certificate, error) {
-			s.crtMan.mu.RLock()
-			defer s.crtMan.mu.RUnlock()
-
-			return ocrypto.GetTLSCertificate(s.crtMan.crt)
-		},
+		GetCertificate: s.crtMan.GetCertificate,
 	}, nil
 }
 

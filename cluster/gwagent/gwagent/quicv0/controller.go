@@ -61,10 +61,7 @@ type QUICController struct {
 
 	gwName string
 
-	crtMan struct {
-		mu  sync.RWMutex
-		crt *corev1.Secret
-	}
+	crtMan ocrypto.TLSCertificateManager
 
 	svcCIDRs []netip.Prefix
 
@@ -459,20 +456,13 @@ func (s *QUICController) getTLSConfig(ctx context.Context) (*tls.Config, error) 
 			"The Cluster certificate is not set yet. QUICv0 handshakes will be rejected until it is set")
 	}
 
-	s.crtMan.mu.Lock()
-	s.crtMan.crt = crt
-	s.crtMan.mu.Unlock()
+	s.crtMan.Set(crt)
 
 	ret := &tls.Config{
-		NextProtos: []string{"h3"},
-		MinVersion: tls.VersionTLS13,
-		MaxVersion: tls.VersionTLS13,
-		GetCertificate: func(chi *tls.ClientHelloInfo) (*tls.Certificate, error) {
-			s.crtMan.mu.RLock()
-			defer s.crtMan.mu.RUnlock()
-
-			return ocrypto.GetTLSCertificate(s.crtMan.crt)
-		},
+		NextProtos:     []string{"h3"},
+		MinVersion:     tls.VersionTLS13,
+		MaxVersion:     tls.VersionTLS13,
+		GetCertificate: s.crtMan.GetCertificate,
 	}
 
 	return ret, nil
@@ -492,10 +482,8 @@ func (c *QUICController) getQUICCfg(ctx context.Context) (*quic.Config, error) {
 }
 
 func (c *QUICController) SetClusterCertificate(crt *corev1.Secret) error {
-	c.crtMan.mu.Lock()
-	defer c.crtMan.mu.Unlock()
 	zap.L().Debug("QUICv0 ctl: Setting Cluster Certificate")
-	c.crtMan.crt = crt
+	c.crtMan.Set(crt)
 	return nil
 }
 

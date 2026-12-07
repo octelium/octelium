@@ -88,10 +88,7 @@ type Server struct {
 	isClosed  bool
 	secretMan *secretman.SecretManager
 
-	crtMan struct {
-		mu  sync.RWMutex
-		crt *corev1.Secret
-	}
+	crtMan       ocrypto.TLSCertificateManager
 	metricsStore *metricutils.CommonMetrics
 	domain       string
 }
@@ -201,9 +198,7 @@ func (s *Server) Close() error {
 }
 
 func (s *Server) SetClusterCertificate(crt *corev1.Secret) error {
-	s.crtMan.mu.Lock()
-	defer s.crtMan.mu.Unlock()
-	s.crtMan.crt = crt
+	s.crtMan.Set(crt)
 	return nil
 }
 
@@ -213,19 +208,13 @@ func (s *Server) getTLSConfig(ctx context.Context) (*tls.Config, error) {
 		return nil, err
 	}
 
-	s.crtMan.mu.Lock()
-	s.crtMan.crt = crt
-	s.crtMan.mu.Unlock()
+	s.crtMan.Set(crt)
 
 	return &tls.Config{
-		MinVersion: tls.VersionTLS12,
-		MaxVersion: tls.VersionTLS13,
-		NextProtos: []string{"http/1.1"},
-		GetCertificate: func(chi *tls.ClientHelloInfo) (*tls.Certificate, error) {
-			s.crtMan.mu.RLock()
-			defer s.crtMan.mu.RUnlock()
-			return ocrypto.GetTLSCertificate(s.crtMan.crt)
-		},
+		MinVersion:     tls.VersionTLS12,
+		MaxVersion:     tls.VersionTLS13,
+		NextProtos:     []string{"http/1.1"},
+		GetCertificate: s.crtMan.GetCertificate,
 	}, nil
 }
 

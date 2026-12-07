@@ -18,9 +18,12 @@ package ocrypto
 
 import (
 	"crypto/tls"
+	"sync/atomic"
 
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
+	"github.com/pkg/errors"
+	"go.uber.org/zap"
 )
 
 func GetTLSCertificate(sec *corev1.Secret) (*tls.Certificate, error) {
@@ -34,4 +37,35 @@ func GetTLSCertificate(sec *corev1.Secret) (*tls.Certificate, error) {
 		return nil, err
 	}
 	return &cert, nil
+}
+
+type TLSCertificateManager struct {
+	crt atomic.Pointer[tls.Certificate]
+}
+
+func (m *TLSCertificateManager) Set(sec *corev1.Secret) {
+	if sec == nil {
+		m.crt.Store(nil)
+		return
+	}
+
+	crt, err := GetTLSCertificate(sec)
+	if err != nil {
+		zap.L().Warn("Could not parse TLS certificate. Keeping the current certificate",
+			zap.String("name", sec.GetMetadata().GetName()),
+			zap.String("resourceVersion", sec.GetMetadata().GetResourceVersion()),
+			zap.Error(err))
+		return
+	}
+
+	m.crt.Store(crt)
+}
+
+func (m *TLSCertificateManager) GetCertificate(_ *tls.ClientHelloInfo) (*tls.Certificate, error) {
+	crt := m.crt.Load()
+	if crt == nil {
+		return nil, errors.Errorf("TLS certificate is not set")
+	}
+
+	return crt, nil
 }
