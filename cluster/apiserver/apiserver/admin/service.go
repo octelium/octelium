@@ -1632,11 +1632,11 @@ func (s *Server) validateHTTPIdentityAssertion(ctx context.Context,
 					return grpcutils.InvalidArg("identityAssertion header cannot be: %s", cfg.Header)
 				}
 			}
+		}
 
-			if custom := httpCfg.GetAuth().GetCustom(); !cfg.IsDisabled &&
-				custom != nil && strings.EqualFold(custom.Header, cfg.Header) {
-				return grpcutils.InvalidArg("identityAssertion header conflicts with the custom auth header")
-			}
+		if custom := httpCfg.GetAuth().GetCustom(); !cfg.IsDisabled &&
+			custom != nil && strings.EqualFold(custom.Header, identityassertion.GetHeader(cfg)) {
+			return grpcutils.InvalidArg("identityAssertion header conflicts with the custom auth header")
 		}
 	case corev1.Service_Spec_Config_HTTP_IdentityAssertion_BEARER:
 		if cfg.Header != "" {
@@ -1677,6 +1677,7 @@ func (s *Server) validateHTTPIdentityAssertion(ctx context.Context,
 	}
 
 	names := make(map[string]bool, len(cfg.Claims))
+	valuesLen := 0
 	for _, claim := range cfg.Claims {
 		if !rgxIdentityAssertionClaimName.MatchString(claim.Name) {
 			return grpcutils.InvalidArg("Invalid identityAssertion claim name: %s", claim.Name)
@@ -1696,6 +1697,7 @@ func (s *Server) validateHTTPIdentityAssertion(ctx context.Context,
 			if len(claim.GetValue()) > 1024 {
 				return grpcutils.InvalidArg("identityAssertion claim value is too long: %s", claim.Name)
 			}
+			valuesLen += len(claim.Name) + len(claim.GetValue())
 		case *corev1.Service_Spec_Config_HTTP_IdentityAssertion_Claim_Eval:
 			if err := checkCELExpressionMap(ctx, claim.GetEval()); err != nil {
 				return err
@@ -1707,6 +1709,10 @@ func (s *Server) validateHTTPIdentityAssertion(ctx context.Context,
 		default:
 			return grpcutils.InvalidArg("identityAssertion claim type must be set: %s", claim.Name)
 		}
+	}
+
+	if valuesLen*4 > identityassertion.MaxTokenLen*3 {
+		return grpcutils.InvalidArg("identityAssertion claim values are too long")
 	}
 
 	return nil

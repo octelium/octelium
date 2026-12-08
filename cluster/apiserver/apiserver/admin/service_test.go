@@ -4311,6 +4311,9 @@ func TestServiceHTTPIdentityAssertion(t *testing.T) {
 		{`{"identityAssertion":{"header":"X-Amz-Date"}}`, false, false},
 		{`{"identityAssertion":{"mode":"BEARER","header":"X-App-Identity"}}`, false, false},
 		{`{"identityAssertion":{"header":"X-Token"},"auth":{"custom":{"header":"x-token","value":{"fromSecret":"secret"}}}}`, false, false},
+		{`{"identityAssertion":{},"auth":{"custom":{"header":"x-octelium-jwt-assertion","value":{"fromSecret":"secret"}}}}`, false, false},
+		{`{"identityAssertion":{"header":"X-App-Identity"},"auth":{"custom":{"header":"X-Octelium-Jwt-Assertion","value":{"fromSecret":"secret"}}}}`, false, true},
+		{`{"identityAssertion":{"isDisabled":true},"auth":{"custom":{"header":"X-Octelium-Jwt-Assertion","value":{"fromSecret":"secret"}}}}`, false, true},
 		{`{"identityAssertion":{"header":"X-App-Identity"},"auth":{"bearer":{"fromSecret":"secret"}}}`, false, true},
 		{`{"identityAssertion":{"mode":"BEARER"},"auth":{"bearer":{"fromSecret":"secret"}}}`, false, false},
 		{`{"identityAssertion":{"mode":"BEARER"},"auth":{"basic":{"username":"user","password":{"fromSecret":"secret"}}}}`, false, false},
@@ -4380,6 +4383,21 @@ func TestServiceHTTPIdentityAssertion(t *testing.T) {
 		assert.NotNil(t, s.validateHTTPIdentityAssertion(t.Context(), httpCfg, &corev1.Service_Spec{}))
 
 		httpCfg.IdentityAssertion.Claims = httpCfg.IdentityAssertion.Claims[:32]
+		assert.Nil(t, s.validateHTTPIdentityAssertion(t.Context(), httpCfg, &corev1.Service_Spec{}))
+	}
+
+	{
+		var claims []string
+		for i := range 3 {
+			claims = append(claims, fmt.Sprintf(`{"name":"claim%d","value":"%s"}`, i, strings.Repeat("a", 1024)))
+		}
+		httpCfg := &corev1.Service_Spec_Config_HTTP{}
+		require.Nil(t, pbutils.UnmarshalJSONStrict(
+			[]byte(`{"identityAssertion":{"claims":[`+strings.Join(claims, ",")+`]}}`), httpCfg))
+		assert.NotNil(t, s.validateHTTPIdentityAssertion(t.Context(), httpCfg, &corev1.Service_Spec{}),
+			"claim values that can never fit in the identity assertion must be rejected")
+
+		httpCfg.IdentityAssertion.Claims = httpCfg.IdentityAssertion.Claims[:2]
 		assert.Nil(t, s.validateHTTPIdentityAssertion(t.Context(), httpCfg, &corev1.Service_Spec{}))
 	}
 
