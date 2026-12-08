@@ -1697,7 +1697,11 @@ func (s *Server) validateHTTPIdentityAssertion(ctx context.Context,
 			if len(claim.GetValue()) > 1024 {
 				return grpcutils.InvalidArg("identityAssertion claim value is too long: %s", claim.Name)
 			}
-			valuesLen += len(claim.Name) + len(claim.GetValue())
+			valueJSON, err := json.Marshal(claim.GetValue())
+			if err != nil {
+				return grpcutils.InvalidArg("Invalid identityAssertion claim value: %s", claim.Name)
+			}
+			valuesLen += len(claim.Name) + len(valueJSON)
 		case *corev1.Service_Spec_Config_HTTP_IdentityAssertion_Claim_Eval:
 			if err := checkCELExpressionMap(ctx, claim.GetEval()); err != nil {
 				return err

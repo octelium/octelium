@@ -376,15 +376,18 @@ func TestProxyIdentityAssertion(t *testing.T) {
 			newCfg(&corev1.Service_Spec_Config_HTTP_IdentityAssertion{IsDisabled: true}),
 		} {
 			for _, c := range []*identityassertion.Controller{ctl, nil} {
-				upstream := newTstIdentityAssertionUpstream(t)
-				code := e.do(t, c, upstream, cfg, func(reqCtx *middlewares.RequestContext) {
-					reqCtx.IsAuthenticated = false
-					reqCtx.DownstreamInfo.User = nil
-				}, nil)
-				require.Equal(t, http.StatusOK, code)
-				hits, hdr, _ := upstream.get()
-				assert.Equal(t, 1, hits)
-				assert.Empty(t, hdr.Values("X-Octelium-Jwt-Assertion"))
+				for _, isAnonymous := range []bool{false, true} {
+					upstream := newTstIdentityAssertionUpstream(t)
+					code := e.do(t, c, upstream, cfg, func(reqCtx *middlewares.RequestContext) {
+						reqCtx.Service.Spec.IsAnonymous = isAnonymous
+						reqCtx.IsAuthenticated = false
+						reqCtx.DownstreamInfo.User = nil
+					}, nil)
+					require.Equal(t, http.StatusOK, code)
+					hits, hdr, _ := upstream.get()
+					assert.Equal(t, 1, hits)
+					assert.Empty(t, hdr.Values("X-Octelium-Jwt-Assertion"))
+				}
 			}
 		}
 	})
@@ -419,6 +422,18 @@ func TestProxyIdentityAssertion(t *testing.T) {
 			}},
 			{name: "expired session", ctl: ctl, ia: valid(), setReqCtx: func(r *middlewares.RequestContext) {
 				r.DownstreamInfo.Session.Spec.ExpiresAt = pbutils.Timestamp(time.Now().Add(-time.Second))
+			}},
+			{name: "anonymous service", ctl: ctl, ia: valid(), setReqCtx: func(r *middlewares.RequestContext) {
+				r.Service = pbutils.Clone(r.Service).(*corev1.Service)
+				r.Service.Spec.IsAnonymous = true
+			}},
+			{name: "anonymous downstream service", ctl: ctl, ia: valid(), setReqCtx: func(r *middlewares.RequestContext) {
+				r.DownstreamInfo.Service = pbutils.Clone(r.DownstreamInfo.Service).(*corev1.Service)
+				r.DownstreamInfo.Service.Spec.IsAnonymous = true
+			}},
+			{name: "unsupported mode", ctl: ctl, ia: valid(), setReqCtx: func(r *middlewares.RequestContext) {
+				r.DownstreamInfo.Service = pbutils.Clone(r.DownstreamInfo.Service).(*corev1.Service)
+				r.DownstreamInfo.Service.Spec.Mode = corev1.Service_Spec_KUBERNETES
 			}},
 			{name: "eval error", ctl: ctl, ia: &corev1.Service_Spec_Config_HTTP_IdentityAssertion{
 				Claims: []*corev1.Service_Spec_Config_HTTP_IdentityAssertion_Claim{

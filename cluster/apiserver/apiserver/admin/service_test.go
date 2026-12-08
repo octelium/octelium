@@ -4401,6 +4401,28 @@ func TestServiceHTTPIdentityAssertion(t *testing.T) {
 		assert.Nil(t, s.validateHTTPIdentityAssertion(t.Context(), httpCfg, &corev1.Service_Spec{}))
 	}
 
+	for _, value := range []string{"\x01", "<"} {
+		httpCfg := &corev1.Service_Spec_Config_HTTP{
+			IdentityAssertion: &corev1.Service_Spec_Config_HTTP_IdentityAssertion{
+				Claims: []*corev1.Service_Spec_Config_HTTP_IdentityAssertion_Claim{
+					{
+						Name: "role",
+						Type: &corev1.Service_Spec_Config_HTTP_IdentityAssertion_Claim_Value{
+							Value: strings.Repeat(value, 1024),
+						},
+					},
+				},
+			},
+		}
+		assert.NotNil(t, s.validateHTTPIdentityAssertion(t.Context(), httpCfg, &corev1.Service_Spec{}),
+			"claim values that can never fit in the identity assertion once JSON-escaped must be rejected")
+
+		httpCfg.IdentityAssertion.Claims[0].Type = &corev1.Service_Spec_Config_HTTP_IdentityAssertion_Claim_Value{
+			Value: strings.Repeat(value, 256),
+		}
+		assert.Nil(t, s.validateHTTPIdentityAssertion(t.Context(), httpCfg, &corev1.Service_Spec{}))
+	}
+
 	t.Run("service config", func(t *testing.T) {
 		cfg := tstServiceConfig(t, `{"http":{"identityAssertion":{"mode":"BEARER"}}}`)
 		svc := &corev1.Service{Spec: &corev1.Service_Spec{Mode: corev1.Service_Spec_HTTP, Config: cfg}}

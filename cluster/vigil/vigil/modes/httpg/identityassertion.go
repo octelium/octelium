@@ -83,6 +83,17 @@ func (r *roundTripper) issueIdentityAssertion(ctx context.Context,
 		return "", errors.Errorf("Cannot issue an identity assertion without a Service")
 	}
 
+	if info.Service.GetSpec().GetIsAnonymous() || reqCtx.Service.GetSpec().GetIsAnonymous() {
+		return "", errors.Errorf("Cannot issue an identity assertion for an anonymous Service")
+	}
+
+	switch info.Service.GetSpec().GetMode() {
+	case corev1.Service_Spec_HTTP, corev1.Service_Spec_WEB, corev1.Service_Spec_GRPC:
+	default:
+		return "", errors.Errorf("Cannot issue an identity assertion for the Service mode: %s",
+			info.Service.GetSpec().GetMode())
+	}
+
 	now := time.Now()
 	expiresAt := now.Add(identityassertion.GetDuration(cfg))
 	if sessExpiresAt := sess.GetSpec().GetExpiresAt(); sessExpiresAt != nil && sessExpiresAt.AsTime().Before(expiresAt) {
