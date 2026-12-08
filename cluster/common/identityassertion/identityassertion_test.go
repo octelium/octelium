@@ -56,7 +56,7 @@ func newTestController(t testing.TB, isPublicMode bool, secrets ...*corev1.Secre
 		issuer: GetIssuer("example.com"),
 		keys:   make(map[string]*key),
 	}
-	ret.setKeys(secrets)
+	ret.setKeys(secrets, 0)
 	return ret
 }
 
@@ -368,6 +368,19 @@ func TestKeyRotation(t *testing.T) {
 	assert.Empty(t, GetRetiredKeySecrets([]*corev1.Secret{first, twin}, now.Add(365*24*time.Hour)),
 		"keys created at the same time must not retire each other")
 
+	invalid := newTestKeySecret(t, now.Add(KeyRotationInterval))
+	invalid.Data = &corev1.Secret_Data{Type: &corev1.Secret_Data_ValueBytes{ValueBytes: []byte("invalid")}}
+	assert.Empty(t, GetRetiredKeySecrets([]*corev1.Secret{first, invalid}, now.Add(365*24*time.Hour)),
+		"an invalid key must never retire a valid one")
+
+	third := newTestKeySecret(t, now.Add(2*KeyRotationInterval))
+	retired = GetRetiredKeySecrets([]*corev1.Secret{first, invalid, third},
+		now.Add(2*KeyRotationInterval+KeyActivationDelay+KeyRetention))
+	assert.Equal(t, 2, len(retired))
+	for _, secret := range retired {
+		assert.NotEqual(t, third.Metadata.Uid, secret.Metadata.Uid)
+	}
+
 	assert.True(t, KeyActivationDelay+KeyRetention > MaxDuration)
 }
 
@@ -590,7 +603,7 @@ func TestController(t *testing.T) {
 	assert.Equal(t, 1, len(pub.getSortedKeys()))
 	secrets, err = ListKeySecrets(ctx, fakeC.OcteliumC)
 	assert.Nil(t, err)
-	pub.setKeys(secrets)
+	pub.setKeys(secrets, pub.gen)
 	assert.Equal(t, 1, len(pub.getSortedKeys()), "a resync must pick up created and deleted keys")
 	assert.Equal(t, newSecret.Metadata.Uid, pub.getSortedKeys()[0].uid)
 
@@ -604,6 +617,29 @@ func TestController(t *testing.T) {
 	})
 	assert.Nil(t, err)
 	assert.Nil(t, verify(pub, newToken))
+}
+
+func TestControllerResyncOrder(t *testing.T) {
+	ctx := context.Background()
+
+	first := newTestKeySecret(t, time.Now().Add(-48*time.Hour))
+	c := newTestController(t, true, first)
+
+	gen := c.gen
+	second := newTestKeySecret(t, time.Now())
+	assert.Nil(t, c.OnAdd(ctx, second))
+
+	c.setKeys([]*corev1.Secret{first}, gen)
+	assert.Equal(t, 2, len(c.getSortedKeys()), "a stale resync must not drop a newer key")
+
+	gen = c.gen
+	assert.Nil(t, c.OnDelete(ctx, first))
+
+	c.setKeys([]*corev1.Secret{first, second}, gen)
+	assert.Equal(t, 1, len(c.getSortedKeys()), "a stale resync must not restore a deleted key")
+
+	c.setKeys([]*corev1.Secret{first, second}, c.gen)
+	assert.Equal(t, 2, len(c.getSortedKeys()))
 }
 
 func TestRotate(t *testing.T) {
@@ -655,6 +691,21 @@ func TestRotate(t *testing.T) {
 
 	assert.Nil(t, Rotate(ctx, fakeC.OcteliumC, createdAt.Add(KeyActivationDelay+KeyRetention+time.Hour)))
 	assert.Equal(t, 1, len(list()), "the only key must never be deleted")
+
+	invalid, err := NewKeySecret()
+	assert.Nil(t, err)
+	invalid.Data = &corev1.Secret_Data{Type: &corev1.Secret_Data_ValueBytes{ValueBytes: []byte("invalid")}}
+	invalid, err = fakeC.OcteliumC.CoreC().CreateSecret(ctx, invalid)
+	assert.Nil(t, err)
+
+	invalidCreatedAt := invalid.Metadata.CreatedAt.AsTime()
+	assert.Nil(t, Rotate(ctx, fakeC.OcteliumC, invalidCreatedAt.Add(KeyActivationDelay+KeyRetention+time.Hour)))
+	assert.Equal(t, 2, len(list()), "an invalid key must never retire the only valid key")
+
+	c, err := NewController(ctx, fakeC.OcteliumC, &Opts{IsPublicMode: true})
+	assert.Nil(t, err)
+	_, err = c.GetJWKS()
+	assert.Nil(t, err)
 }
 
 func BenchmarkIssue(b *testing.B) {

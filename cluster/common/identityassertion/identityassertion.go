@@ -39,7 +39,7 @@ import (
 
 const (
 	KeySecretLabel = "octelium-identity-assertion-key"
-	JWKSPath       = "/.well-known/jwks.json"
+	JWKSPath       = "/.well-known/identity/jwks.json"
 	DefaultHeader  = "X-Octelium-Jwt-Assertion"
 	Algorithm      = jose.ES384
 	TokenType      = "JWT"
@@ -227,7 +227,8 @@ func GetRetiredKeySecrets(secrets []*corev1.Secret, now time.Time) []*corev1.Sec
 		for _, newer := range secrets {
 			newerCreatedAt := newer.Metadata.CreatedAt.AsTime()
 			if newerCreatedAt.After(createdAt) &&
-				!now.Before(newerCreatedAt.Add(KeyActivationDelay+KeyRetention)) {
+				!now.Before(newerCreatedAt.Add(KeyActivationDelay+KeyRetention)) &&
+				isValidKeySecret(newer) {
 				ret = append(ret, secret)
 				break
 			}
@@ -235,4 +236,9 @@ func GetRetiredKeySecrets(secrets []*corev1.Secret, now time.Time) []*corev1.Sec
 	}
 
 	return ret
+}
+
+func isValidKeySecret(secret *corev1.Secret) bool {
+	_, err := parseKeySecret(secret, true)
+	return err == nil
 }

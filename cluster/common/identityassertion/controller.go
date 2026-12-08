@@ -46,6 +46,7 @@ type Controller struct {
 
 	mu   sync.RWMutex
 	keys map[string]*key
+	gen  uint64
 }
 
 func NewController(ctx context.Context, octeliumC octeliumc.ClientInterface, o *Opts) (*Controller, error) {
@@ -71,7 +72,7 @@ func NewController(ctx context.Context, octeliumC octeliumc.ClientInterface, o *
 		return nil, err
 	}
 
-	ret.setKeys(secrets)
+	ret.setKeys(secrets, 0)
 
 	return ret, nil
 }
@@ -114,18 +115,22 @@ func (c *Controller) runResync(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-tickerCh.C:
+			c.mu.RLock()
+			gen := c.gen
+			c.mu.RUnlock()
+
 			secrets, err := ListKeySecrets(ctx, c.octeliumC)
 			if err != nil {
 				zap.L().Warn("Could not list the identity assertion key Secrets", zap.Error(err))
 				continue
 			}
 
-			c.setKeys(secrets)
+			c.setKeys(secrets, gen)
 		}
 	}
 }
 
-func (c *Controller) setKeys(secrets []*corev1.Secret) {
+func (c *Controller) setKeys(secrets []*corev1.Secret, gen uint64) {
 	keys := make(map[string]*key, len(secrets))
 	for _, secret := range secrets {
 		k, err := parseKeySecret(secret, c.opts.IsPublicMode)
@@ -138,7 +143,9 @@ func (c *Controller) setKeys(secrets []*corev1.Secret) {
 	}
 
 	c.mu.Lock()
-	c.keys = keys
+	if c.gen == gen {
+		c.keys = keys
+	}
 	c.mu.Unlock()
 }
 
@@ -154,6 +161,7 @@ func (c *Controller) setKey(secret *corev1.Secret) error {
 
 	c.mu.Lock()
 	c.keys[k.uid] = k
+	c.gen++
 	c.mu.Unlock()
 
 	return nil
@@ -166,6 +174,7 @@ func (c *Controller) deleteKey(secret *corev1.Secret) error {
 
 	c.mu.Lock()
 	delete(c.keys, secret.Metadata.Uid)
+	c.gen++
 	c.mu.Unlock()
 
 	return nil
