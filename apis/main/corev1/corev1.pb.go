@@ -14309,9 +14309,9 @@ func (x *Service_Spec_Config_HTTP_Visibility) GetExcludeResponseHeaders() []stri
 // that asserts the identity of the User of the request. The upstream
 // can then verify the JWT against the Cluster's public keys, which are
 // served as a JSON Web Key Set (JWKS) at
-// `https://<CLUSTER_DOMAIN>/.well-known/jwks.json`, and trust the
-// identity without having to trust the network path between the
-// Service and the upstream.
+// `https://<CLUSTER_DOMAIN>/.well-known/identity/jwks.json`, and
+// trust the identity without having to trust the network path
+// between the Service and the upstream.
 //
 // The JWT is signed with the ES384 algorithm and it contains the
 // following claims:

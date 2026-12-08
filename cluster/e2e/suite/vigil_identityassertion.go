@@ -41,7 +41,7 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-const identityAssertionJWKSPath = "/.well-known/jwks.json"
+const identityAssertionJWKSPath = "/.well-known/identity/jwks.json"
 
 type identityAssertionClaims struct {
 	jwt.Claims
@@ -142,7 +142,6 @@ func testVigilIdentityAssertion(t *testing.T, h *harness.H) {
 	usr := h.CreateUser(t, &corev1.User{
 		Spec: &corev1.User_Spec{
 			Type:   corev1.User_Spec_WORKLOAD,
-			Email:  fmt.Sprintf("%s@example.com", utilrand.GetRandomStringCanonical(8)),
 			Groups: []string{grp.Metadata.Name},
 			Authorization: &corev1.User_Spec_Authorization{
 				InlinePolicies: harness.InlineAllowAny("allow"),
@@ -197,6 +196,12 @@ func testVigilIdentityAssertion(t *testing.T, h *harness.H) {
 
 	h.MustWaitService(t, headerSvc.Metadata.Name, bearerSvc.Metadata.Name)
 
+	port := h.Port()
+	conn := h.Connect(t, harness.ConnectOpts{
+		Publish: map[string]int{headerSvc.Metadata.Name: port},
+		Serve:   []string{headerSvc.Metadata.Name, bearerSvc.Metadata.Name},
+	})
+
 	get := func(t *testing.T, c *resty.Client, url string, hdrs map[string]string) http.Header {
 		t.Helper()
 
@@ -224,7 +229,7 @@ func testVigilIdentityAssertion(t *testing.T, h *harness.H) {
 		return ret
 	}
 
-	assertHeaderMode := func(t *testing.T, hdr http.Header) {
+	assertHeaderMode := func(t *testing.T, hdr http.Header, usr *corev1.User) {
 		t.Helper()
 
 		values := hdr.Values("X-Octelium-Jwt-Assertion")
@@ -233,7 +238,7 @@ func testVigilIdentityAssertion(t *testing.T, h *harness.H) {
 
 		claims := verifyIdentityAssertion(t, h, values[0], headerSvc, usr)
 		assert.Equal(t, usr.Spec.Email, claims.Email)
-		assert.Equal(t, []string{grp.Metadata.Name}, claims.Groups)
+		assert.ElementsMatch(t, usr.Spec.Groups, claims.Groups)
 		assert.Equal(t, "e2e", claims.Role)
 		assert.Equal(t, usr.Metadata.Name, claims.Name)
 	}
@@ -255,19 +260,20 @@ func testVigilIdentityAssertion(t *testing.T, h *harness.H) {
 	t.Run("Clientless", func(t *testing.T) {
 		h.Require(t, capHostPortIngress)
 
-		assertHeaderMode(t, get(t, h.ServiceClient(headerSvc, token), h.ServiceURL(headerSvc), forged))
+		assertHeaderMode(t, get(t, h.ServiceClient(headerSvc, token), h.ServiceURL(headerSvc), forged), usr)
 	})
 
 	t.Run("ClientBased", func(t *testing.T) {
 		h.Require(t, capHostPortIngress)
 
-		port := h.Port()
-		conn := h.Connect(t, harness.ConnectOpts{
-			Publish: map[string]int{headerSvc.Metadata.Name: port},
-			Serve:   []string{headerSvc.Metadata.Name},
-		})
+		sess := h.GetSession(t, h.Status(t).Session.Metadata.Name)
 
-		assertHeaderMode(t, get(t, h.HTTP(), conn.URL(headerSvc.Metadata.Name), forged))
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		connUsr, err := h.CoreC().GetUser(ctx, &metav1.GetOptions{Uid: sess.Status.UserRef.Uid})
+		require.Nil(t, err)
+
+		assertHeaderMode(t, get(t, h.HTTP(), conn.URL(headerSvc.Metadata.Name), forged), connUsr)
 	})
 
 	t.Run("Bearer", func(t *testing.T) {
