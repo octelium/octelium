@@ -37,6 +37,7 @@ import (
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/serr"
 	"github.com/octelium/octelium/cluster/common/apivalidation"
 	"github.com/octelium/octelium/cluster/common/grpcutils"
+	"github.com/octelium/octelium/cluster/common/identityassertion"
 	"github.com/octelium/octelium/cluster/common/jsonschemautils"
 	"github.com/octelium/octelium/cluster/common/k8sutils"
 	"github.com/octelium/octelium/cluster/common/rscutils"
@@ -926,6 +927,10 @@ func (s *Server) validateServiceConfig(ctx context.Context,
 			return err
 		}
 
+		if err := s.validateHTTPIdentityAssertion(ctx, cfg.GetHttp(), spec); err != nil {
+			return err
+		}
+
 		if cfg.GetHttp().Body != nil {
 			body := cfg.GetHttp().Body
 
@@ -1569,6 +1574,141 @@ func (s *Server) validateHTTPAuth(ctx context.Context, authSpec *corev1.Service_
 		}
 
 	}
+	return nil
+}
+
+var rgxIdentityAssertionClaimName = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_\-.:/]{0,127}$`)
+
+var identityAssertionReservedHeaders = []string{
+	"Authorization",
+	"Proxy-Authorization",
+	"Host",
+	"Cookie",
+	"Connection",
+	"Keep-Alive",
+	"Proxy-Connection",
+	"Transfer-Encoding",
+	"Te",
+	"Trailer",
+	"Upgrade",
+	"Content-Length",
+	"Content-Type",
+	"Forwarded",
+}
+
+var identityAssertionReservedHeaderPrefixes = []string{
+	"X-Forwarded-",
+	"X-Envoy-",
+	"X-Amz-",
+}
+
+func (s *Server) validateHTTPIdentityAssertion(ctx context.Context,
+	httpCfg *corev1.Service_Spec_Config_HTTP, spec *corev1.Service_Spec) error {
+	cfg := httpCfg.GetIdentityAssertion()
+	if cfg == nil {
+		return nil
+	}
+
+	if spec.IsAnonymous && !cfg.IsDisabled {
+		return grpcutils.InvalidArg("identityAssertion cannot be used by anonymous Services")
+	}
+
+	switch cfg.Mode {
+	case corev1.Service_Spec_Config_HTTP_IdentityAssertion_MODE_UNSET,
+		corev1.Service_Spec_Config_HTTP_IdentityAssertion_HEADER:
+		if cfg.Header != "" {
+			if len(cfg.Header) > 128 || !httpguts.ValidHeaderFieldName(cfg.Header) {
+				return grpcutils.InvalidArg("Invalid identityAssertion header: %s", cfg.Header)
+			}
+
+			for _, hdr := range identityAssertionReservedHeaders {
+				if strings.EqualFold(cfg.Header, hdr) {
+					return grpcutils.InvalidArg("identityAssertion header cannot be: %s", cfg.Header)
+				}
+			}
+
+			for _, prefix := range identityAssertionReservedHeaderPrefixes {
+				if len(cfg.Header) >= len(prefix) && strings.EqualFold(cfg.Header[:len(prefix)], prefix) {
+					return grpcutils.InvalidArg("identityAssertion header cannot be: %s", cfg.Header)
+				}
+			}
+
+			if custom := httpCfg.GetAuth().GetCustom(); !cfg.IsDisabled &&
+				custom != nil && strings.EqualFold(custom.Header, cfg.Header) {
+				return grpcutils.InvalidArg("identityAssertion header conflicts with the custom auth header")
+			}
+		}
+	case corev1.Service_Spec_Config_HTTP_IdentityAssertion_BEARER:
+		if cfg.Header != "" {
+			return grpcutils.InvalidArg("identityAssertion header cannot be set in BEARER mode")
+		}
+
+		if cfg.IsDisabled {
+			break
+		}
+
+		if auth := httpCfg.GetAuth(); auth != nil && auth.Type != nil {
+			if auth.GetCustom() == nil || strings.EqualFold(auth.GetCustom().Header, "Authorization") {
+				return grpcutils.InvalidArg("identityAssertion BEARER mode conflicts with the upstream auth")
+			}
+		}
+
+		if httpCfg.GetHeader().GetAuthorizationMode() == corev1.Service_Spec_Config_HTTP_Header_PASS {
+			return grpcutils.InvalidArg("identityAssertion BEARER mode conflicts with the PASS authorizationMode")
+		}
+	default:
+		return grpcutils.InvalidArg("Invalid identityAssertion mode")
+	}
+
+	if cfg.Duration != nil {
+		if err := apivalidation.ValidateDuration(cfg.Duration); err != nil {
+			return err
+		}
+
+		duration := umetav1.ToDuration(cfg.Duration).ToGo()
+		if duration < identityassertion.MinDuration || duration > identityassertion.MaxDuration {
+			return grpcutils.InvalidArg("identityAssertion duration must be between %s and %s",
+				identityassertion.MinDuration, identityassertion.MaxDuration)
+		}
+	}
+
+	if len(cfg.Claims) > 32 {
+		return grpcutils.InvalidArg("Too many identityAssertion claims")
+	}
+
+	names := make(map[string]bool, len(cfg.Claims))
+	for _, claim := range cfg.Claims {
+		if !rgxIdentityAssertionClaimName.MatchString(claim.Name) {
+			return grpcutils.InvalidArg("Invalid identityAssertion claim name: %s", claim.Name)
+		}
+
+		if identityassertion.IsReservedClaim(claim.Name) {
+			return grpcutils.InvalidArg("Reserved identityAssertion claim name: %s", claim.Name)
+		}
+
+		if names[claim.Name] {
+			return grpcutils.InvalidArg("Duplicate identityAssertion claim name: %s", claim.Name)
+		}
+		names[claim.Name] = true
+
+		switch claim.Type.(type) {
+		case *corev1.Service_Spec_Config_HTTP_IdentityAssertion_Claim_Value:
+			if len(claim.GetValue()) > 1024 {
+				return grpcutils.InvalidArg("identityAssertion claim value is too long: %s", claim.Name)
+			}
+		case *corev1.Service_Spec_Config_HTTP_IdentityAssertion_Claim_Eval:
+			if err := checkCELExpressionMap(ctx, claim.GetEval()); err != nil {
+				return err
+			}
+		case *corev1.Service_Spec_Config_HTTP_IdentityAssertion_Claim_Opa:
+			if err := checkOPAMapAny(ctx, claim.GetOpa()); err != nil {
+				return err
+			}
+		default:
+			return grpcutils.InvalidArg("identityAssertion claim type must be set: %s", claim.Name)
+		}
+	}
+
 	return nil
 }
 

@@ -17,12 +17,14 @@
 package certcontroller
 
 import (
+	"context"
 	"errors"
 	"testing"
 	"time"
 
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
+	"github.com/octelium/octelium/cluster/common/identityassertion"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	utils_cert "github.com/octelium/octelium/pkg/utils/cert"
 	"github.com/stretchr/testify/assert"
@@ -52,6 +54,27 @@ func (s *testSecretManager) Delete(secret *corev1.Secret) {
 	s.deletes = append(s.deletes, secret)
 }
 
+type testIdentityAssertion struct {
+	adds    []*corev1.Secret
+	updates []*corev1.Secret
+	deletes []*corev1.Secret
+}
+
+func (s *testIdentityAssertion) OnAdd(ctx context.Context, secret *corev1.Secret) error {
+	s.adds = append(s.adds, secret)
+	return nil
+}
+
+func (s *testIdentityAssertion) OnUpdate(ctx context.Context, new, old *corev1.Secret) error {
+	s.updates = append(s.updates, new)
+	return nil
+}
+
+func (s *testIdentityAssertion) OnDelete(ctx context.Context, secret *corev1.Secret) error {
+	s.deletes = append(s.deletes, secret)
+	return nil
+}
+
 type testServiceGetter struct {
 	namespace string
 }
@@ -76,7 +99,7 @@ func newTestCertificate(t *testing.T, namespace string) *corev1.Secret {
 func TestSecretEventsAndCertificateRotation(t *testing.T) {
 	srv := &testServer{}
 	sm := &testSecretManager{}
-	c := NewController(srv, sm, &testServiceGetter{namespace: "team"})
+	c := NewController(srv, sm, &testServiceGetter{namespace: "team"}, nil)
 	secret := &corev1.Secret{Metadata: &metav1.Metadata{Name: "password"}}
 	require.Nil(t, c.OnAdd(t.Context(), secret))
 	require.Nil(t, c.OnUpdate(t.Context(), secret, secret))
@@ -96,7 +119,7 @@ func TestSecretEventsAndCertificateRotation(t *testing.T) {
 func TestCertificateNamespaceAndCallbackError(t *testing.T) {
 	srv := &testServer{err: errors.New("certificate install failed")}
 	sm := &testSecretManager{}
-	c := NewController(srv, sm, nil)
+	c := NewController(srv, sm, nil, nil)
 	other := newTestCertificate(t, "other")
 	require.Nil(t, c.OnAdd(t.Context(), other))
 	assert.Empty(t, srv.certs)
@@ -110,7 +133,7 @@ func TestCertificateNamespaceAndCallbackError(t *testing.T) {
 func TestDeletedUnreadyClusterCertificateClearsListener(t *testing.T) {
 	srv := &testServer{}
 	sm := &testSecretManager{}
-	c := NewController(srv, sm, nil)
+	c := NewController(srv, sm, nil, nil)
 	first := newTestCertificate(t, "default")
 	require.Nil(t, c.OnAdd(t.Context(), first))
 	unready := &corev1.Secret{Metadata: &metav1.Metadata{Name: first.Metadata.Name}}
@@ -122,7 +145,7 @@ func TestDeletedUnreadyClusterCertificateClearsListener(t *testing.T) {
 func TestClusterCertificateDeletionMatchesNamespace(t *testing.T) {
 	srv := &testServer{}
 	sm := &testSecretManager{}
-	c := NewController(srv, sm, &testServiceGetter{namespace: "team"})
+	c := NewController(srv, sm, &testServiceGetter{namespace: "team"}, nil)
 	for _, secret := range []*corev1.Secret{
 		{Metadata: &metav1.Metadata{Name: "crt-ns-default"}},
 		{Metadata: &metav1.Metadata{Name: "crt-ns-team-extra"}},
@@ -142,7 +165,7 @@ func TestClusterCertificateDeletionMatchesNamespace(t *testing.T) {
 func TestUnreadyClusterCertificateUpdateKeepsListener(t *testing.T) {
 	srv := &testServer{}
 	sm := &testSecretManager{}
-	c := NewController(srv, sm, nil)
+	c := NewController(srv, sm, nil, nil)
 	first := newTestCertificate(t, "default")
 	require.Nil(t, c.OnAdd(t.Context(), first))
 	unready := &corev1.Secret{Metadata: &metav1.Metadata{Name: first.Metadata.Name}}
@@ -151,4 +174,35 @@ func TestUnreadyClusterCertificateUpdateKeepsListener(t *testing.T) {
 	second := newTestCertificate(t, "default")
 	require.Nil(t, c.OnUpdate(t.Context(), second, unready))
 	assert.Equal(t, []*corev1.Secret{first, second}, srv.certs)
+}
+
+func TestIdentityAssertionKeySecrets(t *testing.T) {
+	key, err := identityassertion.NewKeySecret()
+	require.Nil(t, err)
+	other := &corev1.Secret{Metadata: &metav1.Metadata{Name: "password"}}
+
+	srv := &testServer{}
+	sm := &testSecretManager{}
+	ia := &testIdentityAssertion{}
+	c := NewController(srv, sm, nil, ia)
+
+	for _, secret := range []*corev1.Secret{key, other} {
+		require.Nil(t, c.OnAdd(t.Context(), secret))
+		require.Nil(t, c.OnUpdate(t.Context(), secret, secret))
+		require.Nil(t, c.OnDelete(t.Context(), secret))
+	}
+
+	assert.Equal(t, []*corev1.Secret{key}, ia.adds)
+	assert.Equal(t, []*corev1.Secret{key}, ia.updates)
+	assert.Equal(t, []*corev1.Secret{key}, ia.deletes)
+	assert.Equal(t, []*corev1.Secret{other, other}, sm.sets)
+	assert.Equal(t, []*corev1.Secret{other}, sm.deletes)
+	assert.Empty(t, srv.certs)
+
+	c = NewController(srv, sm, nil, nil)
+	require.Nil(t, c.OnAdd(t.Context(), key))
+	require.Nil(t, c.OnUpdate(t.Context(), key, key))
+	require.Nil(t, c.OnDelete(t.Context(), key))
+	assert.Len(t, sm.sets, 2)
+	assert.Len(t, sm.deletes, 1)
 }

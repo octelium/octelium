@@ -28,6 +28,7 @@ import (
 	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/apis/rsc/rcorev1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
+	"github.com/octelium/octelium/cluster/common/identityassertion"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
@@ -225,6 +226,7 @@ type fakeCoreC struct {
 	listCredential    func(*rmetav1.ListOptions) (*corev1.CredentialList, error)
 	listAuthenticator func(*rmetav1.ListOptions) (*corev1.AuthenticatorList, error)
 	listSecret        func(*rmetav1.ListOptions) (*corev1.SecretList, error)
+	createSecret      func(*corev1.Secret) (*corev1.Secret, error)
 	deleteSession     func(*rmetav1.DeleteOptions) (*rmetav1.OperationResult, error)
 	deleteCredential  func(*rmetav1.DeleteOptions) (*rmetav1.OperationResult, error)
 	deleteAuthn       func(*rmetav1.DeleteOptions) (*rmetav1.OperationResult, error)
@@ -263,6 +265,11 @@ func (c *fakeCoreC) DeleteCredential(ctx context.Context,
 func (c *fakeCoreC) DeleteAuthenticator(ctx context.Context,
 	in *rmetav1.DeleteOptions, opts ...grpc.CallOption) (*rmetav1.OperationResult, error) {
 	return c.deleteAuthn(in)
+}
+
+func (c *fakeCoreC) CreateSecret(ctx context.Context,
+	in *corev1.Secret, opts ...grpc.CallOption) (*corev1.Secret, error) {
+	return c.createSecret(in)
 }
 
 func TestWatcherLoops(t *testing.T) {
@@ -438,7 +445,8 @@ func TestWatcherRunOnlyInDefaultRegion(t *testing.T) {
 		region string
 		lists  map[string]int
 	}{
-		{"default", map[string]int{"Session": 3, "Credential": 2, "Authenticator": 1, "Secret": 1}},
+		{"default", map[string]int{"Session": 3, "Credential": 2, "Authenticator": 1, "Secret": 1,
+			"IdentityAssertionKey": 2, "IdentityAssertionKeyCreate": 2}},
 		{"eu", map[string]int{}},
 	} {
 		t.Run(tc.region, func(t *testing.T) {
@@ -466,9 +474,17 @@ func TestWatcherRunOnlyInDefaultRegion(t *testing.T) {
 						list("Authenticator")
 						return &corev1.AuthenticatorList{}, nil
 					},
-					listSecret: func(*rmetav1.ListOptions) (*corev1.SecretList, error) {
-						list("Secret")
+					listSecret: func(in *rmetav1.ListOptions) (*corev1.SecretList, error) {
+						if in.SystemLabels[identityassertion.KeySecretLabel] == "true" {
+							list("IdentityAssertionKey")
+						} else {
+							list("Secret")
+						}
 						return &corev1.SecretList{}, nil
+					},
+					createSecret: func(in *corev1.Secret) (*corev1.Secret, error) {
+						list("IdentityAssertionKeyCreate")
+						return in, nil
 					},
 				}
 				InitWatcher(&fakeOcteliumC{coreC: coreC}).Run(ctx)

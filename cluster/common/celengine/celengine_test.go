@@ -32,6 +32,7 @@ import (
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/octelium/octelium/pkg/common/pbutils"
+	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -65,6 +66,69 @@ func TestEvalPolicyAny(t *testing.T) {
 	assert.Nil(t, err)
 
 	assert.Equal(t, fmt.Sprintf("https://%s.example.com", reqCtx.User.Metadata.Name), cfg.Upstream.GetUrl())
+}
+
+func TestEvalPolicyAnyResult(t *testing.T) {
+	ctx := context.Background()
+	srv, err := New(ctx, nil)
+	assert.Nil(t, err)
+
+	input := map[string]any{
+		"ctx": map[string]any{
+			"user": map[string]any{
+				"metadata": map[string]any{"name": "john"},
+				"spec":     map[string]any{"groups": []any{"admins", "devs"}},
+			},
+		},
+	}
+
+	for _, tc := range []struct {
+		exp      string
+		expected any
+	}{
+		{`ctx.user.metadata.name`, "john"},
+		{`"admins" in ctx.user.spec.groups`, true},
+		{`size(ctx.user.spec.groups)`, int64(2)},
+		{`ctx.user.spec.groups`, []any{"admins", "devs"}},
+		{`{"name": ctx.user.metadata.name, "level": 1.5}`, map[string]any{"name": "john", "level": 1.5}},
+		{`null`, nil},
+	} {
+		res, err := srv.EvalPolicyAny(ctx, tc.exp, input)
+		assert.Nil(t, err, tc.exp)
+		assert.Equal(t, tc.expected, res, tc.exp)
+	}
+
+	for _, exp := range []string{
+		`ctx.user.metadata.unknown`,
+		`ctx.request.http.path`,
+		`1 / 0`,
+		`invalid syntax (`,
+	} {
+		_, err := srv.EvalPolicyAny(ctx, exp, input)
+		assert.NotNil(t, err, exp)
+	}
+
+	for _, tc := range []struct {
+		script   string
+		expected any
+	}{
+		{`package octelium.eval
+result := input.ctx.user.metadata.name`, "john"},
+		{`package octelium.eval
+result := count(input.ctx.user.spec.groups)`, json.Number("2")},
+		{`package octelium.eval
+result := [g | some g in input.ctx.user.spec.groups; g != "devs"]`, []any{"admins"}},
+		{`package octelium.eval
+result := {"admin": "admins" in input.ctx.user.spec.groups}`, map[string]any{"admin": true}},
+	} {
+		res, err := srv.OPAEvalPolicyAny(ctx, tc.script, input)
+		assert.Nil(t, err, tc.script)
+		assert.Equal(t, tc.expected, res, tc.script)
+	}
+
+	_, err = srv.OPAEvalPolicyAny(ctx, `package octelium.eval
+result := input.ctx.user.metadata.unknown`, input)
+	assert.True(t, errors.Is(err, ErrOPAUndefined))
 }
 
 func TestCELPolicyTypes(t *testing.T) {

@@ -22,6 +22,7 @@ import (
 
 	"github.com/octelium/octelium/apis/cluster/coctovigilv1"
 	"github.com/octelium/octelium/apis/main/corev1"
+	"github.com/octelium/octelium/cluster/common/identityassertion"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/vigil/vigil/loadbalancer"
 	"github.com/octelium/octelium/cluster/vigil/vigil/octovigilc"
@@ -53,6 +54,8 @@ type Opts struct {
 	VCache     *vcache.Cache
 	SecretMan  *secretman.SecretManager
 	LBManager  *loadbalancer.LBManager
+
+	IdentityAssertionCtl *identityassertion.Controller
 
 	PostAuthorize func(ctx context.Context, req *PostAuthorizeRequest) (*PostAuthorizeResponse, error)
 	GetUpstream   func(ctx context.Context, opts *Opts, reqCtx *corev1.RequestContext) (*loadbalancer.Upstream, error)

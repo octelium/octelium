@@ -83,6 +83,7 @@ func Phases() []Phase {
 		{"VigilSSHUpstreamHostKey", testVigilSSHUpstreamHostKey},
 		{"VigilPostgres", testVigilPostgres},
 		{"VigilHeaderForgery", testVigilHeaderForgery},
+		{"VigilIdentityAssertion", testVigilIdentityAssertion},
 		{"VigilModeSwitch", testVigilModeSwitch},
 		{"VigilTLSSwitch", testVigilTLSSwitch},
 		{"RscServerMetadata", testRscServerMetadata},

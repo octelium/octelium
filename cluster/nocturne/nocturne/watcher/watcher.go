@@ -253,4 +253,5 @@ func (w *Watcher) Run(ctx context.Context) {
 	go w.runCredentials(ctx)
 	go w.runJWKSecret(ctx)
 	go w.runAuthenticator(ctx)
+	go w.runIdentityAssertionKeys(ctx)
 }

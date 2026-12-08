@@ -194,6 +194,20 @@ func (e *CELEngine) EvalPolicyMapStrAny(ctx context.Context, exp string, input m
 	return res, nil
 }
 
+func (e *CELEngine) EvalPolicyAny(ctx context.Context, exp string, input map[string]any) (any, error) {
+	prg, err := e.getOrSetProg(ctx, exp, nil)
+	if err != nil {
+		return nil, err
+	}
+
+	out, _, err := prg.ContextEval(ctx, input)
+	if err != nil {
+		return nil, err
+	}
+
+	return convertCelToGo(out), nil
+}
+
 func (e *CELEngine) AddPolicyMapAny(ctx context.Context, exp string) error {
 	_, err := e.getOrSetProg(ctx, exp, nil)
 	return err
@@ -507,6 +521,10 @@ func convertCelToGo(val ref.Val) any {
 		}
 		return val
 	}
+}
+
+func (e *CELEngine) OPAEvalPolicyAny(ctx context.Context, exp string, input map[string]any) (any, error) {
+	return e.opaEngine.doEvalPolicy(ctx, exp, input, "eval", "result")
 }
 
 func (e *CELEngine) OPAEvalPolicyMapStrAny(ctx context.Context, exp string, input map[string]any) (map[string]any, error) {

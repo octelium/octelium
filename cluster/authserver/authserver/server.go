@@ -46,6 +46,7 @@ import (
 	"github.com/octelium/octelium/cluster/common/commoninit"
 	"github.com/octelium/octelium/cluster/common/geoipctl"
 	"github.com/octelium/octelium/cluster/common/healthcheck"
+	"github.com/octelium/octelium/cluster/common/identityassertion"
 	"github.com/octelium/octelium/cluster/common/jwkctl"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/urscsrv"
@@ -83,6 +84,8 @@ type server struct {
 
 	jwkCtl *jwkctl.Controller
 	ccCtl  *ccctl.Controller
+
+	identityAssertionCtl *identityassertion.Controller
 
 	celEngine *celengine.CELEngine
 
@@ -150,6 +153,13 @@ func initServer(ctx context.Context,
 	}
 	ret.jwkCtl = jwkCtl
 
+	ret.identityAssertionCtl, err = identityassertion.NewController(ctx, octeliumC, &identityassertion.Opts{
+		IsPublicMode: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+
 	ret.setTemplateGlobals(ctx, clusterCfg)
 
 	if err := ret.setIdentityProviders(ctx); err != nil {
@@ -174,12 +184,21 @@ func initServer(ctx context.Context,
 
 	if err := watcherC.Secret(ctx, nil,
 		func(ctx context.Context, item *corev1.Secret) error {
+			if identityassertion.IsKeySecret(item) {
+				return ret.identityAssertionCtl.OnAdd(ctx, item)
+			}
 			return ret.setIdentityProviders(ctx)
 		},
 		func(ctx context.Context, new, old *corev1.Secret) error {
+			if identityassertion.IsKeySecret(new) {
+				return ret.identityAssertionCtl.OnUpdate(ctx, new, old)
+			}
 			return ret.setIdentityProviders(ctx)
 		},
 		func(ctx context.Context, item *corev1.Secret) error {
+			if identityassertion.IsKeySecret(item) {
+				return ret.identityAssertionCtl.OnDelete(ctx, item)
+			}
 			return ret.setIdentityProviders(ctx)
 		},
 	); err != nil {
@@ -415,6 +434,8 @@ func (s *server) run(ctx context.Context, grpcMode bool) error {
 		return err
 	}
 
+	s.identityAssertionCtl.Run(ctx)
+
 	s.authEvents.Run(ctx)
 
 	if err := watchers.NewCoreV1(s.octeliumC).Authenticator(ctx, nil,
@@ -479,6 +500,7 @@ func (s *server) run(ctx context.Context, grpcMode bool) error {
 		mux.HandleFunc("POST /oauth2/token", s.handleOAuth2Token)
 
 		mux.HandleFunc("GET /.well-known/oauth-authorization-server", s.handleOAuth2Metadata)
+		mux.HandleFunc("GET "+identityassertion.JWKSPath, s.handleJWKS)
 
 		mux.Handle("GET /assets/{file}", s.handleStatic())
 

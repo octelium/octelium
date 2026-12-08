@@ -20,6 +20,7 @@ import (
 	"context"
 
 	"github.com/octelium/octelium/apis/main/corev1"
+	"github.com/octelium/octelium/cluster/common/identityassertion"
 	"github.com/octelium/octelium/cluster/common/vutils"
 )
 
@@ -36,25 +37,41 @@ type serviceGetter interface {
 	GetService() *corev1.Service
 }
 
+type identityAssertionI interface {
+	OnAdd(ctx context.Context, secret *corev1.Secret) error
+	OnUpdate(ctx context.Context, new, old *corev1.Secret) error
+	OnDelete(ctx context.Context, secret *corev1.Secret) error
+}
+
 type Controller struct {
-	srv           serverI
-	secretMan     secretManI
-	serviceGetter serviceGetter
+	srv                  serverI
+	secretMan            secretManI
+	serviceGetter        serviceGetter
+	identityAssertionCtl identityAssertionI
 }
 
 func NewController(
 	srv serverI,
 	secretMan secretManI,
 	serviceGetter serviceGetter,
+	identityAssertionCtl identityAssertionI,
 ) *Controller {
 	return &Controller{
-		srv:           srv,
-		secretMan:     secretMan,
-		serviceGetter: serviceGetter,
+		srv:                  srv,
+		secretMan:            secretMan,
+		serviceGetter:        serviceGetter,
+		identityAssertionCtl: identityAssertionCtl,
 	}
 }
 
 func (c *Controller) OnAdd(ctx context.Context, secret *corev1.Secret) error {
+
+	if identityassertion.IsKeySecret(secret) {
+		if c.identityAssertionCtl == nil {
+			return nil
+		}
+		return c.identityAssertionCtl.OnAdd(ctx, secret)
+	}
 
 	if c.isReadyClusterCrt(secret) {
 		return c.srv.SetClusterCertificate(secret)
@@ -67,6 +84,13 @@ func (c *Controller) OnAdd(ctx context.Context, secret *corev1.Secret) error {
 
 func (c *Controller) OnUpdate(ctx context.Context, new, old *corev1.Secret) error {
 
+	if identityassertion.IsKeySecret(new) {
+		if c.identityAssertionCtl == nil {
+			return nil
+		}
+		return c.identityAssertionCtl.OnUpdate(ctx, new, old)
+	}
+
 	if c.isReadyClusterCrt(new) {
 		return c.srv.SetClusterCertificate(new)
 	}
@@ -77,6 +101,13 @@ func (c *Controller) OnUpdate(ctx context.Context, new, old *corev1.Secret) erro
 }
 
 func (c *Controller) OnDelete(ctx context.Context, secret *corev1.Secret) error {
+
+	if identityassertion.IsKeySecret(secret) {
+		if c.identityAssertionCtl == nil {
+			return nil
+		}
+		return c.identityAssertionCtl.OnDelete(ctx, secret)
+	}
 	c.secretMan.Delete(secret)
 
 	if c.isClusterCrt(secret) {

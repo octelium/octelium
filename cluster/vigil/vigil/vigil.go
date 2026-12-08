@@ -24,6 +24,7 @@ import (
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/common/commoninit"
 	"github.com/octelium/octelium/cluster/common/healthcheck"
+	"github.com/octelium/octelium/cluster/common/identityassertion"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/pprofsrv"
 	"github.com/octelium/octelium/cluster/common/vutils"
@@ -61,6 +62,8 @@ type Server struct {
 	secretMan  *secretman.SecretManager
 	lbManager  *loadbalancer.LBManager
 	vCache     *vcache.Cache
+
+	identityAssertionCtl *identityassertion.Controller
 }
 
 type Opts struct {
@@ -107,6 +110,11 @@ func NewServer(ctx context.Context, opts *Opts) (*Server, error) {
 	}
 
 	ret.lbManager = loadbalancer.NewLbManager(octeliumC, ret.vCache, ret.secretMan)
+
+	ret.identityAssertionCtl, err = identityassertion.NewController(ctx, octeliumC, nil)
+	if err != nil {
+		return nil, err
+	}
 
 	ret.svcCtl.FnOnUpdate = func(ctx context.Context, new, old *corev1.Service) error {
 
@@ -163,6 +171,8 @@ func (s *Server) createServer(ctx context.Context) error {
 		// MetricsStore:  s.metricsStore,
 		GetUpstream:   s.opts.GetUpstream,
 		PostAuthorize: s.opts.PostAuthorize,
+
+		IdentityAssertionCtl: s.identityAssertionCtl,
 	}
 
 	switch mode {
@@ -230,13 +240,15 @@ func (s *Server) Run(ctx context.Context) error {
 		return err
 	}
 
+	s.identityAssertionCtl.Run(ctx)
+
 	if err := s.server.Run(ctx); err != nil {
 		return errors.Errorf("Could not run server: %+v", err)
 	}
 
 	watcher := watchers.NewCoreV1(s.octeliumC)
 
-	secretCtl := secretcontroller.NewController(s.server, s.secretMan, s.vCache)
+	secretCtl := secretcontroller.NewController(s.server, s.secretMan, s.vCache, s.identityAssertionCtl)
 
 	if err := watcher.Service(ctx, nil, s.svcCtl.OnAdd, s.svcCtl.OnUpdate, s.svcCtl.OnDelete); err != nil {
 		return err

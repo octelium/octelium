@@ -35,6 +35,7 @@ import (
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/common/celengine"
+	"github.com/octelium/octelium/cluster/common/identityassertion"
 	"github.com/octelium/octelium/cluster/common/ocrypto"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/vutils"
@@ -96,6 +97,8 @@ type Server struct {
 
 	celEngine *celengine.CELEngine
 
+	identityAssertionCtl *identityassertion.Controller
+
 	reverseProxyErrLogger *log.Logger
 	domain                string
 	forwardedObfuscatedID string
@@ -129,6 +132,8 @@ func New(ctx context.Context, opts *modes.Opts) (*Server, error) {
 		lbManager:    opts.LBManager,
 		secretMan:    opts.SecretMan,
 		metricsStore: &metricsStore{},
+
+		identityAssertionCtl: opts.IdentityAssertionCtl,
 		reverseProxyErrLogger: log.New(&zapWriter{
 			log: zap.L(),
 		}, "", 0),

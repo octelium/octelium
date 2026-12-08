@@ -4284,3 +4284,122 @@ func TestServiceLLMNullToolPersistence(t *testing.T) {
 		})
 	}
 }
+
+func TestServiceHTTPIdentityAssertion(t *testing.T) {
+	s := newTstServer(func(method string, req, resp any) error { return nil })
+	for _, tc := range []struct {
+		value       string
+		isAnonymous bool
+		valid       bool
+	}{
+		{`{}`, false, true},
+		{`{"identityAssertion":{}}`, false, true},
+		{`{"identityAssertion":{}}`, true, false},
+		{`{"identityAssertion":{"isDisabled":true}}`, true, true},
+		{`{"identityAssertion":{"mode":"HEADER"}}`, false, true},
+		{`{"identityAssertion":{"mode":"BEARER"}}`, false, true},
+		{`{"identityAssertion":{"mode":"HEADER","header":"X-App-Identity"}}`, false, true},
+		{`{"identityAssertion":{"header":"X-Octelium-Custom"}}`, false, true},
+		{`{"identityAssertion":{"header":"Bad Name"}}`, false, false},
+		{`{"identityAssertion":{"header":"X-` + strings.Repeat("a", 127) + `"}}`, false, false},
+		{`{"identityAssertion":{"header":"authorization"}}`, false, false},
+		{`{"identityAssertion":{"header":"Host"}}`, false, false},
+		{`{"identityAssertion":{"header":"Cookie"}}`, false, false},
+		{`{"identityAssertion":{"header":"Transfer-Encoding"}}`, false, false},
+		{`{"identityAssertion":{"header":"x-forwarded-user"}}`, false, false},
+		{`{"identityAssertion":{"header":"X-Envoy-Internal"}}`, false, false},
+		{`{"identityAssertion":{"header":"X-Amz-Date"}}`, false, false},
+		{`{"identityAssertion":{"mode":"BEARER","header":"X-App-Identity"}}`, false, false},
+		{`{"identityAssertion":{"header":"X-Token"},"auth":{"custom":{"header":"x-token","value":{"fromSecret":"secret"}}}}`, false, false},
+		{`{"identityAssertion":{"header":"X-App-Identity"},"auth":{"bearer":{"fromSecret":"secret"}}}`, false, true},
+		{`{"identityAssertion":{"mode":"BEARER"},"auth":{"bearer":{"fromSecret":"secret"}}}`, false, false},
+		{`{"identityAssertion":{"mode":"BEARER"},"auth":{"basic":{"username":"user","password":{"fromSecret":"secret"}}}}`, false, false},
+		{`{"identityAssertion":{"mode":"BEARER"},"auth":{"custom":{"header":"Authorization","value":{"fromSecret":"secret"}}}}`, false, false},
+		{`{"identityAssertion":{"mode":"BEARER"},"auth":{"custom":{"header":"X-Token","value":{"fromSecret":"secret"}}}}`, false, true},
+		{`{"identityAssertion":{"mode":"BEARER"},"header":{"authorizationMode":"PASS"}}`, false, false},
+		{`{"identityAssertion":{"mode":"BEARER"},"header":{"authorizationMode":"DELETE"}}`, false, true},
+		{`{"identityAssertion":{"mode":"BEARER","isDisabled":true},"auth":{"bearer":{"fromSecret":"secret"}}}`, false, true},
+		{`{"identityAssertion":{"mode":"BEARER","isDisabled":true},"header":{"authorizationMode":"PASS"}}`, false, true},
+		{`{"identityAssertion":{"header":"X-Token","isDisabled":true},"auth":{"custom":{"header":"x-token","value":{"fromSecret":"secret"}}}}`, false, true},
+		{`{"identityAssertion":{"header":"Host","isDisabled":true}}`, false, false},
+		{`{"identityAssertion":{"isDisabled":true,"claims":[{"name":"sub","value":"admin"}]}}`, false, false},
+		{`{"identityAssertion":{"duration":{"seconds":10}}}`, false, true},
+		{`{"identityAssertion":{"duration":{"minutes":10}}}`, false, true},
+		{`{"identityAssertion":{"duration":{"seconds":9}}}`, false, false},
+		{`{"identityAssertion":{"duration":{"minutes":11}}}`, false, false},
+		{`{"identityAssertion":{"duration":{"hours":1}}}`, false, false},
+		{`{"identityAssertion":{"duration":{"milliseconds":500}}}`, false, false},
+		{`{"identityAssertion":{"claims":[{"name":"role","value":"admin"}]}}`, false, true},
+		{`{"identityAssertion":{"claims":[{"name":"https://example.com/roles","value":"admin"}]}}`, false, true},
+		{`{"identityAssertion":{"claims":[{"name":"preferred_username","eval":"ctx.user.metadata.name"}]}}`, false, true},
+		{`{"identityAssertion":{"claims":[{"name":"groups_count","eval":"size(ctx.user.spec.groups)"}]}}`, false, true},
+		{`{"identityAssertion":{"claims":[{"name":"tenant","eval":"{\"id\": ctx.user.metadata.name}"}]}}`, false, true},
+		{`{"identityAssertion":{"claims":[{"name":"role","opa":"package octelium.eval\nresult := \"admin\""}]}}`, false, true},
+		{`{"identityAssertion":{"claims":[{"name":"role"}]}}`, false, false},
+		{`{"identityAssertion":{"claims":[{"name":"","value":"admin"}]}}`, false, false},
+		{`{"identityAssertion":{"claims":[{"name":"1role","value":"admin"}]}}`, false, false},
+		{`{"identityAssertion":{"claims":[{"name":"bad name","value":"admin"}]}}`, false, false},
+		{`{"identityAssertion":{"claims":[{"name":"` + strings.Repeat("a", 129) + `","value":"admin"}]}}`, false, false},
+		{`{"identityAssertion":{"claims":[{"name":"sub","value":"admin"}]}}`, false, false},
+		{`{"identityAssertion":{"claims":[{"name":"iss","value":"https://example.com"}]}}`, false, false},
+		{`{"identityAssertion":{"claims":[{"name":"email","value":"admin@example.com"}]}}`, false, false},
+		{`{"identityAssertion":{"claims":[{"name":"groups","value":"admins"}]}}`, false, false},
+		{`{"identityAssertion":{"claims":[{"name":"octelium_user","value":"admin"}]}}`, false, false},
+		{`{"identityAssertion":{"claims":[{"name":"role","value":"a"},{"name":"role","value":"b"}]}}`, false, false},
+		{`{"identityAssertion":{"claims":[{"name":"role","value":"` + strings.Repeat("a", 1025) + `"}]}}`, false, false},
+		{`{"identityAssertion":{"claims":[{"name":"role","eval":""}]}}`, false, false},
+		{`{"identityAssertion":{"claims":[{"name":"role","eval":"invalid syntax ("}]}}`, false, false},
+		{`{"identityAssertion":{"claims":[{"name":"role","opa":"package octelium.eval\nresult := "}]}}`, false, false},
+	} {
+		httpCfg := &corev1.Service_Spec_Config_HTTP{}
+		require.Nil(t, pbutils.UnmarshalJSONStrict([]byte(tc.value), httpCfg), tc.value)
+		err := s.validateHTTPIdentityAssertion(t.Context(), httpCfg, &corev1.Service_Spec{IsAnonymous: tc.isAnonymous})
+		assert.Equal(t, tc.valid, err == nil, "%s: %+v", tc.value, err)
+		if err != nil {
+			assert.Equal(t, codes.InvalidArgument, status.Code(err), tc.value)
+		}
+	}
+
+	{
+		httpCfg := &corev1.Service_Spec_Config_HTTP{
+			IdentityAssertion: &corev1.Service_Spec_Config_HTTP_IdentityAssertion{
+				Mode: corev1.Service_Spec_Config_HTTP_IdentityAssertion_Mode(100),
+			},
+		}
+		assert.NotNil(t, s.validateHTTPIdentityAssertion(t.Context(), httpCfg, &corev1.Service_Spec{}))
+	}
+
+	{
+		var claims []string
+		for i := range 33 {
+			claims = append(claims, fmt.Sprintf(`{"name":"claim%d","value":"value"}`, i))
+		}
+		httpCfg := &corev1.Service_Spec_Config_HTTP{}
+		require.Nil(t, pbutils.UnmarshalJSONStrict(
+			[]byte(`{"identityAssertion":{"claims":[`+strings.Join(claims, ",")+`]}}`), httpCfg))
+		assert.NotNil(t, s.validateHTTPIdentityAssertion(t.Context(), httpCfg, &corev1.Service_Spec{}))
+
+		httpCfg.IdentityAssertion.Claims = httpCfg.IdentityAssertion.Claims[:32]
+		assert.Nil(t, s.validateHTTPIdentityAssertion(t.Context(), httpCfg, &corev1.Service_Spec{}))
+	}
+
+	t.Run("service config", func(t *testing.T) {
+		cfg := tstServiceConfig(t, `{"http":{"identityAssertion":{"mode":"BEARER"}}}`)
+		svc := &corev1.Service{Spec: &corev1.Service_Spec{Mode: corev1.Service_Spec_HTTP, Config: cfg}}
+		assert.Nil(t, s.ValidateServiceConfig(t.Context(), cfg, svc, false))
+
+		svc.Spec.IsAnonymous = true
+		assert.NotNil(t, s.ValidateServiceConfig(t.Context(), cfg, svc, false))
+		svc.Spec.IsAnonymous = false
+
+		child := tstServiceConfig(t, `{"name":"child","parent":"default","http":{"auth":{"bearer":{"fromSecret":"secret"}}}}`)
+		svc.Spec.DynamicConfig = &corev1.Service_Spec_DynamicConfig{Configs: []*corev1.Service_Spec_Config{child}}
+		assert.NotNil(t, s.ValidateServiceConfig(t.Context(), child, svc, false),
+			"the inherited BEARER mode must conflict with the child's upstream auth")
+
+		child = tstServiceConfig(t, `{"name":"child","parent":"default","http":{"identityAssertion":{"isDisabled":true},"auth":{"bearer":{"fromSecret":"secret"}}}}`)
+		svc.Spec.DynamicConfig = &corev1.Service_Spec_DynamicConfig{Configs: []*corev1.Service_Spec_Config{child}}
+		assert.Nil(t, s.ValidateServiceConfig(t.Context(), child, svc, false),
+			"a child Config must be able to disable the inherited identityAssertion and use its own upstream auth")
+	})
+}

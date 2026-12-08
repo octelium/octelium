@@ -31,6 +31,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws"
 	sigv4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"github.com/octelium/octelium/apis/main/corev1"
+	"github.com/octelium/octelium/cluster/common/celengine"
+	"github.com/octelium/octelium/cluster/common/identityassertion"
 	"github.com/octelium/octelium/cluster/vigil/vigil/loadbalancer"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares"
 	"github.com/octelium/octelium/cluster/vigil/vigil/mtls"
@@ -77,13 +79,18 @@ type roundTripper struct {
 	upstream   *loadbalancer.Upstream
 	secretMan  *secretman.SecretManager
 	transports *transportCache
+
+	identityAssertionCtl *identityassertion.Controller
+	celEngine            *celengine.CELEngine
 }
 
 func (s *Server) getRoundTripper(upstream *loadbalancer.Upstream) (*roundTripper, error) {
 	return &roundTripper{
-		upstream:   upstream,
-		secretMan:  s.secretMan,
-		transports: s.transports,
+		upstream:             upstream,
+		secretMan:            s.secretMan,
+		transports:           s.transports,
+		identityAssertionCtl: s.identityAssertionCtl,
+		celEngine:            s.celEngine,
 	}, nil
 }
 
@@ -95,6 +102,11 @@ func (r *roundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	}
 
 	reqCtx := middlewares.GetCtxRequestContext(req.Context())
+
+	req, err = r.setIdentityAssertion(req, reqCtx)
+	if err != nil {
+		return nil, err
+	}
 
 	if sigv4Cfg := ucorev1.ToServiceConfig(reqCtx.ServiceConfig).GetHTTPAuth().GetSigv4(); sigv4Cfg != nil {
 		req, err = r.signSigV4(req, sigv4Cfg, reqCtx.GetUpstreamBody())
