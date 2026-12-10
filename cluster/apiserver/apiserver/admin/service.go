@@ -1508,12 +1508,12 @@ func (s *Server) validateFailover(failover *corev1.Service_Spec_Config_HTTP_Fail
 	}
 
 	if d := failover.ResponseHeaderTimeout; d != nil {
-		if umetav1.ToDuration(d).ToSeconds() > int64(maxFailoverTimeout/time.Second) {
+		val, ok := getBoundedDuration(d, maxFailoverTimeout)
+		if !ok {
 			return grpcutils.InvalidArg("Failover responseHeaderTimeout is too long")
 		}
 
-		val := umetav1.ToDuration(d).ToGo()
-		if val < minFailoverTimeout || val > maxFailoverTimeout {
+		if val < minFailoverTimeout {
 			return grpcutils.InvalidArg("Invalid failover responseHeaderTimeout")
 		}
 	}
@@ -1526,14 +1526,13 @@ func (s *Server) validateFailover(failover *corev1.Service_Spec_Config_HTTP_Fail
 }
 
 const (
-	maxHealthCheckPathLength   = 1024
-	maxHealthCheckStatusCodes  = 16
-	maxHealthCheckThreshold    = 100
-	maxHealthCheckTargets      = 64
-	minHealthCheckInterval     = 1 * time.Second
-	maxHealthCheckInterval     = 1 * time.Hour
-	minHealthCheckTimeout      = 100 * time.Millisecond
-	maxHealthCheckDurationSecs = int64(maxHealthCheckInterval / time.Second)
+	maxHealthCheckPathLength  = 1024
+	maxHealthCheckStatusCodes = 16
+	maxHealthCheckThreshold   = 100
+	maxHealthCheckTargets     = 64
+	minHealthCheckInterval    = 1 * time.Second
+	maxHealthCheckInterval    = 1 * time.Hour
+	minHealthCheckTimeout     = 100 * time.Millisecond
 )
 
 func validateHealthCheck(healthCheck *corev1.Service_Spec_Config_HTTP_HealthCheck) error {
@@ -1570,22 +1569,22 @@ func validateHealthCheck(healthCheck *corev1.Service_Spec_Config_HTTP_HealthChec
 	}
 
 	if d := healthCheck.Interval; d != nil {
-		if umetav1.ToDuration(d).ToSeconds() > maxHealthCheckDurationSecs {
+		val, ok := getBoundedDuration(d, maxHealthCheckInterval)
+		if !ok {
 			return grpcutils.InvalidArg("HealthCheck interval is too long")
 		}
 
-		val := umetav1.ToDuration(d).ToGo()
-		if val < minHealthCheckInterval || val > maxHealthCheckInterval {
+		if val < minHealthCheckInterval {
 			return grpcutils.InvalidArg("Invalid healthCheck interval")
 		}
 	}
 
 	if d := healthCheck.Timeout; d != nil {
-		if umetav1.ToDuration(d).ToSeconds() > maxHealthCheckDurationSecs {
+		val, ok := getBoundedDuration(d, maxHealthCheckInterval)
+		if !ok {
 			return grpcutils.InvalidArg("HealthCheck timeout is too long")
 		}
 
-		val := umetav1.ToDuration(d).ToGo()
 		if val < minHealthCheckTimeout {
 			return grpcutils.InvalidArg("Invalid healthCheck timeout")
 		}
@@ -1625,6 +1624,36 @@ func validateHealthCheckPath(arg string) error {
 	}
 
 	return nil
+}
+
+func getBoundedDuration(d *metav1.Duration, max time.Duration) (time.Duration, bool) {
+	var val uint32
+	var unit time.Duration
+
+	switch d.Type.(type) {
+	case *metav1.Duration_Milliseconds:
+		val, unit = d.GetMilliseconds(), time.Millisecond
+	case *metav1.Duration_Seconds:
+		val, unit = d.GetSeconds(), time.Second
+	case *metav1.Duration_Minutes:
+		val, unit = d.GetMinutes(), time.Minute
+	case *metav1.Duration_Hours:
+		val, unit = d.GetHours(), time.Hour
+	case *metav1.Duration_Days:
+		val, unit = d.GetDays(), 24*time.Hour
+	case *metav1.Duration_Weeks:
+		val, unit = d.GetWeeks(), 7*24*time.Hour
+	case *metav1.Duration_Months:
+		val, unit = d.GetMonths(), 30*24*time.Hour
+	default:
+		return 0, true
+	}
+
+	if time.Duration(val) > max/unit {
+		return 0, false
+	}
+
+	return time.Duration(val) * unit, true
 }
 
 func validateHealthCheckTargets(svc *corev1.Service) error {

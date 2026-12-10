@@ -23,6 +23,7 @@ import (
 	"math"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
@@ -31,6 +32,7 @@ import (
 	"github.com/octelium/octelium/cluster/common/rscutils"
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
+	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/octelium/octelium/pkg/grpcerr"
 	utils_cert "github.com/octelium/octelium/pkg/utils/cert"
@@ -4495,6 +4497,8 @@ func TestServiceFailoverValidation(t *testing.T) {
 		`{"failover":{"configs":["backup"],"responseHeaderTimeout":{"milliseconds":99}}}`,
 		`{"failover":{"configs":["backup"],"responseHeaderTimeout":{"minutes":11}}}`,
 		`{"failover":{"configs":["backup"],"responseHeaderTimeout":{"months":4294967295}}}`,
+		`{"failover":{"configs":["backup"],"responseHeaderTimeout":{"days":616385997}}}`,
+		`{"failover":{"configs":["backup"],"responseHeaderTimeout":{"seconds":601}}}`,
 		`{"failover":{"configs":["backup"],"allowNonIdempotent":3}}`,
 	} {
 		named := []string{`{"name":"backup"}`}
@@ -4548,6 +4552,55 @@ func TestServiceFailoverValidation(t *testing.T) {
 
 		translated.GetLlm().Failover.Configs = []string{"default"}
 		assert.NotNil(t, s.ValidateServiceConfig(t.Context(), translated, svc, false))
+	}
+}
+
+func TestGetBoundedDuration(t *testing.T) {
+	for _, tc := range []struct {
+		d        *metav1.Duration
+		max      time.Duration
+		expected time.Duration
+		isValid  bool
+	}{
+		{d: &metav1.Duration{}, max: time.Hour, isValid: true},
+		{d: &metav1.Duration{Type: &metav1.Duration_Milliseconds{Milliseconds: 3600000}},
+			max: time.Hour, expected: time.Hour, isValid: true},
+		{d: &metav1.Duration{Type: &metav1.Duration_Milliseconds{Milliseconds: 3600001}}, max: time.Hour},
+		{d: &metav1.Duration{Type: &metav1.Duration_Seconds{Seconds: 3600}},
+			max: time.Hour, expected: time.Hour, isValid: true},
+		{d: &metav1.Duration{Type: &metav1.Duration_Seconds{Seconds: 3601}}, max: time.Hour},
+		{d: &metav1.Duration{Type: &metav1.Duration_Minutes{Minutes: 10}},
+			max: 10 * time.Minute, expected: 10 * time.Minute, isValid: true},
+		{d: &metav1.Duration{Type: &metav1.Duration_Seconds{Seconds: 601}}, max: 10 * time.Minute},
+		{d: &metav1.Duration{Type: &metav1.Duration_Minutes{Minutes: 61}}, max: time.Hour},
+		{d: &metav1.Duration{Type: &metav1.Duration_Hours{Hours: 1}},
+			max: time.Hour, expected: time.Hour, isValid: true},
+		{d: &metav1.Duration{Type: &metav1.Duration_Hours{Hours: 2}}, max: time.Hour},
+		{d: &metav1.Duration{Type: &metav1.Duration_Days{Days: 1}},
+			max: 24 * time.Hour, expected: 24 * time.Hour, isValid: true},
+		{d: &metav1.Duration{Type: &metav1.Duration_Days{Days: 2}}, max: 24 * time.Hour},
+		{d: &metav1.Duration{Type: &metav1.Duration_Weeks{Weeks: 1}},
+			max: 7 * 24 * time.Hour, expected: 7 * 24 * time.Hour, isValid: true},
+		{d: &metav1.Duration{Type: &metav1.Duration_Weeks{Weeks: 2}}, max: 7 * 24 * time.Hour},
+		{d: &metav1.Duration{Type: &metav1.Duration_Months{Months: 1}},
+			max: 30 * 24 * time.Hour, expected: 30 * 24 * time.Hour, isValid: true},
+		{d: &metav1.Duration{Type: &metav1.Duration_Months{Months: 2}}, max: 30 * 24 * time.Hour},
+		{d: &metav1.Duration{Type: &metav1.Duration_Days{Days: 616385997}}, max: 10 * time.Minute},
+		{d: &metav1.Duration{Type: &metav1.Duration_Months{Months: 3567786764}}, max: time.Hour},
+		{d: &metav1.Duration{Type: &metav1.Duration_Milliseconds{Milliseconds: math.MaxUint32}}, max: time.Hour},
+		{d: &metav1.Duration{Type: &metav1.Duration_Seconds{Seconds: math.MaxUint32}}, max: time.Hour},
+		{d: &metav1.Duration{Type: &metav1.Duration_Minutes{Minutes: math.MaxUint32}}, max: time.Hour},
+		{d: &metav1.Duration{Type: &metav1.Duration_Hours{Hours: math.MaxUint32}}, max: time.Hour},
+		{d: &metav1.Duration{Type: &metav1.Duration_Days{Days: math.MaxUint32}}, max: time.Hour},
+		{d: &metav1.Duration{Type: &metav1.Duration_Weeks{Weeks: math.MaxUint32}}, max: time.Hour},
+		{d: &metav1.Duration{Type: &metav1.Duration_Months{Months: math.MaxUint32}}, max: time.Hour},
+	} {
+		val, ok := getBoundedDuration(tc.d, tc.max)
+		assert.Equal(t, tc.isValid, ok, "%v", tc.d)
+		assert.Equal(t, tc.expected, val, "%v", tc.d)
+		if tc.isValid {
+			assert.Equal(t, umetav1.ToDuration(tc.d).ToGo(), val, "%v", tc.d)
+		}
 	}
 }
 
@@ -4634,10 +4687,14 @@ func TestServiceHealthCheckValidation(t *testing.T) {
 		`{"http":{"path":"/health"},"interval":{"milliseconds":999}}`,
 		`{"http":{"path":"/health"},"interval":{"minutes":61}}`,
 		`{"http":{"path":"/health"},"interval":{"months":4294967295}}`,
+		`{"http":{"path":"/health"},"interval":{"months":3567786764}}`,
+		`{"http":{"path":"/health"},"interval":{"seconds":3601}}`,
 		`{"http":{"path":"/health"},"timeout":{"milliseconds":99}}`,
 		`{"http":{"path":"/health"},"timeout":{"seconds":10}}`,
 		`{"http":{"path":"/health"},"interval":{"seconds":2},"timeout":{"seconds":2}}`,
 		`{"http":{"path":"/health"},"timeout":{"months":4294967295}}`,
+		`{"http":{"path":"/health"},"timeout":{"days":616385997}}`,
+		`{"http":{"path":"/health"},"interval":{"months":3567786764},"timeout":{"days":616385997}}`,
 		`{"http":{"path":"/health"},"successThreshold":101}`,
 		`{"http":{"path":"/health"},"failureThreshold":101}`,
 	} {
@@ -4652,6 +4709,7 @@ func TestServiceHealthCheckValidation(t *testing.T) {
 		`{"http":{"path":"/health/%2F?x=y&z"}}`,
 		`{"http":{"path":"/health"},"interval":{"hours":1},"timeout":{"minutes":59}}`,
 		`{"http":{"path":"/health"},"interval":{"seconds":1}}`,
+		`{"http":{"path":"/health"},"interval":{"milliseconds":3600000},"timeout":{"seconds":3599}}`,
 		`{"http":{"path":"/health","expectedStatusCodes":[100,599]}}`,
 	} {
 		svc := newSvc(corev1.Service_Spec_HTTP,
