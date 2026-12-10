@@ -109,7 +109,7 @@ func TestMiddleware(t *testing.T) {
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 	})
 
-	mdlwr, err := New(ctx, next, tst.C.OcteliumC, octovigilC, "example.com")
+	mdlwr, err := New(ctx, next, tst.C.OcteliumC, octovigilC, vCache, "example.com")
 	assert.Nil(t, err)
 
 	{
@@ -238,7 +238,7 @@ func TestAnonymous(t *testing.T) {
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 	})
 
-	mdlwr, err := New(ctx, next, tst.C.OcteliumC, octovigilC, "example.com")
+	mdlwr, err := New(ctx, next, tst.C.OcteliumC, octovigilC, vCache, "example.com")
 	assert.Nil(t, err)
 
 	{
@@ -521,7 +521,7 @@ result := {
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 	})
 
-	mdlwr, err := New(ctx, next, tst.C.OcteliumC, octovigilC, "example.com")
+	mdlwr, err := New(ctx, next, tst.C.OcteliumC, octovigilC, vCache, "example.com")
 	assert.Nil(t, err)
 
 	tstCases := []struct {
@@ -590,6 +590,48 @@ result := {
 		assert.Nil(t, err)
 		assert.Equal(t, tstCase.host, upstream.URL.Host, tstCase.path)
 	}
+
+	{
+		cachedSvc := vCache.GetServiceReadOnly()
+		var cfgs []*corev1.Service_Spec_Config
+		for range 2 {
+			reqInfo := &corev1.RequestContext_Request{
+				Type: &corev1.RequestContext_Request_Http{
+					Http: &corev1.RequestContext_Request_HTTP{
+						Path: "/cfg1",
+					},
+				},
+			}
+
+			req := httptest.NewRequest(http.MethodGet, "/cfg1", nil)
+			req = req.WithContext(context.WithValue(context.Background(),
+				middlewares.CtxRequestContext,
+				&middlewares.RequestContext{
+					CreatedAt:     time.Now(),
+					Service:       cachedSvc,
+					ServiceConfig: cachedSvc.Spec.Config,
+					DownstreamRequest: &coctovigilv1.DownstreamRequest{
+						Request: reqInfo,
+					},
+					DownstreamInfo: &corev1.RequestContext{
+						Service: cachedSvc,
+						Request: reqInfo,
+					},
+				}))
+
+			rw := httptest.NewRecorder()
+			mdlwr.ServeHTTP(rw, req)
+			assert.Equal(t, http.StatusOK, rw.Code)
+			reqCtx := middlewares.GetCtxRequestContext(req.Context())
+			assert.Equal(t, "https://cfg1.example.com", reqCtx.ServiceConfig.Upstream.GetUrl())
+			cfgs = append(cfgs, reqCtx.ServiceConfig)
+		}
+
+		assert.Same(t, cfgs[0], cfgs[1])
+		cfg, ok := vCache.GetServiceConfig(cachedSvc, "cfg1")
+		assert.True(t, ok)
+		assert.Same(t, cfg, cfgs[0])
+	}
 }
 
 func TestAnonymousDynamicConfigErrors(t *testing.T) {
@@ -638,7 +680,7 @@ func TestAnonymousDynamicConfigErrors(t *testing.T) {
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 	})
 
-	mdlwr, err := New(ctx, next, tst.C.OcteliumC, nil, "example.com")
+	mdlwr, err := New(ctx, next, tst.C.OcteliumC, nil, nil, "example.com")
 	assert.Nil(t, err)
 
 	for _, tc := range []struct {
@@ -774,7 +816,7 @@ func TestMiddlewareRequestContext(t *testing.T) {
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 	})
 
-	mdlwr, err := New(ctx, next, tst.C.OcteliumC, octovigilC, "example.com")
+	mdlwr, err := New(ctx, next, tst.C.OcteliumC, octovigilC, vCache, "example.com")
 	assert.Nil(t, err)
 
 	for _, isAuthenticated := range []bool{false, true} {

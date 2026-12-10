@@ -246,3 +246,117 @@ func TestServiceReadOnlyConcurrentAccess(t *testing.T) {
 	assert.Equal(t, got.Metadata.Name, got.Spec.Config.Name)
 	assert.NotEqual(t, "reader", got.Metadata.Name)
 }
+
+func TestGetServiceConfig(t *testing.T) {
+	c, err := NewCache(t.Context())
+	require.Nil(t, err)
+
+	cfg, ok := c.GetServiceConfig(nil, "default")
+	assert.False(t, ok)
+	assert.Nil(t, cfg)
+
+	svc := &corev1.Service{
+		Metadata: &metav1.Metadata{Uid: "service"},
+		Spec: &corev1.Service_Spec{
+			Mode: corev1.Service_Spec_HTTP,
+			Config: &corev1.Service_Spec_Config{
+				Upstream: &corev1.Service_Spec_Config_Upstream{
+					Type: &corev1.Service_Spec_Config_Upstream_Url{Url: "https://default.example.com"},
+				},
+				Type: &corev1.Service_Spec_Config_Http{Http: &corev1.Service_Spec_Config_HTTP{
+					EnableRequestBuffering: true,
+				}},
+			},
+			DynamicConfig: &corev1.Service_Spec_DynamicConfig{
+				Configs: []*corev1.Service_Spec_Config{
+					{
+						Name:   "child",
+						Parent: "default",
+						Upstream: &corev1.Service_Spec_Config_Upstream{
+							Type: &corev1.Service_Spec_Config_Upstream_Url{Url: "https://child.example.com"},
+						},
+					},
+					{
+						Name: "standalone",
+						Upstream: &corev1.Service_Spec_Config_Upstream{
+							Type: &corev1.Service_Spec_Config_Upstream_Url{Url: "https://standalone.example.com"},
+						},
+					},
+					{
+						Name: "child",
+						Upstream: &corev1.Service_Spec_Config_Upstream{
+							Type: &corev1.Service_Spec_Config_Upstream_Url{Url: "https://duplicate.example.com"},
+						},
+					},
+				},
+			},
+		},
+	}
+	before := pbutils.Clone(svc)
+
+	c.SetService(svc)
+	cur := c.GetServiceReadOnly()
+
+	{
+		cfg, ok := c.GetServiceConfig(cur, "")
+		assert.True(t, ok)
+		assert.Same(t, cur.Spec.Config, cfg)
+
+		cfg, ok = c.GetServiceConfig(cur, "default")
+		assert.True(t, ok)
+		assert.Same(t, cur.Spec.Config, cfg)
+	}
+
+	child, ok := c.GetServiceConfig(cur, "child")
+	require.True(t, ok)
+	assert.Equal(t, "https://child.example.com", child.Upstream.GetUrl())
+	assert.True(t, child.GetHttp().EnableRequestBuffering)
+
+	again, ok := c.GetServiceConfig(cur, "child")
+	require.True(t, ok)
+	assert.Same(t, child, again)
+
+	standalone, ok := c.GetServiceConfig(cur, "standalone")
+	require.True(t, ok)
+	assert.Same(t, cur.Spec.DynamicConfig.Configs[1], standalone)
+
+	{
+		cfg, ok := c.GetServiceConfig(cur, "missing")
+		assert.False(t, ok)
+		assert.Nil(t, cfg)
+
+		cfg, ok = c.GetServiceConfig(svc, "child")
+		assert.False(t, ok)
+		assert.Nil(t, cfg)
+	}
+
+	assert.True(t, pbutils.IsEqual(before, svc))
+
+	svc.Spec.Config = nil
+	c.SetService(svc)
+	updated := c.GetServiceReadOnly()
+	assert.NotSame(t, cur, updated)
+
+	{
+		cfg, ok := c.GetServiceConfig(cur, "child")
+		assert.False(t, ok)
+		assert.Nil(t, cfg)
+
+		cfg, ok = c.GetServiceConfig(updated, "default")
+		assert.False(t, ok)
+		assert.Nil(t, cfg)
+
+		cfg, ok = c.GetServiceConfig(updated, "child")
+		require.True(t, ok)
+		assert.NotSame(t, child, cfg)
+		assert.Nil(t, cfg.GetHttp())
+		assert.Equal(t, "https://child.example.com", cfg.Upstream.GetUrl())
+	}
+
+	c.SetService(&corev1.Service{Metadata: &metav1.Metadata{Uid: "service"}, Spec: &corev1.Service_Spec{}})
+	{
+		cfg, ok := c.GetServiceConfig(c.GetServiceReadOnly(), "child")
+		assert.False(t, ok)
+		assert.Nil(t, cfg)
+	}
+}

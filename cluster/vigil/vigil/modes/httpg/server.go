@@ -49,6 +49,7 @@ import (
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares/compress"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares/direct"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares/extproc"
+	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares/failover"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares/headers"
 	jsonschema "github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares/jsonchema"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares/llm"
@@ -194,14 +195,45 @@ func (s *Server) Close() error {
 
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	reqCtx := middlewares.GetCtxRequestContext(ctx)
+	reqCtx.ResetUpstreamOutcome()
+
 	proxy, err := s.getProxy(ctx)
 	if err != nil {
 		zap.L().Warn("Could not getProxy", zap.Error(err))
+		if errors.Is(err, loadbalancer.ErrNoUpstream) {
+			reqCtx.SetUpstreamOutcome(middlewares.UpstreamOutcomeNoUpstream, 0)
+		} else {
+			reqCtx.SetUpstreamOutcome(middlewares.UpstreamOutcomeError, 0)
+		}
 		w.WriteHeader(http.StatusBadGateway)
 		return
 	}
 
+	if timeout := reqCtx.UpstreamAttempt.GetResponseHeaderTimeout(); timeout > 0 {
+		ctx, cancel := context.WithCancelCause(ctx)
+		defer cancel(nil)
+
+		timer := time.AfterFunc(timeout, func() {
+			cancel(errUpstreamTimeout)
+		})
+		defer timer.Stop()
+
+		r = r.WithContext(context.WithValue(ctx, ctxKeyUpstreamTimer{}, timer))
+	}
+
 	proxy.ServeHTTP(w, r)
+}
+
+type ctxKeyUpstreamTimer struct{}
+
+func stopUpstreamTimer(ctx context.Context) bool {
+	timer, ok := ctx.Value(ctxKeyUpstreamTimer{}).(*time.Timer)
+	if !ok {
+		return true
+	}
+
+	return timer.Stop()
 }
 
 func (s *Server) getTLSConfig(ctx context.Context, svc *corev1.Service) (*tls.Config, error) {
@@ -276,7 +308,10 @@ func (s *Server) getLLMSemanticOpts() *llm.SemanticOpts {
 		SvcUID:    s.svcUID,
 		Upstream: func(ctx context.Context) (*url.URL, error) {
 			reqCtx := middlewares.GetCtxRequestContext(ctx)
-			upstream, err := s.lbManager.GetUpstream(ctx, reqCtx.AuthResponse)
+			upstream, err := s.lbManager.GetUpstreamByConfig(ctx, &loadbalancer.GetUpstreamRequest{
+				Service: reqCtx.Service,
+				Config:  reqCtx.ServiceConfig,
+			})
 			if err != nil {
 				return nil, err
 			}
@@ -377,7 +412,11 @@ func (s *Server) getHTTPHandler(ctx context.Context, svc *corev1.Service) (http.
 	})
 
 	chain = chain.Append(func(next http.Handler) (http.Handler, error) {
-		return auth.New(ctx, next, s.octeliumC, s.octovigilC, s.domain)
+		return auth.New(ctx, next, s.octeliumC, s.octovigilC, s.vCache, s.domain)
+	})
+
+	chain = chain.Append(func(next http.Handler) (http.Handler, error) {
+		return failover.New(ctx, next, s.vCache, s.lbManager, s.metricsStore.CommonMetrics)
 	})
 
 	chain = chain.Append(func(next http.Handler) (http.Handler, error) {

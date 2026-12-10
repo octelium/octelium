@@ -64,3 +64,37 @@ func TestAccessLogNetwork(t *testing.T) {
 		})
 	}
 }
+
+func TestAccessLogUpstream(t *testing.T) {
+	svc := &corev1.Service{
+		Metadata: &metav1.Metadata{Name: "service", Uid: "service"},
+		Spec:     &corev1.Service_Spec{Mode: corev1.Service_Spec_HTTP},
+		Status:   &corev1.Service_Status{},
+	}
+	reqCtx := &middlewares.RequestContext{
+		CreatedAt: time.Now(), Service: svc,
+		DownstreamInfo: &corev1.RequestContext{Service: svc},
+	}
+
+	for _, upstream := range []*corev1.AccessLog_Entry_Common_Upstream{
+		nil,
+		{
+			ConfigName: "backup",
+			FailedAttempts: []*corev1.AccessLog_Entry_Common_Upstream_Attempt{
+				{
+					ConfigName: "default",
+					Result:     corev1.AccessLog_Entry_Common_Upstream_Attempt_STATUS_CODE,
+					StatusCode: 503,
+				},
+			},
+		},
+	} {
+		reqCtx.Upstream = upstream
+		logE := (&middleware{}).getAccessLog(
+			httptest.NewRequest(http.MethodGet, "/", nil),
+			newResponseWriter(httptest.NewRecorder(), streamKindNone),
+			reqCtx, logPhaseComplete, "connection", 0,
+		)
+		assert.Same(t, upstream, logE.Entry.Common.Upstream)
+	}
+}

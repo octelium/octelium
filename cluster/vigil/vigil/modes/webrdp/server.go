@@ -252,7 +252,7 @@ func (s *Server) getHTTPHandler(ctx context.Context) (http.Handler, error) {
 	})
 
 	chain = chain.Append(func(next http.Handler) (http.Handler, error) {
-		return auth.New(ctx, next, s.octeliumC, s.octovigilC, s.domain)
+		return auth.New(ctx, next, s.octeliumC, s.octovigilC, s.vCache, s.domain)
 	})
 
 	handler, err := chain.Then(s.getMux())

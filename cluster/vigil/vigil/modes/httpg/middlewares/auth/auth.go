@@ -28,6 +28,7 @@ import (
 	"github.com/octelium/octelium/cluster/common/rscutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares"
 	"github.com/octelium/octelium/cluster/vigil/vigil/octovigilc"
+	"github.com/octelium/octelium/cluster/vigil/vigil/vcache"
 	"github.com/octelium/octelium/cluster/vigil/vigil/vigilutils"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/octelium/octelium/pkg/common/pbutils"
@@ -39,13 +40,15 @@ import (
 type middleware struct {
 	octeliumC  octeliumc.ClientInterface
 	octovigilC *octovigilc.Client
+	vCache     *vcache.Cache
 	next       http.Handler
 	domain     string
 	celEngine  *celengine.CELEngine
 	coreSrv    *admin.Server
 }
 
-func New(ctx context.Context, next http.Handler, octeliumC octeliumc.ClientInterface, octovigilC *octovigilc.Client, domain string) (http.Handler, error) {
+func New(ctx context.Context, next http.Handler, octeliumC octeliumc.ClientInterface,
+	octovigilC *octovigilc.Client, vCache *vcache.Cache, domain string) (http.Handler, error) {
 
 	celEngine, err := celengine.New(ctx, &celengine.Opts{})
 	if err != nil {
@@ -56,6 +59,7 @@ func New(ctx context.Context, next http.Handler, octeliumC octeliumc.ClientInter
 		next:       next,
 		octeliumC:  octeliumC,
 		octovigilC: octovigilC,
+		vCache:     vCache,
 		domain:     domain,
 		celEngine:  celEngine,
 
@@ -124,7 +128,7 @@ func (m *middleware) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	reqCtx.DownstreamInfo = auth.RequestContext
 	reqCtx.DecisionReason = auth.AuthorizationDecisionReason
 	reqCtx.AuthResponse = auth
-	reqCtx.ServiceConfig = vigilutils.GetServiceConfig(ctx, auth)
+	reqCtx.ServiceConfig = m.getServiceConfig(ctx, auth)
 
 	reqCtx.SetReqCtxMap()
 
@@ -173,7 +177,7 @@ func (s *middleware) setServiceConfig(ctx context.Context, req *middlewares.Requ
 			switch rule.Type.(type) {
 			case *corev1.Service_Spec_DynamicConfig_Rule_ConfigName:
 				req.AuthResponse.ServiceConfigName = rule.GetConfigName()
-				req.ServiceConfig = vigilutils.GetServiceConfig(ctx, req.AuthResponse)
+				req.ServiceConfig = s.getServiceConfig(ctx, req.AuthResponse)
 				return nil
 			case *corev1.Service_Spec_DynamicConfig_Rule_Eval:
 				cfgMap, err := s.celEngine.EvalPolicyMapStrAny(ctx, rule.GetEval(), inputMap)
@@ -210,4 +214,17 @@ func (s *middleware) setServiceConfig(ctx context.Context, req *middlewares.Requ
 	}
 
 	return nil
+}
+
+func (m *middleware) getServiceConfig(ctx context.Context,
+	authResp *coctovigilv1.AuthenticateAndAuthorizeResponse) *corev1.Service_Spec_Config {
+	if m.vCache != nil && authResp != nil && authResp.Config == nil &&
+		authResp.RequestContext != nil {
+		if cfg, ok := m.vCache.GetServiceConfig(
+			authResp.RequestContext.Service, authResp.ServiceConfigName); ok {
+			return cfg
+		}
+	}
+
+	return vigilutils.GetServiceConfig(ctx, authResp)
 }

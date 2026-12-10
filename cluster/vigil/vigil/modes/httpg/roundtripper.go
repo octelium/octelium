@@ -55,6 +55,25 @@ const (
 )
 
 var errUpstreamCredentials = errors.New("Could not set the upstream credentials")
+var errUpstreamTimeout = errors.New("Upstream response header timeout")
+var errUpstreamFailover = errors.New("Upstream response fails over")
+
+type upstreamLocalError struct {
+	err error
+}
+
+func (e *upstreamLocalError) Error() string {
+	return e.err.Error()
+}
+
+func (e *upstreamLocalError) Unwrap() error {
+	return e.err
+}
+
+func isUpstreamLocalError(err error) bool {
+	var localErr *upstreamLocalError
+	return errors.As(err, &localErr) || errors.Is(err, errUpstreamCredentials)
+}
 
 type transportMode int
 
@@ -98,14 +117,14 @@ func (r *roundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 
 	rt, err := r.getRoundTripper(req)
 	if err != nil {
-		return nil, err
+		return nil, &upstreamLocalError{err: err}
 	}
 
 	reqCtx := middlewares.GetCtxRequestContext(req.Context())
 
 	req, err = r.setIdentityAssertion(req, reqCtx)
 	if err != nil {
-		return nil, err
+		return nil, &upstreamLocalError{err: err}
 	}
 
 	if sigv4Cfg := ucorev1.ToServiceConfig(reqCtx.ServiceConfig).GetHTTPAuth().GetSigv4(); sigv4Cfg != nil {
@@ -118,6 +137,7 @@ func (r *roundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	trace := &httptrace.ClientTrace{
 		GotConn: func(info httptrace.GotConnInfo) {
 			reqCtx.SetUpstreamConnection(info.Conn)
+			reqCtx.SetUpstreamSent()
 		},
 	}
 

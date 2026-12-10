@@ -375,7 +375,7 @@ func newLLMEnv(t *testing.T, ctx context.Context) *tstLLMEnv {
 func (e *tstLLMEnv) start(t *testing.T, ctx context.Context,
 	llmCfg *corev1.Service_Spec_Config_LLM, upstreamPath string) {
 
-	svc, err := e.adminSrv.CreateService(ctx, &corev1.Service{
+	e.startService(t, ctx, &corev1.Service{
 		Metadata: &metav1.Metadata{
 			Name: utilrand.GetRandomStringCanonical(6),
 		},
@@ -419,6 +419,10 @@ func (e *tstLLMEnv) start(t *testing.T, ctx context.Context,
 			}(),
 		},
 	})
+}
+
+func (e *tstLLMEnv) startService(t *testing.T, ctx context.Context, svcReq *corev1.Service) {
+	svc, err := e.adminSrv.CreateService(ctx, svcReq)
 	assert.Nil(t, err, "%+v", err)
 
 	svcV, err := e.fakeC.OcteliumC.CoreC().GetService(ctx,

@@ -4443,3 +4443,110 @@ func TestServiceHTTPIdentityAssertion(t *testing.T) {
 			"a child Config must be able to disable the inherited identityAssertion and use its own upstream auth")
 	})
 }
+
+func TestServiceFailoverValidation(t *testing.T) {
+	s := &Server{}
+
+	newSvc := func(mode corev1.Service_Spec_Mode, defaultCfg string, named ...string) *corev1.Service {
+		ret := &corev1.Service{Spec: &corev1.Service_Spec{Mode: mode}}
+		if defaultCfg != "" {
+			ret.Spec.Config = tstServiceConfig(t, defaultCfg)
+		}
+		if len(named) > 0 {
+			ret.Spec.DynamicConfig = &corev1.Service_Spec_DynamicConfig{}
+			for _, itm := range named {
+				ret.Spec.DynamicConfig.Configs = append(ret.Spec.DynamicConfig.Configs,
+					tstServiceConfig(t, itm))
+			}
+		}
+		return ret
+	}
+
+	{
+		svc := newSvc(corev1.Service_Spec_HTTP,
+			`{"http":{"failover":{"configs":["backup","other"],"statusCodes":[429,503],"responseHeaderTimeout":{"milliseconds":100},"allowNonIdempotent":"ENABLED"}}}`,
+			`{"name":"backup","parent":"default","http":{"failover":{"configs":["default"]}}}`,
+			`{"name":"other","http":{"failover":{"isDisabled":true}}}`,
+		)
+		assert.Nil(t, s.ValidateServiceConfig(t.Context(), svc.Spec.Config, svc, false))
+		for _, cfg := range svc.Spec.DynamicConfig.Configs {
+			assert.Nil(t, s.ValidateServiceConfig(t.Context(), cfg, svc, false), cfg.Name)
+		}
+
+		generated := tstServiceConfig(t, `{"http":{"failover":{"configs":["default","backup"]}}}`)
+		assert.Nil(t, s.ValidateServiceConfig(t.Context(), generated, svc, true))
+
+		generated = tstServiceConfig(t, `{"parent":"default","http":{"failover":{"configs":["default"]}}}`)
+		assert.Nil(t, s.ValidateServiceConfig(t.Context(), generated, svc, true))
+	}
+
+	for _, value := range []string{
+		`{"failover":{}}`,
+		`{"failover":{"configs":["default"]}}`,
+		`{"failover":{"configs":["missing"]}}`,
+		`{"failover":{"configs":["backup","backup"]}}`,
+		`{"failover":{"configs":["Invalid Name"]}}`,
+		`{"failover":{"configs":[""]}}`,
+		`{"failover":{"configs":["backup","b1","b2","b3","b4","b5","b6","b7","b8"]}}`,
+		`{"failover":{"configs":["backup"],"statusCodes":[399]}}`,
+		`{"failover":{"configs":["backup"],"statusCodes":[600]}}`,
+		`{"failover":{"configs":["backup"],"statusCodes":[503,503]}}`,
+		`{"failover":{"configs":["backup"],"statusCodes":[` + strings.Repeat("500,", 16) + `501]}}`,
+		`{"failover":{"configs":["backup"],"responseHeaderTimeout":{"milliseconds":99}}}`,
+		`{"failover":{"configs":["backup"],"responseHeaderTimeout":{"minutes":11}}}`,
+		`{"failover":{"configs":["backup"],"responseHeaderTimeout":{"months":4294967295}}}`,
+		`{"failover":{"configs":["backup"],"allowNonIdempotent":3}}`,
+	} {
+		named := []string{`{"name":"backup"}`}
+		for i := 1; i <= 8; i++ {
+			named = append(named, fmt.Sprintf(`{"name":"b%d"}`, i))
+		}
+		svc := newSvc(corev1.Service_Spec_HTTP, `{"http":`+value+`}`, named...)
+		assert.NotNil(t, s.ValidateServiceConfig(t.Context(), svc.Spec.Config, svc, false), value)
+	}
+
+	{
+		svc := newSvc(corev1.Service_Spec_HTTP, "",
+			`{"name":"backup","http":{"failover":{"configs":["default"]}}}`)
+		assert.NotNil(t, s.ValidateServiceConfig(t.Context(), svc.Spec.DynamicConfig.Configs[0], svc, false))
+	}
+
+	{
+		svc := newSvc(corev1.Service_Spec_HTTP, `{}`,
+			`{"name":"backup","http":{"failover":{"configs":["backup"]}}}`)
+		assert.NotNil(t, s.ValidateServiceConfig(t.Context(), svc.Spec.DynamicConfig.Configs[0], svc, false))
+	}
+
+	{
+		svc := newSvc(corev1.Service_Spec_LLM,
+			`{"llm":{"protocol":"ANTHROPIC","failover":{"configs":["inherited","translated"],"allowNonIdempotent":"DISABLED"}}}`,
+			`{"name":"inherited","parent":"default","llm":{"model":{"value":"backup-model"}}}`,
+			`{"name":"translated","llm":{"protocol":"ANTHROPIC","translation":{"upstreamProtocol":"OPENAI"}}}`,
+			`{"name":"openai","llm":{}}`,
+			`{"name":"gemini","llm":{"protocol":"GEMINI"}}`,
+		)
+		err := s.ValidateServiceConfig(t.Context(), svc.Spec.Config, svc, false)
+		assert.Nil(t, err, "%+v", err)
+
+		for _, target := range []string{"openai", "gemini"} {
+			svc.Spec.Config.GetLlm().Failover.Configs = []string{target}
+			assert.NotNil(t, s.ValidateServiceConfig(t.Context(), svc.Spec.Config, svc, false), target)
+		}
+
+		translated := svc.Spec.DynamicConfig.Configs[1]
+		translated.GetLlm().Failover = &corev1.Service_Spec_Config_HTTP_Failover{
+			Configs: []string{"openai"},
+		}
+		assert.NotNil(t, s.ValidateServiceConfig(t.Context(), translated, svc, false))
+
+		translated.GetLlm().Protocol = corev1.Service_Spec_Config_LLM_OPENAI
+		err = s.ValidateServiceConfig(t.Context(), translated, svc, false)
+		assert.Nil(t, err, "%+v", err)
+
+		translated.GetLlm().Failover.Configs = []string{"gemini"}
+		assert.NotNil(t, s.ValidateServiceConfig(t.Context(), translated, svc, false))
+
+		translated.GetLlm().Failover.Configs = []string{"default"}
+		assert.NotNil(t, s.ValidateServiceConfig(t.Context(), translated, svc, false))
+	}
+}

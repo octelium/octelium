@@ -59,6 +59,25 @@ func GetServiceConfig(ctx context.Context, req *coctovigilv1.AuthenticateAndAuth
 	return svc.Spec.Config
 }
 
+func GetServiceConfigByName(svc *corev1.Service, name string) (*corev1.Service_Spec_Config, bool) {
+	if svc == nil || svc.Spec == nil {
+		return nil, false
+	}
+
+	switch name {
+	case "", "default":
+		return svc.Spec.Config, svc.Spec.Config != nil
+	}
+
+	for _, cfg := range svc.Spec.DynamicConfig.GetConfigs() {
+		if cfg.Name == name {
+			return rscutils.GetMergedServiceConfig(cfg, svc), true
+		}
+	}
+
+	return nil, false
+}
+
 func GetDownstreamRequestSource(c net.Conn) *coctovigilv1.DownstreamRequest_Source {
 	if c == nil {
 		return &coctovigilv1.DownstreamRequest_Source{}

@@ -37,6 +37,7 @@ type InitializeLogEntryOpts struct {
 	Sequence        int64
 	Reason          *corev1.AccessLog_Entry_Common_Reason
 	Network         *corev1.AccessLog_Entry_Common_Network
+	Upstream        *corev1.AccessLog_Entry_Common_Upstream
 }
 
 func InitializeLogEntry(opts *InitializeLogEntryOpts) *corev1.AccessLog {
@@ -83,6 +84,7 @@ func InitializeLogEntry(opts *InitializeLogEntryOpts) *corev1.AccessLog {
 			SessionID:    opts.SessionID,
 			Sequence:     opts.Sequence,
 			Network:      opts.Network,
+			Upstream:     opts.Upstream,
 		},
 		Info: &corev1.AccessLog_Entry_Info{},
 	}

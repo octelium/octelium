@@ -130,6 +130,10 @@ type RequestContext struct {
 
 	BodyDigest [sha256.Size]byte
 
+	UpstreamAttempt *UpstreamAttempt
+	UpstreamOutcome UpstreamOutcome
+	Upstream        *corev1.AccessLog_Entry_Common_Upstream
+
 	OnResponse    []func()
 	onResponseRan bool
 }

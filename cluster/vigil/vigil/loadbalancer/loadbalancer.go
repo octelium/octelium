@@ -230,6 +230,49 @@ func (l *LBManager) GetUpstream(ctx context.Context, authResp *coctovigilv1.Auth
 	return l.getUpstreamFromSvc(ctx, authResp.RequestContext.Service, vigilutils.GetServiceConfig(ctx, authResp))
 }
 
+type GetUpstreamRequest struct {
+	Service *corev1.Service
+	Config  *corev1.Service_Spec_Config
+}
+
+func (l *LBManager) GetUpstreamByConfig(ctx context.Context, req *GetUpstreamRequest) (*Upstream, error) {
+	if req == nil || req.Service == nil || req.Service.Spec == nil {
+		return nil, ErrNoUpstream
+	}
+
+	return l.getUpstreamFromSvc(ctx, req.Service, req.Config)
+}
+
+func (l *LBManager) IsAvailable(req *GetUpstreamRequest) bool {
+	if req == nil || req.Service == nil || req.Service.Spec == nil {
+		return false
+	}
+
+	svc := req.Service
+	cfg := req.Config
+
+	if ucorev1.ToService(svc).IsManagedService() {
+		return true
+	}
+
+	if ucorev1.ToService(svc).IsKubernetes() && cfg.GetUpstream() == nil &&
+		cfg.GetKubernetes().GetKubeconfig() != nil {
+		return true
+	}
+
+	for _, endpoint := range ucorev1.ToService(svc).GetAllUpstreamEndpointsByConfig(cfg) {
+		if endpoint.User == "" {
+			return true
+		}
+
+		if _, err := l.doGetUpstream(endpoint, svc); err == nil {
+			return true
+		}
+	}
+
+	return false
+}
+
 func getSNIHost(arg string) string {
 	if govalidator.IsIP(arg) {
 		return ""

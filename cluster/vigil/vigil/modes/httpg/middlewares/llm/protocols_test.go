@@ -21,6 +21,7 @@ import (
 	"encoding/binary"
 	"encoding/json"
 	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/octelium/octelium/apis/main/corev1"
@@ -569,6 +570,46 @@ func TestErrorShapeGemini(t *testing.T) {
 	assert.Equal(t, http.StatusForbidden, body.Error.Code)
 	assert.Equal(t, "PERMISSION_DENIED", body.Error.Status)
 	assert.Equal(t, "Not allowed here", body.Error.Message)
+}
+
+func TestWriteErrorUnavailable(t *testing.T) {
+	for _, tc := range []struct {
+		protocol corev1.Service_Spec_Config_LLM_Protocol
+		body     string
+		errType  string
+	}{
+		{
+			protocol: corev1.Service_Spec_Config_LLM_OPENAI,
+			body: `{"error":{"message":"unavailable","type":"api_error","param":null,` +
+				`"code":"octelium_upstream_unavailable"}}`,
+		},
+		{
+			protocol: corev1.Service_Spec_Config_LLM_ANTHROPIC,
+			body:     `{"type":"error","error":{"type":"api_error","message":"unavailable"}}`,
+		},
+		{
+			protocol: corev1.Service_Spec_Config_LLM_GEMINI,
+			body:     `{"error":{"code":503,"message":"unavailable","status":"UNAVAILABLE"}}`,
+		},
+		{
+			protocol: corev1.Service_Spec_Config_LLM_BEDROCK,
+			body:     `{"message":"unavailable"}`,
+			errType:  "ServiceUnavailableException",
+		},
+	} {
+		rec := httptest.NewRecorder()
+		WriteError(rec, &WriteErrorOpts{
+			Protocol:   tc.protocol,
+			HTTPStatus: http.StatusServiceUnavailable,
+			Type:       ErrTypeAPI,
+			Code:       ErrCodeUnavailable,
+			Message:    "unavailable",
+		})
+
+		assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+		assert.JSONEq(t, tc.body, rec.Body.String(), tc.protocol.String())
+		assert.Equal(t, tc.errType, rec.Header().Get("X-Amzn-Errortype"))
+	}
 }
 
 func TestUpstreamPathPrefixes(t *testing.T) {

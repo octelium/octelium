@@ -322,6 +322,7 @@ func (m *middleware) getAccessLog(
 		ConnectionID:    connID,
 		Sequence:        eventSeq,
 		Network:         reqCtx.GetNetwork(),
+		Upstream:        reqCtx.Upstream,
 	})
 
 	crwHeader := crw.Header()

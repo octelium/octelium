@@ -328,3 +328,97 @@ func TestMergedServiceConfigMissingParent(t *testing.T) {
 	assert.True(t, pbutils.IsEqual(before, merged))
 	assert.NotSame(t, child, merged)
 }
+
+func TestMergedServiceConfigFailover(t *testing.T) {
+	{
+		parent := &corev1.Service_Spec_Config{
+			Upstream: &corev1.Service_Spec_Config_Upstream{
+				Type: &corev1.Service_Spec_Config_Upstream_Url{Url: "https://parent.example.com"},
+			},
+			Type: &corev1.Service_Spec_Config_Http{Http: &corev1.Service_Spec_Config_HTTP{
+				Failover: &corev1.Service_Spec_Config_HTTP_Failover{
+					Configs:     []string{"child"},
+					StatusCodes: []int32{429},
+				},
+				EnableRequestBuffering: true,
+			}},
+		}
+		child := &corev1.Service_Spec_Config{
+			Name: "child", Parent: "default",
+			Upstream: &corev1.Service_Spec_Config_Upstream{
+				Type: &corev1.Service_Spec_Config_Upstream_Url{Url: "https://child.example.com"},
+			},
+		}
+		svc := &corev1.Service{Spec: &corev1.Service_Spec{Config: parent}}
+
+		merged := GetMergedServiceConfig(child, svc)
+		assert.Nil(t, merged.GetHttp().Failover)
+		assert.True(t, merged.GetHttp().EnableRequestBuffering)
+		assert.Equal(t, "https://child.example.com", merged.Upstream.GetUrl())
+		assert.Equal(t, []string{"child"}, parent.GetHttp().Failover.Configs)
+
+		child.Type = &corev1.Service_Spec_Config_Http{Http: &corev1.Service_Spec_Config_HTTP{
+			Failover: &corev1.Service_Spec_Config_HTTP_Failover{
+				Configs: []string{"default"},
+			},
+		}}
+
+		merged = GetMergedServiceConfig(child, svc)
+		assert.Equal(t, []string{"default"}, merged.GetHttp().Failover.Configs)
+		assert.Empty(t, merged.GetHttp().Failover.StatusCodes)
+		assert.NotSame(t, child.GetHttp().Failover, merged.GetHttp().Failover)
+		assert.Equal(t, []string{"child"}, parent.GetHttp().Failover.Configs)
+	}
+
+	{
+		parent := &corev1.Service_Spec_Config{
+			Name: "parent",
+			Type: &corev1.Service_Spec_Config_Llm{Llm: &corev1.Service_Spec_Config_LLM{
+				Failover: &corev1.Service_Spec_Config_HTTP_Failover{
+					Configs: []string{"child"},
+				},
+				Model: &corev1.Service_Spec_Config_LLM_Model{
+					Type: &corev1.Service_Spec_Config_LLM_Model_Value{Value: "model"},
+				},
+			}},
+		}
+		child := &corev1.Service_Spec_Config{
+			Name: "child", Parent: "parent",
+		}
+		svc := &corev1.Service{Spec: &corev1.Service_Spec{
+			DynamicConfig: &corev1.Service_Spec_DynamicConfig{Configs: []*corev1.Service_Spec_Config{
+				parent, child,
+			}},
+		}}
+
+		merged := GetMergedServiceConfig(child, svc)
+		assert.Nil(t, merged.GetLlm().Failover)
+		assert.Equal(t, "model", merged.GetLlm().Model.GetValue())
+
+		child.Type = &corev1.Service_Spec_Config_Llm{Llm: &corev1.Service_Spec_Config_LLM{
+			Failover: &corev1.Service_Spec_Config_HTTP_Failover{
+				Configs:     []string{"parent"},
+				IsDisabled:  true,
+				StatusCodes: []int32{503},
+			},
+		}}
+
+		merged = GetMergedServiceConfig(child, svc)
+		assert.Equal(t, []string{"parent"}, merged.GetLlm().Failover.Configs)
+		assert.Equal(t, []int32{503}, merged.GetLlm().Failover.StatusCodes)
+		assert.True(t, merged.GetLlm().Failover.IsDisabled)
+	}
+
+	{
+		cfg := &corev1.Service_Spec_Config{
+			Name: "child",
+			Type: &corev1.Service_Spec_Config_Http{Http: &corev1.Service_Spec_Config_HTTP{
+				Failover: &corev1.Service_Spec_Config_HTTP_Failover{
+					Configs: []string{"default"},
+				},
+			}},
+		}
+		svc := &corev1.Service{Spec: &corev1.Service_Spec{}}
+		assert.Same(t, cfg, GetMergedServiceConfig(cfg, svc))
+	}
+}

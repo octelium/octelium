@@ -499,6 +499,11 @@ func (s *Server) validateServiceConfig(ctx context.Context,
 		return ret
 	}()
 
+	cfgName := cfg.Name
+	if cfg == spec.Config {
+		cfgName = "default"
+	}
+
 	if cfg.Parent != "" {
 		if cfg.Parent == cfg.Name {
 			return grpcutils.InvalidArg("Config parent cannot have the Config name")
@@ -1028,6 +1033,10 @@ func (s *Server) validateServiceConfig(ctx context.Context,
 			return err
 		}
 
+		if err := s.validateFailover(cfg.GetHttp().Failover, cfgName, cfgNames, svc); err != nil {
+			return err
+		}
+
 	case *corev1.Service_Spec_Config_Kubernetes_:
 		if spec.Mode != corev1.Service_Spec_KUBERNETES {
 			return grpcutils.InvalidArg("KUBERNETES mode must be set for KUBERNETES config to be used")
@@ -1118,6 +1127,14 @@ func (s *Server) validateServiceConfig(ctx context.Context,
 		}
 
 		if err := s.validateLLMConfig(ctx, cfg); err != nil {
+			return err
+		}
+
+		if err := s.validateFailover(cfg.GetLlm().Failover, cfgName, cfgNames, svc); err != nil {
+			return err
+		}
+
+		if err := validateLLMFailoverProtocols(cfg, svc); err != nil {
 			return err
 		}
 
@@ -1408,6 +1425,117 @@ func (s *Server) GetService(ctx context.Context, req *metav1.GetOptions) (*corev
 }
 
 var k8sCapabilityRegex = regexp.MustCompile(`^(ALL|[A-Z][A-Z0-9_]{0,29})$`)
+
+const (
+	maxFailoverConfigs     = 8
+	maxFailoverStatusCodes = 16
+	minFailoverTimeout     = 100 * time.Millisecond
+	maxFailoverTimeout     = 10 * time.Minute
+)
+
+func (s *Server) validateFailover(failover *corev1.Service_Spec_Config_HTTP_Failover,
+	cfgName string, cfgNames []string, svc *corev1.Service) error {
+	if failover == nil {
+		return nil
+	}
+
+	if len(failover.Configs) == 0 && !failover.IsDisabled {
+		return grpcutils.InvalidArg("Failover configs must be set")
+	}
+
+	if len(failover.Configs) > maxFailoverConfigs {
+		return grpcutils.InvalidArg("Too many failover configs")
+	}
+
+	for i, name := range failover.Configs {
+		if err := apivalidation.ValidateName(name, 0, 0); err != nil {
+			return err
+		}
+
+		if name == cfgName {
+			return grpcutils.InvalidArg("A Config cannot fail over to itself: %s", name)
+		}
+
+		if slices.Contains(failover.Configs[:i], name) {
+			return grpcutils.InvalidArg("Duplicate failover config: %s", name)
+		}
+
+		switch name {
+		case "default":
+			if svc.Spec.Config == nil {
+				return grpcutils.InvalidArg("Failover config: %s does not exist", name)
+			}
+		default:
+			if !slices.Contains(cfgNames, name) {
+				return grpcutils.InvalidArg("Failover config: %s does not exist", name)
+			}
+		}
+	}
+
+	if len(failover.StatusCodes) > maxFailoverStatusCodes {
+		return grpcutils.InvalidArg("Too many failover statusCodes")
+	}
+
+	for i, code := range failover.StatusCodes {
+		if code < 400 || code > 599 {
+			return grpcutils.InvalidArg("Invalid failover statusCode: %d", code)
+		}
+
+		if slices.Contains(failover.StatusCodes[:i], code) {
+			return grpcutils.InvalidArg("Duplicate failover statusCode: %d", code)
+		}
+	}
+
+	if d := failover.ResponseHeaderTimeout; d != nil {
+		if umetav1.ToDuration(d).ToSeconds() > int64(maxFailoverTimeout/time.Second) {
+			return grpcutils.InvalidArg("Failover responseHeaderTimeout is too long")
+		}
+
+		val := umetav1.ToDuration(d).ToGo()
+		if val < minFailoverTimeout || val > maxFailoverTimeout {
+			return grpcutils.InvalidArg("Invalid failover responseHeaderTimeout")
+		}
+	}
+
+	if _, ok := corev1.Service_Spec_Config_HTTP_Failover_AllowNonIdempotent_name[int32(failover.AllowNonIdempotent)]; !ok {
+		return grpcutils.InvalidArg("Invalid failover allowNonIdempotent")
+	}
+
+	return nil
+}
+
+func validateLLMFailoverProtocols(cfg *corev1.Service_Spec_Config, svc *corev1.Service) error {
+	failover := cfg.GetLlm().GetFailover()
+	if failover == nil {
+		return nil
+	}
+
+	protocol := ucorev1.ToServiceConfig(cfg).GetLLMProtocol()
+
+	for _, name := range failover.Configs {
+		var target *corev1.Service_Spec_Config
+
+		switch name {
+		case "default":
+			target = svc.Spec.Config
+		default:
+			idx := slices.IndexFunc(svc.Spec.DynamicConfig.GetConfigs(), func(itm *corev1.Service_Spec_Config) bool {
+				return itm.Name == name
+			})
+			if idx < 0 {
+				continue
+			}
+			target = rscutils.GetMergedServiceConfig(svc.Spec.DynamicConfig.Configs[idx], svc)
+		}
+
+		if ucorev1.ToServiceConfig(target).GetLLMProtocol() != protocol {
+			return grpcutils.InvalidArg(
+				"The failover config: %s must have the same LLM protocol as the Config", name)
+		}
+	}
+
+	return nil
+}
 
 func (s *Server) validateHTTPHeader(ctx context.Context, hdrSpec *corev1.Service_Spec_Config_HTTP_Header) error {
 	if hdrSpec == nil {

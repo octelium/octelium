@@ -31,6 +31,7 @@ import (
 
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/cluster/common/vutils"
+	"github.com/octelium/octelium/cluster/vigil/vigil/loadbalancer"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/httputils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
@@ -126,7 +127,10 @@ func (s *Server) getProxy(ctx context.Context) (http.Handler, error) {
 		}, nil
 	}
 
-	upstream, err := s.lbManager.GetUpstream(ctx, reqCtx.AuthResponse)
+	upstream, err := s.lbManager.GetUpstreamByConfig(ctx, &loadbalancer.GetUpstreamRequest{
+		Service: svc,
+		Config:  cfg,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -257,18 +261,41 @@ func (s *Server) getProxy(ctx context.Context) (http.Handler, error) {
 			if !isManagedSvc {
 				removeOcteliumResponseCookies(r.Header)
 			}
+			if !stopUpstreamTimer(r.Request.Context()) {
+				return errUpstreamTimeout
+			}
 			if reqCtx := middlewares.GetCtxRequestContext(
 				r.Request.Context()); reqCtx != nil {
 				reqCtx.IsUpstreamResponse = true
+				if reqCtx.SetUpstreamOutcome(middlewares.UpstreamOutcomeResponse, r.StatusCode) {
+					return errUpstreamFailover
+				}
 			}
 			return nil
 		},
 
 		ErrorHandler: func(w http.ResponseWriter, request *http.Request, err error) {
+			reqCtx := middlewares.GetCtxRequestContext(request.Context())
+
+			if errors.Is(err, errUpstreamFailover) {
+				zap.L().Debug("Failing over the upstream response",
+					zap.Int("statusCode", reqCtx.UpstreamOutcome.StatusCode))
+				w.Header().Set("Server", "octelium")
+				w.WriteHeader(reqCtx.UpstreamOutcome.StatusCode)
+				return
+			}
+
 			statusCode := http.StatusInternalServerError
+			kind := middlewares.UpstreamOutcomeError
 			switch {
+			case errors.Is(err, errUpstreamTimeout) ||
+				errors.Is(context.Cause(request.Context()), errUpstreamTimeout):
+				zap.L().Debug("Upstream response header timeout", zap.Error(err))
+				statusCode = http.StatusGatewayTimeout
+				kind = middlewares.UpstreamOutcomeTimeout
 			case errors.Is(err, io.EOF):
 				statusCode = http.StatusBadGateway
+				kind = middlewares.UpstreamOutcomeConnectionError
 			case errors.Is(err, context.Canceled):
 				statusCode = 499
 			case errors.Is(err, errUpstreamCredentials):
@@ -280,11 +307,22 @@ func (s *Server) getProxy(ctx context.Context) (http.Handler, error) {
 				if errors.As(err, &netErr) {
 					if netErr.Timeout() {
 						statusCode = http.StatusGatewayTimeout
+						kind = middlewares.UpstreamOutcomeTimeout
 					} else {
 						statusCode = http.StatusBadGateway
+						kind = middlewares.UpstreamOutcomeConnectionError
 					}
+				} else if !isUpstreamLocalError(err) {
+					kind = middlewares.UpstreamOutcomeConnectionError
 				}
 			}
+
+			if isUpstreamLocalError(err) ||
+				reqCtx.UpstreamOutcome.Kind == middlewares.UpstreamOutcomeResponse {
+				kind = middlewares.UpstreamOutcomeError
+			}
+
+			reqCtx.SetUpstreamOutcome(kind, 0)
 
 			w.Header().Set("Server", "octelium")
 			w.WriteHeader(statusCode)

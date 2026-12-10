@@ -910,3 +910,111 @@ func TestUpstreamReconnectUsesNewConnection(t *testing.T) {
 	assert.Nil(t, got)
 	assert.ErrorIs(t, err, ErrNoUpstream)
 }
+
+func TestGetUpstreamByConfig(t *testing.T) {
+	vc, err := vcache.NewCache(t.Context())
+	require.Nil(t, err)
+	svc := &corev1.Service{
+		Metadata: &metav1.Metadata{Uid: "service"},
+		Spec: &corev1.Service_Spec{
+			Mode: corev1.Service_Spec_HTTP,
+			Config: &corev1.Service_Spec_Config{
+				Upstream: &corev1.Service_Spec_Config_Upstream{
+					Type: &corev1.Service_Spec_Config_Upstream_Url{Url: "https://default.example.com"},
+				},
+			},
+		},
+		Status: &corev1.Service_Status{},
+	}
+	vc.SetService(svc)
+	lb := NewLbManager(nil, vc, nil)
+
+	userCfg := &corev1.Service_Spec_Config{
+		Upstream: &corev1.Service_Spec_Config_Upstream{
+			Type: &corev1.Service_Spec_Config_Upstream_Url{Url: "http://localhost:8080"},
+			User: "user",
+		},
+	}
+
+	{
+		got, err := lb.GetUpstreamByConfig(t.Context(), &GetUpstreamRequest{
+			Service: svc,
+			Config: &corev1.Service_Spec_Config{
+				Upstream: &corev1.Service_Spec_Config_Upstream{
+					Type: &corev1.Service_Spec_Config_Upstream_Url{Url: "https://named.example.com:8443/base"},
+				},
+			},
+		})
+		require.Nil(t, err)
+		assert.Equal(t, "named.example.com:8443", got.HostPort)
+		assert.Equal(t, "/base", got.GetPath())
+	}
+
+	{
+		got, err := lb.GetUpstreamByConfig(t.Context(), &GetUpstreamRequest{
+			Service: svc,
+			Config:  svc.Spec.Config,
+		})
+		require.Nil(t, err)
+		assert.Equal(t, "default.example.com:443", got.HostPort)
+	}
+
+	{
+		_, err := lb.GetUpstreamByConfig(t.Context(), &GetUpstreamRequest{
+			Service: svc,
+			Config:  &corev1.Service_Spec_Config{},
+		})
+		assert.ErrorIs(t, err, ErrNoUpstream)
+
+		_, err = lb.GetUpstreamByConfig(t.Context(), nil)
+		assert.ErrorIs(t, err, ErrNoUpstream)
+
+		_, err = lb.GetUpstreamByConfig(t.Context(), &GetUpstreamRequest{})
+		assert.ErrorIs(t, err, ErrNoUpstream)
+	}
+
+	{
+		assert.True(t, lb.IsAvailable(&GetUpstreamRequest{Service: svc, Config: svc.Spec.Config}))
+		assert.False(t, lb.IsAvailable(&GetUpstreamRequest{Service: svc, Config: &corev1.Service_Spec_Config{}}))
+		assert.False(t, lb.IsAvailable(&GetUpstreamRequest{Service: svc}))
+		assert.False(t, lb.IsAvailable(nil))
+		assert.False(t, lb.IsAvailable(&GetUpstreamRequest{Service: svc, Config: userCfg}))
+
+		_, err := lb.GetUpstreamByConfig(t.Context(), &GetUpstreamRequest{Service: svc, Config: userCfg})
+		assert.ErrorIs(t, err, ErrNoUpstream)
+
+		sess := newTestSession("session", "user", "service", 8080)
+		lb.SetSession(sess)
+		assert.True(t, lb.IsAvailable(&GetUpstreamRequest{Service: svc, Config: userCfg}))
+
+		got, err := lb.GetUpstreamByConfig(t.Context(), &GetUpstreamRequest{Service: svc, Config: userCfg})
+		require.Nil(t, err)
+		assert.True(t, got.IsUser)
+		assert.Equal(t, "192.0.2.1:8080", got.HostPort)
+
+		lb.DeleteSession(sess)
+		assert.False(t, lb.IsAvailable(&GetUpstreamRequest{Service: svc, Config: userCfg}))
+	}
+
+	{
+		mixedCfg := &corev1.Service_Spec_Config{
+			Upstream: &corev1.Service_Spec_Config_Upstream{
+				Type: &corev1.Service_Spec_Config_Upstream_Loadbalance_{
+					Loadbalance: &corev1.Service_Spec_Config_Upstream_Loadbalance{
+						Endpoints: []*corev1.Service_Spec_Config_Upstream_Loadbalance_Endpoint{
+							{Url: "http://localhost:8080", User: "user"},
+							{Url: "https://backup.example.com"},
+						},
+					},
+				},
+			},
+		}
+		assert.True(t, lb.IsAvailable(&GetUpstreamRequest{Service: svc, Config: mixedCfg}))
+	}
+
+	{
+		managed := pbutils.Clone(svc).(*corev1.Service)
+		managed.Status.ManagedService = &corev1.Service_Status_ManagedService{Port: 9000}
+		assert.True(t, lb.IsAvailable(&GetUpstreamRequest{Service: managed, Config: &corev1.Service_Spec_Config{}}))
+	}
+}

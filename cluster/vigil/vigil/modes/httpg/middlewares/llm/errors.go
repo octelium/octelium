@@ -48,6 +48,7 @@ const (
 	ErrCodeTokenRateLimit  = "octelium_token_rate_limit"
 	ErrCodeSemanticCache   = "octelium_semantic_cache"
 	ErrCodeSemanticRouter  = "octelium_semantic_router"
+	ErrCodeUnavailable     = "octelium_upstream_unavailable"
 )
 
 type openAIError struct {
@@ -162,6 +163,8 @@ func getGeminiErrorStatus(httpStatus int) string {
 		return "RESOURCE_EXHAUSTED"
 	case http.StatusInternalServerError:
 		return "INTERNAL"
+	case http.StatusServiceUnavailable:
+		return "UNAVAILABLE"
 	default:
 		return "UNKNOWN"
 	}
@@ -178,6 +181,8 @@ func getBedrockErrorType(httpStatus int) string {
 		return "ResourceNotFoundException"
 	case http.StatusTooManyRequests:
 		return "ThrottlingException"
+	case http.StatusServiceUnavailable:
+		return "ServiceUnavailableException"
 	default:
 		return "InternalServerException"
 	}
@@ -197,6 +202,8 @@ func getAnthropicErrorType(httpStatus int) string {
 		return "request_too_large"
 	case http.StatusTooManyRequests:
 		return "rate_limit_error"
+	case http.StatusServiceUnavailable:
+		return ErrTypeAPI
 	default:
 		return "invalid_request_error"
 	}

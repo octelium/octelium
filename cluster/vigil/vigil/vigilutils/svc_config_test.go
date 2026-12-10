@@ -262,3 +262,71 @@ func TestDownstreamRequestSource(t *testing.T) {
 		})
 	}
 }
+
+func TestGetServiceConfigByName(t *testing.T) {
+	{
+		cfg, ok := GetServiceConfigByName(nil, "default")
+		assert.False(t, ok)
+		assert.Nil(t, cfg)
+
+		cfg, ok = GetServiceConfigByName(&corev1.Service{}, "default")
+		assert.False(t, ok)
+		assert.Nil(t, cfg)
+	}
+
+	svc := &corev1.Service{
+		Spec: &corev1.Service_Spec{
+			Config: &corev1.Service_Spec_Config{
+				Upstream: &corev1.Service_Spec_Config_Upstream{
+					Type: &corev1.Service_Spec_Config_Upstream_Url{Url: "https://default.example.com"},
+				},
+			},
+			DynamicConfig: &corev1.Service_Spec_DynamicConfig{
+				Configs: []*corev1.Service_Spec_Config{
+					{
+						Name:   "child",
+						Parent: "default",
+					},
+					{
+						Name: "standalone",
+						Upstream: &corev1.Service_Spec_Config_Upstream{
+							Type: &corev1.Service_Spec_Config_Upstream_Url{Url: "https://standalone.example.com"},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	for _, name := range []string{"", "default"} {
+		cfg, ok := GetServiceConfigByName(svc, name)
+		assert.True(t, ok)
+		assert.Same(t, svc.Spec.Config, cfg)
+	}
+
+	{
+		cfg, ok := GetServiceConfigByName(svc, "child")
+		assert.True(t, ok)
+		assert.Equal(t, "https://default.example.com", cfg.Upstream.GetUrl())
+		assert.Equal(t, "child", cfg.Name)
+	}
+
+	{
+		cfg, ok := GetServiceConfigByName(svc, "standalone")
+		assert.True(t, ok)
+		assert.Same(t, svc.Spec.DynamicConfig.Configs[1], cfg)
+	}
+
+	{
+		cfg, ok := GetServiceConfigByName(svc, "missing")
+		assert.False(t, ok)
+		assert.Nil(t, cfg)
+	}
+
+	svc.Spec.Config = nil
+	{
+		cfg, ok := GetServiceConfigByName(svc, "default")
+		assert.False(t, ok)
+		assert.Nil(t, cfg)
+	}
+}

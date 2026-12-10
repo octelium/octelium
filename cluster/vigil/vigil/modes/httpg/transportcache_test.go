@@ -658,6 +658,52 @@ func TestConfigHasherAlternatingPointers(t *testing.T) {
 	assert.NotEqual(t, first1, first2)
 }
 
+func TestConfigHasherAlternatingPointersMemoized(t *testing.T) {
+	h := &configHasher{}
+
+	cfg1 := &corev1.Service_Spec_Config{Name: "cfg-1"}
+	cfg2 := &corev1.Service_Spec_Config{Name: "cfg-2"}
+
+	first1, err := h.get(cfg1)
+	assert.Nil(t, err, "%+v", err)
+	first2, err := h.get(cfg2)
+	assert.Nil(t, err, "%+v", err)
+
+	cfg1.Name = "cfg-1-changed"
+	cfg2.Name = "cfg-2-changed"
+
+	for range 10 {
+		ret1, err := h.get(cfg1)
+		assert.Nil(t, err, "%+v", err)
+		assert.Equal(t, first1, ret1)
+		assert.Same(t, cfg1, h.last)
+
+		ret2, err := h.get(cfg2)
+		assert.Nil(t, err, "%+v", err)
+		assert.Equal(t, first2, ret2)
+		assert.Same(t, cfg2, h.last)
+	}
+}
+
+func TestConfigHasherBounded(t *testing.T) {
+	h := &configHasher{}
+
+	first := &corev1.Service_Spec_Config{Name: "first"}
+	firstHash, err := h.get(first)
+	assert.Nil(t, err, "%+v", err)
+
+	for i := range 3 * maxConfigHasherEntries {
+		_, err := h.get(&corev1.Service_Spec_Config{Name: fmt.Sprintf("cfg-%d", i)})
+		assert.Nil(t, err, "%+v", err)
+		assert.LessOrEqual(t, len(h.hashes), maxConfigHasherEntries)
+	}
+
+	first.Name = "changed"
+	ret, err := h.get(first)
+	assert.Nil(t, err, "%+v", err)
+	assert.NotEqual(t, firstHash, ret)
+}
+
 func TestConfigHasherRace(t *testing.T) {
 	h := &configHasher{}
 

@@ -189,10 +189,13 @@ func (c *transportCache) startSweepLoop(ctx context.Context) {
 	}()
 }
 
+const maxConfigHasherEntries = 64
+
 type configHasher struct {
-	mu   sync.Mutex
-	last *corev1.Service_Spec_Config
-	hash string
+	mu     sync.Mutex
+	last   *corev1.Service_Spec_Config
+	hash   string
+	hashes map[*corev1.Service_Spec_Config]string
 }
 
 func (h *configHasher) get(cfg *corev1.Service_Spec_Config) (string, error) {
@@ -203,6 +206,12 @@ func (h *configHasher) get(cfg *corev1.Service_Spec_Config) (string, error) {
 	h.mu.Lock()
 	if h.last == cfg {
 		ret := h.hash
+		h.mu.Unlock()
+		return ret, nil
+	}
+	if ret, ok := h.hashes[cfg]; ok {
+		h.last = cfg
+		h.hash = ret
 		h.mu.Unlock()
 		return ret, nil
 	}
@@ -217,6 +226,10 @@ func (h *configHasher) get(cfg *corev1.Service_Spec_Config) (string, error) {
 	ret := hex.EncodeToString(sum[:])
 
 	h.mu.Lock()
+	if h.hashes == nil || len(h.hashes) >= maxConfigHasherEntries {
+		h.hashes = make(map[*corev1.Service_Spec_Config]string)
+	}
+	h.hashes[cfg] = ret
 	h.last = cfg
 	h.hash = ret
 	h.mu.Unlock()

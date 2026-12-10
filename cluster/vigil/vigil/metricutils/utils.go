@@ -60,6 +60,8 @@ type CommonMetrics struct {
 
 	PacketsSent     metric.Int64Counter
 	PacketsReceived metric.Int64Counter
+
+	UpstreamFailovers metric.Int64Counter
 }
 
 var sessionDurationBoundaries = []float64{
@@ -138,6 +140,12 @@ func NewCommonMetrics(ctx context.Context, svc *corev1.Service) (*CommonMetrics,
 
 	ret.PacketsReceived, err = meter.Int64Counter("req.packets_received",
 		metric.WithDescription("Total packets received from downstream"))
+	if err != nil {
+		return nil, err
+	}
+
+	ret.UpstreamFailovers, err = meter.Int64Counter("upstream.failover",
+		metric.WithDescription("Total number of the failed upstream attempts that failed over to another Config"))
 	if err != nil {
 		return nil, err
 	}
@@ -223,6 +231,14 @@ func (m *CommonMetrics) AddConnRejected(stage string,
 	opts = append(opts, metric.WithAttributes(attribute.String("stage", stage)))
 
 	m.ConnRejected.Add(context.Background(), 1, opts...)
+}
+
+func (m *CommonMetrics) AddUpstreamFailover(config, result string) {
+	m.UpstreamFailovers.Add(context.Background(), 1,
+		metric.WithAttributeSet(m.CommonAttributeSet),
+		metric.WithAttributes(
+			attribute.String("config", config),
+			attribute.String("result", result)))
 }
 
 func (m *CommonMetrics) addOpts(

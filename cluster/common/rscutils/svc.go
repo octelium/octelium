@@ -48,5 +48,23 @@ func GetMergedServiceConfig(cfg *corev1.Service_Spec_Config, svc *corev1.Service
 	ret := proto.Clone(parent).(*corev1.Service_Spec_Config)
 	proto.Merge(ret, cfg)
 
+	setNonInheritedFields(ret, cfg)
+
 	return ret
+}
+
+func setNonInheritedFields(ret, cfg *corev1.Service_Spec_Config) {
+	if httpC := ret.GetHttp(); httpC != nil {
+		httpC.Failover = nil
+		if failover := cfg.GetHttp().GetFailover(); failover != nil {
+			httpC.Failover = proto.Clone(failover).(*corev1.Service_Spec_Config_HTTP_Failover)
+		}
+	}
+
+	if llmC := ret.GetLlm(); llmC != nil {
+		llmC.Failover = nil
+		if failover := cfg.GetLlm().GetFailover(); failover != nil {
+			llmC.Failover = proto.Clone(failover).(*corev1.Service_Spec_Config_HTTP_Failover)
+		}
+	}
 }

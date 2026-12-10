@@ -277,6 +277,34 @@ func TestAddConnRejected(t *testing.T) {
 	assert.Equal(t, "HANDSHAKE", stageVal.AsString())
 }
 
+func TestAddUpstreamFailover(t *testing.T) {
+	ctx := context.Background()
+	reader := setTestMeterProvider(t)
+
+	m, err := NewCommonMetrics(ctx, newTestSvc())
+	assert.Nil(t, err)
+
+	m.AddUpstreamFailover("default", "STATUS_CODE")
+
+	var rm metricdata.ResourceMetrics
+	assert.Nil(t, reader.Collect(ctx, &rm))
+
+	dp := findSumDataPoint(t, &rm, "upstream.failover")
+	assert.Equal(t, int64(1), dp.Value)
+
+	val, ok := dp.Attributes.Value("config")
+	assert.True(t, ok)
+	assert.Equal(t, "default", val.AsString())
+
+	val, ok = dp.Attributes.Value("result")
+	assert.True(t, ok)
+	assert.Equal(t, "STATUS_CODE", val.AsString())
+
+	val, ok = dp.Attributes.Value(attribute.Key(GetKey("name")))
+	assert.True(t, ok)
+	assert.Equal(t, "svc1", val.AsString())
+}
+
 func TestBoundedValues(t *testing.T) {
 	b := NewBoundedValues(2)
 

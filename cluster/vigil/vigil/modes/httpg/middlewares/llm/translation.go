@@ -167,6 +167,18 @@ func (m *translation) getPlan(reqCtx *middlewares.RequestContext) (*transPlan, e
 	}, nil
 }
 
+func CanTranslate(reqCtx *middlewares.RequestContext, cfg *corev1.Service_Spec_Config) bool {
+	svcCfg := ucorev1.ToServiceConfig(cfg)
+	if !svcCfg.IsLLMTranslated() {
+		return true
+	}
+
+	toProtocol := svcCfg.GetLLMUpstreamProtocol()
+
+	return getTransCodec(reqCtx.LLM.GetProtocol(), reqCtx.LLM.GetRoute()) != nil &&
+		getTransCodec(toProtocol, getTransRoute(toProtocol, reqCtx.LLM.GetOperation())) != nil
+}
+
 func transEffectiveModel(reqCtx *middlewares.RequestContext) string {
 	if cur := reqCtx.LLMModel; cur != nil && cur.Effective != "" {
 		return cur.Effective
