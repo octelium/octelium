@@ -64,7 +64,9 @@ func (c *Checker) probe(ctx context.Context, spec *targetSpec) error {
 	}
 	defer resp.Body.Close()
 
-	io.Copy(io.Discard, io.LimitReader(resp.Body, maxBodySize))
+	if _, err := io.Copy(io.Discard, io.LimitReader(resp.Body, maxBodySize)); err != nil {
+		return err
+	}
 
 	if !isExpectedStatusCode(spec.healthCheck, resp.StatusCode) {
 		return errors.Errorf("Unexpected health check response status code: %d", resp.StatusCode)
@@ -171,5 +173,10 @@ func getEndpointLogURL(endpoint *corev1.Service_Spec_Config_Upstream_Loadbalance
 		return ""
 	}
 
-	return u.Redacted()
+	ret := &url.URL{
+		Scheme: u.Scheme,
+		Host:   u.Host,
+	}
+
+	return ret.String()
 }

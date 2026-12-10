@@ -76,6 +76,16 @@ func newTstUpstream(t *testing.T, fn func(srv *httptest.Server)) *tstUpstream {
 		case "/large":
 			w.WriteHeader(statusCode)
 			w.Write([]byte(strings.Repeat("a", 1024*1024)))
+		case "/truncated":
+			w.Header().Set("Content-Length", "100")
+			w.WriteHeader(statusCode)
+			w.Write([]byte("a"))
+		case "/stalled":
+			w.Header().Set("Content-Length", "100")
+			w.WriteHeader(statusCode)
+			w.Write([]byte("a"))
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
 		default:
 			w.WriteHeader(statusCode)
 		}
@@ -222,6 +232,26 @@ func TestProbe(t *testing.T) {
 
 		upstream.set(http.StatusInternalServerError)
 		assert.NotNil(t, c.probe(ctx, spec))
+	})
+
+	t.Run("bodyError", func(t *testing.T) {
+		upstream := newTstUpstream(t, nil)
+		c := newTstChecker(t)
+
+		spec := getTstSpec(t, tstService(corev1.Service_Spec_HTTP,
+			tstConfig("", tstHealthCheck("/truncated"), upstream.URL)))
+		assert.NotNil(t, c.probe(ctx, spec))
+
+		healthCheck := tstHealthCheck("/stalled")
+		healthCheck.Timeout = &metav1.Duration{
+			Type: &metav1.Duration_Milliseconds{Milliseconds: 200},
+		}
+		spec = getTstSpec(t, tstService(corev1.Service_Spec_HTTP,
+			tstConfig("", healthCheck, upstream.URL)))
+
+		start := time.Now()
+		assert.NotNil(t, c.probe(ctx, spec))
+		assert.Less(t, time.Since(start), 3*time.Second)
 	})
 
 	t.Run("timeout", func(t *testing.T) {
@@ -585,4 +615,21 @@ func TestCheckerUnhealthyFirstProbe(t *testing.T) {
 		assert.Len(t, upstream.getReqs(), 1)
 		assert.Equal(t, StateUnhealthy, c.GetState("default", tstEndpoint(upstream.URL)))
 	})
+}
+
+func TestGetEndpointLogURL(t *testing.T) {
+	for _, tc := range []struct {
+		url      string
+		expected string
+	}{
+		{url: "http://10.0.0.1:8080", expected: "http://10.0.0.1:8080"},
+		{url: "https://api.example.com/v1/", expected: "https://api.example.com"},
+		{url: "https://user:password@api.example.com:8443/secret-path?api_key=secret-key#secret-fragment",
+			expected: "https://api.example.com:8443"},
+		{url: "https://token@api.example.com", expected: "https://api.example.com"},
+		{url: "http://[::1]:8080/path", expected: "http://[::1]:8080"},
+		{url: "://invalid", expected: ""},
+	} {
+		assert.Equal(t, tc.expected, getEndpointLogURL(tstEndpoint(tc.url)), tc.url)
+	}
 }
