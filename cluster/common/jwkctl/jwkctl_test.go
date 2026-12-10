@@ -17,12 +17,14 @@
 package jwkctl
 
 import (
+	"bytes"
 	"context"
 	"crypto/ecdsa"
 	"crypto/ed25519"
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/sha512"
 	"encoding/base64"
 	"math/big"
 	"strings"
@@ -43,6 +45,7 @@ import (
 	utils_cert "github.com/octelium/octelium/pkg/utils/cert"
 	"github.com/octelium/octelium/pkg/utils/utilrand"
 	"github.com/stretchr/testify/assert"
+	"google.golang.org/protobuf/encoding/protowire"
 )
 
 func newTokenController(t *testing.T) *Controller {
@@ -55,14 +58,13 @@ func newTokenController(t *testing.T) *Controller {
 }
 
 func TestTokenClaimValidation(t *testing.T) {
-	for _, kind := range []string{KindEd25519, KindECDSAP256} {
+	for _, kind := range []string{KindEd25519, KindECDSAP256, KindECDSAP384} {
 		t.Run(kind, func(t *testing.T) {
 			c := newTokenController(t)
 			key, err := c.chooseJWK()
 			assert.Nil(t, err)
-			if kind == KindECDSAP256 {
-				priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-				assert.Nil(t, err)
+			if kind != KindEd25519 {
+				priv := newCacheTestSigner(t, kind)
 				key.kind, key.key, key.publicKey = kind, priv, priv.Public()
 			}
 			subject, err := c.uidToBytes(vutils.UUIDv4())
@@ -76,18 +78,7 @@ func TestTokenClaimValidation(t *testing.T) {
 				ExpiresAt: pbutils.Timestamp(time.Now().Add(time.Hour)),
 			}
 			encode := func(content *authv1.TokenT0_Content) string {
-				data, err := pbutils.Marshal(content)
-				assert.Nil(t, err)
-				var signature []byte
-				if kind == KindEd25519 {
-					signature = ed25519.Sign(key.key.(ed25519.PrivateKey), data)
-				} else {
-					signature, err = signECDSAP256(key.key.(*ecdsa.PrivateKey), data)
-					assert.Nil(t, err)
-				}
-				data, err = pbutils.Marshal(&authv1.TokenT0{Content: content, Signature: signature})
-				assert.Nil(t, err)
-				return base64.RawURLEncoding.EncodeToString(append([]byte{1}, data...))
+				return signCacheTestToken(t, key, content)
 			}
 			valid := encode(content)
 			_, err = c.VerifyAccessToken(valid)
@@ -154,10 +145,38 @@ func TestJWKSecretLifecycle(t *testing.T) {
 	assert.Len(t, c.ctl.keyMap, 1)
 	_, err = getKeyKind(&rsa.PrivateKey{})
 	assert.NotNil(t, err)
-	p384, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
-	assert.Nil(t, err)
-	_, err = getKeyKind(p384)
-	assert.NotNil(t, err)
+	for _, tc := range []struct {
+		curve elliptic.Curve
+		kind  string
+	}{
+		{elliptic.P224(), ""},
+		{elliptic.P256(), KindECDSAP256},
+		{elliptic.P384(), KindECDSAP384},
+		{elliptic.P521(), ""},
+	} {
+		priv, err := ecdsa.GenerateKey(tc.curve, rand.Reader)
+		assert.Nil(t, err)
+		kind, err := getKeyKind(priv)
+		assert.Equal(t, tc.kind, kind)
+		assert.Equal(t, tc.kind == "", err != nil)
+
+		secret := newCacheTestSecret(t, vutils.UUIDv4(), priv, time.Now().Add(time.Hour))
+		if tc.kind == "" {
+			assert.NotNil(t, c.ctl.setKey(secret))
+			_, ok := c.ctl.keyMap[secret.Metadata.Uid]
+			assert.False(t, ok)
+			continue
+		}
+		assert.Nil(t, c.ctl.setKey(secret))
+		k, err := c.chooseJWK()
+		assert.Nil(t, err)
+		assert.Equal(t, secret.Metadata.Uid, k.uid)
+		assert.Equal(t, tc.kind, k.kind)
+		assert.True(t, priv.Equal(k.key))
+		assert.True(t, priv.PublicKey.Equal(k.publicKey))
+		assert.Nil(t, c.ctl.onDeleteSecret(ctx, secret))
+	}
+	assert.Len(t, c.ctl.keyMap, 1)
 }
 
 func TestTokenConcurrentVerification(t *testing.T) {
@@ -182,7 +201,8 @@ func TestTokenConcurrentVerification(t *testing.T) {
 }
 
 func TestTokenCreationErrors(t *testing.T) {
-	for _, scenario := range []string{"Verification", "NoKey", "NoSigner", "InvalidUID", "Expired", "UnsupportedKind", "Ed25519KeyType", "ECDSAKeyType"} {
+	for _, scenario := range []string{"Verification", "NoKey", "NoSigner", "InvalidUID", "Expired", "UnsupportedKind", "Ed25519KeyType", "ECDSAKeyType",
+		"ECDSAP384KeyType", "ECDSAP256Curve", "ECDSAP384Curve"} {
 		t.Run(scenario, func(t *testing.T) {
 			c := newTokenController(t)
 			key, err := c.chooseJWK()
@@ -205,6 +225,12 @@ func TestTokenCreationErrors(t *testing.T) {
 				key.key = &rsa.PrivateKey{}
 			case "ECDSAKeyType":
 				key.kind = KindECDSAP256
+			case "ECDSAP384KeyType":
+				key.kind = KindECDSAP384
+			case "ECDSAP256Curve":
+				key.kind, key.key = KindECDSAP256, newCacheTestSigner(t, KindECDSAP384)
+			case "ECDSAP384Curve":
+				key.kind, key.key = KindECDSAP384, newCacheTestSigner(t, KindECDSAP256)
 			}
 			token, err := c.createToken(content)
 			assert.NotNil(t, err)
@@ -246,7 +272,7 @@ func TestTokenEnvelopeAndKeys(t *testing.T) {
 	assert.NotNil(t, err)
 	key, err := c.chooseJWK()
 	assert.Nil(t, err)
-	for _, kind := range []string{KindEd25519, KindECDSAP256, "unsupported"} {
+	for _, kind := range []string{KindEd25519, KindECDSAP256, KindECDSAP384, "unsupported"} {
 		key.kind, key.publicKey = kind, &rsa.PublicKey{}
 		_, err := c.parseToken(token)
 		assert.NotNil(t, err)
@@ -254,17 +280,28 @@ func TestTokenEnvelopeAndKeys(t *testing.T) {
 }
 
 func TestECDSASignatureRanges(t *testing.T) {
-	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	assert.Nil(t, err)
-	n := priv.Curve.Params().N
-	for _, pair := range [][2]*big.Int{
-		{big.NewInt(0), big.NewInt(1)}, {big.NewInt(1), big.NewInt(0)},
-		{n, big.NewInt(1)}, {big.NewInt(1), n},
+	for _, tc := range []struct {
+		kind   string
+		size   int
+		verify func(*ecdsa.PublicKey, []byte, []byte) bool
+	}{
+		{KindECDSAP256, 32, verifyECDSAP256},
+		{KindECDSAP384, 48, verifyECDSAP384},
 	} {
-		signature := make([]byte, 64)
-		pair[0].FillBytes(signature[:32])
-		pair[1].FillBytes(signature[32:])
-		assert.False(t, verifyECDSAP256(&priv.PublicKey, []byte("content"), signature))
+		t.Run(tc.kind, func(t *testing.T) {
+			priv := newCacheTestSigner(t, tc.kind).(*ecdsa.PrivateKey)
+			assert.Equal(t, tc.size, ecdsaScalarSize(priv.Curve))
+			n := priv.Curve.Params().N
+			for _, pair := range [][2]*big.Int{
+				{big.NewInt(0), big.NewInt(1)}, {big.NewInt(1), big.NewInt(0)},
+				{n, big.NewInt(1)}, {big.NewInt(1), n},
+			} {
+				signature := make([]byte, 2*tc.size)
+				pair[0].FillBytes(signature[:tc.size])
+				pair[1].FillBytes(signature[tc.size:])
+				assert.False(t, tc.verify(&priv.PublicKey, []byte("content"), signature))
+			}
+		})
 	}
 }
 
@@ -715,7 +752,14 @@ func TestRegexTokenT0(t *testing.T) {
 			utilrand.GetRandomString(100),
 			utilrand.GetRandomString(10),
 			utilrand.GetRandomString(1000),
-			utilrand.GetRandomString(250),
+			utilrand.GetRandomString(149),
+			utilrand.GetRandomString(257),
+			utilrand.GetRandomString(258),
+			utilrand.GetRandomString(300),
+			utilrand.GetRandomString(220) + "=",
+			utilrand.GetRandomString(220) + "+",
+			utilrand.GetRandomString(220) + "/",
+			utilrand.GetRandomString(220) + "\n",
 		}
 
 		for _, tkn := range invalids {
@@ -723,7 +767,178 @@ func TestRegexTokenT0(t *testing.T) {
 		}
 	}
 
-	assert.True(t, rgxT0.MatchString(utilrand.GetRandomString(178)))
+	for _, n := range []int{150, 167, 178, 179, 210, 220, 222, 250, 256} {
+		assert.True(t, rgxT0.MatchString(utilrand.GetRandomString(n)), n)
+	}
+	assert.True(t, rgxT0.MatchString(strings.Repeat("-_", 111)))
+}
+
+func TestTokenSize(t *testing.T) {
+	maxExpiresAt := time.Date(9999, time.December, 31, 23, 59, 59, 0, time.UTC)
+	assert.True(t, pbutils.Timestamp(maxExpiresAt).IsValid())
+	assert.False(t, pbutils.Timestamp(maxExpiresAt.Add(time.Second)).IsValid())
+
+	for _, tc := range []struct {
+		kind         string
+		signatureLen int
+		lengths      []int
+	}{
+		{KindEd25519, 64, []int{167, 178, 179}},
+		{KindECDSAP256, 64, []int{167, 178, 179}},
+		{KindECDSAP384, 96, []int{210, 220, 222}},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			c, _ := newCacheTestController(t, tc.kind)
+			uidBytes := func() []byte {
+				ret, err := c.uidToBytes(vutils.UUIDv4())
+				assert.Nil(t, err)
+				return ret
+			}
+
+			var largest string
+			for i, expiresAt := range []time.Time{{}, time.Now().Add(4 * time.Hour), maxExpiresAt} {
+				for _, typ := range []authv1.TokenT0_Content_Type{
+					authv1.TokenT0_Content_ACCESS_TOKEN,
+					authv1.TokenT0_Content_REFRESH_TOKEN,
+					authv1.TokenT0_Content_CREDENTIAL,
+				} {
+					content := &authv1.TokenT0_Content{Type: typ, Subject: uidBytes(), TokenID: uidBytes()}
+					if !expiresAt.IsZero() {
+						content.ExpiresAt = pbutils.Timestamp(expiresAt)
+					}
+
+					tknStr, err := c.createToken(content)
+					assert.Nil(t, err)
+					assert.Len(t, tknStr, tc.lengths[i])
+					assert.True(t, rgxT0.MatchString(tknStr))
+					assert.LessOrEqual(t, len(tknStr), accessTokenCacheMaxKeyLength)
+					assert.True(t, IsCanonicalToken(tknStr))
+
+					tkn, err := c.parseToken(tknStr)
+					if assert.Nil(t, err) {
+						assert.Len(t, tkn.Signature, tc.signatureLen)
+						assert.True(t, pbutils.IsEqual(content, tkn.Content))
+					}
+
+					if typ == authv1.TokenT0_Content_ACCESS_TOKEN {
+						_, err := c.VerifyAccessToken(tknStr)
+						assert.Nil(t, err)
+						assert.NotNil(t, c.accessTokenCache.get(tknStr))
+					}
+
+					if len(tknStr) > len(largest) {
+						largest = tknStr
+					}
+				}
+			}
+			assert.Len(t, largest, tc.lengths[2])
+
+			for range 200 {
+				sess := newSession()
+				sess.Status.Authentication.AccessTokenDuration = &metav1.Duration{
+					Type: &metav1.Duration_Weeks{Weeks: uint32(utilrand.GetRandomRangeMath(4, 2000))},
+				}
+				sess.Status.Authentication.RefreshTokenDuration = &metav1.Duration{
+					Type: &metav1.Duration_Weeks{Weeks: uint32(utilrand.GetRandomRangeMath(4, 2000))},
+				}
+				cred := &corev1.Credential{
+					Metadata: &metav1.Metadata{Uid: vutils.UUIDv4()},
+					Spec: &corev1.Credential_Spec{
+						ExpiresAt: pbutils.Timestamp(time.Now().Add(time.Duration(utilrand.GetRandomRangeMath(1, 20000)) * time.Hour)),
+					},
+					Status: &corev1.Credential_Status{TokenID: vutils.UUIDv4()},
+				}
+
+				accessTkn, err := c.CreateAccessToken(sess)
+				assert.Nil(t, err)
+				refreshTkn, err := c.CreateRefreshToken(sess)
+				assert.Nil(t, err)
+				credTkn, err := c.CreateCredential(cred)
+				assert.Nil(t, err)
+
+				for _, tknStr := range []string{accessTkn, refreshTkn, credTkn} {
+					assert.Len(t, tknStr, tc.lengths[1])
+					assert.True(t, rgxT0.MatchString(tknStr))
+				}
+
+				_, err = c.VerifyAccessToken(accessTkn)
+				assert.Nil(t, err)
+				_, err = c.VerifyRefreshToken(refreshTkn)
+				assert.Nil(t, err)
+				_, err = c.VerifyCredential(credTkn)
+				assert.Nil(t, err)
+			}
+
+			data, err := base64.RawURLEncoding.DecodeString(largest)
+			assert.Nil(t, err)
+			pad := func(n int) string {
+				padding := protowire.AppendBytes(protowire.AppendTag(nil, 15, protowire.BytesType), make([]byte, n-len(data)-2))
+				ret := base64.RawURLEncoding.EncodeToString(append(bytes.Clone(data), padding...))
+				assert.Len(t, ret, base64.RawURLEncoding.EncodedLen(n))
+				return ret
+			}
+
+			for _, bound := range []struct {
+				size   int
+				length int
+				valid  bool
+			}{
+				{len(data) + 2, base64.RawURLEncoding.EncodedLen(len(data) + 2), true},
+				{191, 255, true},
+				{192, 256, true},
+				{193, 258, false},
+				{200, 267, false},
+			} {
+				tknStr := pad(bound.size)
+				assert.Len(t, tknStr, bound.length)
+				assert.False(t, IsCanonicalToken(tknStr))
+
+				tkn, err := c.parseToken(tknStr)
+				if bound.valid {
+					if assert.Nil(t, err) {
+						assert.Len(t, tkn.Signature, tc.signatureLen)
+					}
+				} else {
+					assert.EqualError(t, err, "Invalid token")
+				}
+			}
+
+			{
+				tkn := &authv1.TokenT0{}
+				assert.Nil(t, pbutils.Unmarshal(data[1:], tkn))
+				tkn.Signature = append(tkn.Signature, 0)
+				tknBytes, err := pbutils.Marshal(tkn)
+				assert.Nil(t, err)
+				_, err = c.parseToken(base64.RawURLEncoding.EncodeToString(append([]byte{0x1}, tknBytes...)))
+				assert.EqualError(t, err, "Invalid signature")
+			}
+		})
+	}
+
+	{
+		c, _ := newCacheTestController(t, KindEd25519)
+		key, err := c.chooseJWK()
+		assert.Nil(t, err)
+		priv := newCacheTestSigner(t, KindECDSAP384)
+		keyID, err := c.uidToBytes(key.uid)
+		assert.Nil(t, err)
+		subject, err := c.uidToBytes(vutils.UUIDv4())
+		assert.Nil(t, err)
+		tokenID, err := c.uidToBytes(vutils.UUIDv4())
+		assert.Nil(t, err)
+
+		tknStr := signCacheTestToken(t, &jwtKey{kind: KindECDSAP384, key: priv}, &authv1.TokenT0_Content{
+			Type:      authv1.TokenT0_Content_ACCESS_TOKEN,
+			KeyID:     keyID,
+			Subject:   subject,
+			TokenID:   tokenID,
+			ExpiresAt: pbutils.Timestamp(time.Now().Add(time.Hour).Truncate(time.Second)),
+		})
+		assert.Len(t, tknStr, 220)
+		_, err = c.VerifyAccessToken(tknStr)
+		assert.EqualError(t, err, "Invalid signature")
+		assert.Nil(t, c.accessTokenCache.get(tknStr))
+	}
 }
 
 func TestChooseJWK(t *testing.T) {
@@ -745,6 +960,7 @@ func TestChooseJWK(t *testing.T) {
 	{
 		k1, err := jwkCtl.chooseJWK()
 		assert.Nil(t, err)
+		assert.Equal(t, KindEd25519, k1.kind)
 		time.Sleep(1 * time.Second)
 
 		sec2, err := jwkutils.CreateJWKSecret(ctx, jwkCtl.octeliumC)
@@ -757,6 +973,8 @@ func TestChooseJWK(t *testing.T) {
 		assert.Nil(t, err)
 
 		assert.Equal(t, k2.uid, sec2.Metadata.Uid)
+		assert.Equal(t, KindEd25519, k2.kind)
+		assert.Equal(t, "ed25519", sec2.Metadata.SystemLabels["type"])
 
 		time.Sleep(1 * time.Second)
 
@@ -1050,6 +1268,53 @@ func TestVerificationMode(t *testing.T) {
 		assert.Equal(t, sess.Metadata.Uid, claims.SessionUID)
 		assert.Equal(t, sess.Status.Authentication.TokenID, claims.TokenID)
 	}
+
+	{
+		priv := newCacheTestSigner(t, KindECDSAP384)
+		secret := newCacheTestSecret(t, vutils.UUIDv4(), priv, time.Now().Add(2*time.Hour))
+
+		assert.Nil(t, signCtl.ctl.setKey(secret))
+		assert.Nil(t, verifyCtl.ctl.setKey(secret))
+
+		signCtl.ctl.RLock()
+		signKey := signCtl.ctl.keyMap[secret.Metadata.Uid]
+		signCtl.ctl.RUnlock()
+		assert.Equal(t, KindECDSAP384, signKey.kind)
+		assert.NotNil(t, signKey.key)
+
+		verifyCtl.ctl.RLock()
+		verifyKey := verifyCtl.ctl.keyMap[secret.Metadata.Uid]
+		verifyCtl.ctl.RUnlock()
+		assert.Equal(t, KindECDSAP384, verifyKey.kind)
+		assert.Nil(t, verifyKey.key)
+		assert.True(t, priv.(*ecdsa.PrivateKey).PublicKey.Equal(verifyKey.publicKey))
+
+		for _, create := range []func(*corev1.Session) (string, error){signCtl.CreateAccessToken, signCtl.CreateRefreshToken} {
+			tknStr, err := create(sess)
+			assert.Nil(t, err)
+
+			t0, err := signCtl.parseToken(tknStr)
+			assert.Nil(t, err)
+			assert.Len(t, t0.Signature, 96)
+			kid, err := signCtl.getUID(t0.Content.KeyID)
+			assert.Nil(t, err)
+			assert.Equal(t, secret.Metadata.Uid, kid)
+
+			t1, err := verifyCtl.parseToken(tknStr)
+			assert.Nil(t, err)
+			assert.True(t, pbutils.IsEqual(t0, t1))
+		}
+
+		tknStr, err := signCtl.CreateAccessToken(sess)
+		assert.Nil(t, err)
+		claims, err := verifyCtl.VerifyAccessToken(tknStr)
+		assert.Nil(t, err)
+		assert.Equal(t, sess.Metadata.Uid, claims.SessionUID)
+		assert.Equal(t, sess.Status.Authentication.TokenID, claims.TokenID)
+
+		_, err = verifyCtl.CreateAccessToken(sess)
+		assert.NotNil(t, err)
+	}
 }
 
 func TestECDSAToken(t *testing.T) {
@@ -1070,129 +1335,194 @@ func TestECDSAToken(t *testing.T) {
 		return b
 	}
 
-	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	assert.Nil(t, err)
+	for i, tc := range []struct {
+		kind         string
+		signatureLen int
+	}{
+		{KindECDSAP256, 64},
+		{KindECDSAP384, 96},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			priv := newCacheTestSigner(t, tc.kind)
 
-	uid := vutils.UUIDv4()
+			uid := vutils.UUIDv4()
 
-	jwkCtl.ctl.Lock()
-	jwkCtl.ctl.keyMap[uid] = &jwtKey{
-		kind:      KindECDSAP256,
-		key:       priv,
-		publicKey: &priv.PublicKey,
-		createdAt: time.Now().Add(time.Hour),
-		uid:       uid,
-	}
-	jwkCtl.ctl.Unlock()
+			jwkCtl.ctl.Lock()
+			jwkCtl.ctl.keyMap[uid] = &jwtKey{
+				kind:      tc.kind,
+				key:       priv,
+				publicKey: &priv.(*ecdsa.PrivateKey).PublicKey,
+				createdAt: time.Now().Add(time.Duration(i+1) * time.Hour),
+				uid:       uid,
+			}
+			jwkCtl.ctl.Unlock()
 
-	{
-		k, err := jwkCtl.chooseJWK()
-		assert.Nil(t, err)
-		assert.Equal(t, uid, k.uid)
-		assert.Equal(t, KindECDSAP256, k.kind)
-	}
+			{
+				k, err := jwkCtl.chooseJWK()
+				assert.Nil(t, err)
+				assert.Equal(t, uid, k.uid)
+				assert.Equal(t, tc.kind, k.kind)
+			}
 
-	{
-		content := &authv1.TokenT0_Content{
-			Subject:   uidBytes(vutils.UUIDv4()),
-			TokenID:   uidBytes(vutils.UUIDv4()),
-			Type:      authv1.TokenT0_Content_ACCESS_TOKEN,
-			ExpiresAt: pbutils.Timestamp(time.Now().Add(4 * time.Hour)),
-		}
+			{
+				content := &authv1.TokenT0_Content{
+					Subject:   uidBytes(vutils.UUIDv4()),
+					TokenID:   uidBytes(vutils.UUIDv4()),
+					Type:      authv1.TokenT0_Content_ACCESS_TOKEN,
+					ExpiresAt: pbutils.Timestamp(time.Now().Add(4 * time.Hour)),
+				}
 
-		tknStr, err := jwkCtl.createToken(content)
-		assert.Nil(t, err)
-		assert.Equal(t, 16, len(content.KeyID))
-		assert.True(t, len(tknStr) < 300)
-		assert.True(t, len(tknStr) > 150)
+				tknStr, err := jwkCtl.createToken(content)
+				assert.Nil(t, err)
+				assert.Equal(t, 16, len(content.KeyID))
+				assert.True(t, len(tknStr) < 300)
+				assert.True(t, len(tknStr) > 150)
 
-		kid, err := jwkCtl.getUID(content.KeyID)
-		assert.Nil(t, err)
-		assert.Equal(t, uid, kid)
+				kid, err := jwkCtl.getUID(content.KeyID)
+				assert.Nil(t, err)
+				assert.Equal(t, uid, kid)
 
-		tkn, err := jwkCtl.parseToken(tknStr)
-		assert.Nil(t, err)
-		assert.True(t, pbutils.IsEqual(tkn.Content, content))
-		assert.Equal(t, 64, len(tkn.Signature))
-	}
+				tkn, err := jwkCtl.parseToken(tknStr)
+				assert.Nil(t, err)
+				assert.True(t, pbutils.IsEqual(tkn.Content, content))
+				assert.Equal(t, tc.signatureLen, len(tkn.Signature))
+			}
 
-	{
-		sess := newSession()
+			{
+				sess := newSession()
 
-		tknStr, err := jwkCtl.CreateAccessToken(sess)
-		assert.Nil(t, err)
+				tknStr, err := jwkCtl.CreateAccessToken(sess)
+				assert.Nil(t, err)
 
-		claims, err := jwkCtl.VerifyAccessToken(tknStr)
-		assert.Nil(t, err)
-		assert.Equal(t, sess.Metadata.Uid, claims.SessionUID)
-		assert.Equal(t, sess.Status.Authentication.TokenID, claims.TokenID)
-	}
+				claims, err := jwkCtl.VerifyAccessToken(tknStr)
+				assert.Nil(t, err)
+				assert.Equal(t, sess.Metadata.Uid, claims.SessionUID)
+				assert.Equal(t, sess.Status.Authentication.TokenID, claims.TokenID)
+			}
 
-	{
-		content := &authv1.TokenT0_Content{
-			Subject: uidBytes(vutils.UUIDv4()),
-			TokenID: uidBytes(vutils.UUIDv4()),
-			Type:    authv1.TokenT0_Content_ACCESS_TOKEN,
-		}
+			{
+				content := &authv1.TokenT0_Content{
+					Subject: uidBytes(vutils.UUIDv4()),
+					TokenID: uidBytes(vutils.UUIDv4()),
+					Type:    authv1.TokenT0_Content_ACCESS_TOKEN,
+				}
 
-		tknStr, err := jwkCtl.createToken(content)
-		assert.Nil(t, err)
+				tknStr, err := jwkCtl.createToken(content)
+				assert.Nil(t, err)
 
-		tknBytes, err := base64.RawURLEncoding.DecodeString(tknStr)
-		assert.Nil(t, err)
+				tknBytes, err := base64.RawURLEncoding.DecodeString(tknStr)
+				assert.Nil(t, err)
 
-		tkn := &authv1.TokenT0{}
-		err = pbutils.Unmarshal(tknBytes[1:], tkn)
-		assert.Nil(t, err)
+				tkn := &authv1.TokenT0{}
+				err = pbutils.Unmarshal(tknBytes[1:], tkn)
+				assert.Nil(t, err)
 
-		tkn.Signature = utilrand.GetRandomBytesMust(64)
+				tkn.Signature = utilrand.GetRandomBytesMust(tc.signatureLen)
 
-		tamperedBytes, err := pbutils.Marshal(tkn)
-		assert.Nil(t, err)
+				tamperedBytes, err := pbutils.Marshal(tkn)
+				assert.Nil(t, err)
 
-		finalBytes := make([]byte, len(tamperedBytes)+1)
-		finalBytes[0] = 0x1
-		copy(finalBytes[1:], tamperedBytes)
+				finalBytes := make([]byte, len(tamperedBytes)+1)
+				finalBytes[0] = 0x1
+				copy(finalBytes[1:], tamperedBytes)
 
-		_, err = jwkCtl.parseToken(base64.RawURLEncoding.EncodeToString(finalBytes))
-		assert.NotNil(t, err)
+				_, err = jwkCtl.parseToken(base64.RawURLEncoding.EncodeToString(finalBytes))
+				assert.NotNil(t, err)
+			}
+		})
 	}
 }
 
 func TestECDSASignVerify(t *testing.T) {
-	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	assert.Nil(t, err)
+	for _, tc := range []struct {
+		kind   string
+		size   int
+		sign   func(*ecdsa.PrivateKey, []byte) ([]byte, error)
+		verify func(*ecdsa.PublicKey, []byte, []byte) bool
+	}{
+		{KindECDSAP256, 64, signECDSAP256, verifyECDSAP256},
+		{KindECDSAP384, 96, signECDSAP384, verifyECDSAP384},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			priv := newCacheTestSigner(t, tc.kind).(*ecdsa.PrivateKey)
 
+			content := utilrand.GetRandomBytesMust(128)
+
+			sig, err := tc.sign(priv, content)
+			assert.Nil(t, err)
+			assert.Equal(t, tc.size, len(sig))
+
+			assert.True(t, tc.verify(&priv.PublicKey, content, sig))
+
+			assert.False(t, tc.verify(&priv.PublicKey, utilrand.GetRandomBytesMust(128), sig))
+
+			other := newCacheTestSigner(t, tc.kind).(*ecdsa.PrivateKey)
+			assert.False(t, tc.verify(&other.PublicKey, content, sig))
+
+			assert.False(t, tc.verify(&priv.PublicKey, content, sig[:tc.size-1]))
+			assert.False(t, tc.verify(&priv.PublicKey, content, append(sig, 0x0)))
+			assert.False(t, tc.verify(&priv.PublicKey, content, append([]byte{0x0}, sig...)))
+			assert.False(t, tc.verify(&priv.PublicKey, content, nil))
+
+			assert.False(t, tc.verify(&priv.PublicKey, content, make([]byte, tc.size)))
+
+			for range 32 {
+				sig, err := tc.sign(priv, content)
+				assert.Nil(t, err)
+				assert.Equal(t, tc.size, len(sig))
+				s := new(big.Int).SetBytes(sig[tc.size/2:])
+				assert.True(t, s.Cmp(new(big.Int).Rsh(priv.Curve.Params().N, 1)) <= 0)
+				assert.True(t, tc.verify(&priv.PublicKey, content, sig))
+			}
+
+			{
+				r := new(big.Int).SetBytes(sig[:tc.size/2])
+				s := new(big.Int).SetBytes(sig[tc.size/2:])
+				n := priv.Curve.Params().N
+				highS := new(big.Int).Sub(n, s)
+
+				malleable := make([]byte, tc.size)
+				r.FillBytes(malleable[:tc.size/2])
+				highS.FillBytes(malleable[tc.size/2:])
+
+				assert.True(t, s.Cmp(highS) != 0)
+				assert.False(t, tc.verify(&priv.PublicKey, content, malleable))
+			}
+		})
+	}
+
+	p256 := newCacheTestSigner(t, KindECDSAP256).(*ecdsa.PrivateKey)
+	p384 := newCacheTestSigner(t, KindECDSAP384).(*ecdsa.PrivateKey)
 	content := utilrand.GetRandomBytesMust(128)
 
-	sig, err := signECDSAP256(priv, content)
+	_, err := signECDSAP256(p384, content)
+	assert.NotNil(t, err)
+	_, err = signECDSAP384(p256, content)
+	assert.NotNil(t, err)
+
+	sig256, err := signECDSAP256(p256, content)
 	assert.Nil(t, err)
-	assert.Equal(t, 64, len(sig))
-
-	assert.True(t, verifyECDSAP256(&priv.PublicKey, content, sig))
-
-	assert.False(t, verifyECDSAP256(&priv.PublicKey, utilrand.GetRandomBytesMust(128), sig))
-
-	other, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	sig384, err := signECDSAP384(p384, content)
 	assert.Nil(t, err)
-	assert.False(t, verifyECDSAP256(&other.PublicKey, content, sig))
-
-	assert.False(t, verifyECDSAP256(&priv.PublicKey, content, sig[:63]))
-	assert.False(t, verifyECDSAP256(&priv.PublicKey, content, append(sig, 0x0)))
-
-	assert.False(t, verifyECDSAP256(&priv.PublicKey, content, make([]byte, 64)))
+	assert.False(t, verifyECDSAP384(&p384.PublicKey, content, sig256))
+	assert.False(t, verifyECDSAP256(&p256.PublicKey, content, sig384))
+	assert.False(t, verifyECDSAP384(&p256.PublicKey, content, sig384))
+	assert.False(t, verifyECDSAP256(&p384.PublicKey, content, sig256))
 
 	{
-		r := new(big.Int).SetBytes(sig[:32])
-		s := new(big.Int).SetBytes(sig[32:])
-		n := priv.Curve.Params().N
-		highS := new(big.Int).Sub(n, s)
+		digest := sha512.Sum384(content)
+		r, s, err := ecdsa.Sign(rand.Reader, p256, digest[:])
+		assert.Nil(t, err)
+		n := p256.Curve.Params().N
+		if s.Cmp(new(big.Int).Rsh(n, 1)) > 0 {
+			s = new(big.Int).Sub(n, s)
+		}
+		assert.True(t, ecdsa.Verify(&p256.PublicKey, digest[:], r, s))
 
-		malleable := make([]byte, 64)
-		r.FillBytes(malleable[:32])
-		highS.FillBytes(malleable[32:])
-
-		assert.True(t, s.Cmp(highS) != 0)
-		assert.False(t, verifyECDSAP256(&priv.PublicKey, content, malleable))
+		crossCurve := make([]byte, 96)
+		r.FillBytes(crossCurve[:48])
+		s.FillBytes(crossCurve[48:])
+		assert.False(t, verifyECDSAP384(&p256.PublicKey, content, crossCurve))
+		assert.False(t, verifyECDSA(&p256.PublicKey, elliptic.P384(), digest[:], crossCurve))
 	}
 }

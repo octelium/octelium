@@ -24,6 +24,7 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/sha256"
+	"crypto/sha512"
 	"encoding/base64"
 	"math/big"
 	"regexp"
@@ -49,6 +50,7 @@ import (
 const (
 	KindEd25519   = "ed25519"
 	KindECDSAP256 = "ecdsa-p256"
+	KindECDSAP384 = "ecdsa-p384"
 )
 
 type Controller struct {
@@ -218,10 +220,14 @@ func getKeyKind(signer crypto.Signer) (string, error) {
 	case ed25519.PrivateKey:
 		return KindEd25519, nil
 	case *ecdsa.PrivateKey:
-		if k.Curve != elliptic.P256() {
+		switch k.Curve {
+		case elliptic.P256():
+			return KindECDSAP256, nil
+		case elliptic.P384():
+			return KindECDSAP384, nil
+		default:
 			return "", errors.Errorf("Unsupported ECDSA curve")
 		}
-		return KindECDSAP256, nil
 	default:
 		return "", errors.Errorf("Unsupported key type")
 	}
@@ -229,8 +235,20 @@ func getKeyKind(signer crypto.Signer) (string, error) {
 
 func signECDSAP256(priv *ecdsa.PrivateKey, content []byte) ([]byte, error) {
 	digest := sha256.Sum256(content)
+	return signECDSA(priv, elliptic.P256(), digest[:])
+}
 
-	r, s, err := ecdsa.Sign(rand.Reader, priv, digest[:])
+func signECDSAP384(priv *ecdsa.PrivateKey, content []byte) ([]byte, error) {
+	digest := sha512.Sum384(content)
+	return signECDSA(priv, elliptic.P384(), digest[:])
+}
+
+func signECDSA(priv *ecdsa.PrivateKey, curve elliptic.Curve, digest []byte) ([]byte, error) {
+	if priv.Curve != curve {
+		return nil, errors.Errorf("Invalid ECDSA curve")
+	}
+
+	r, s, err := ecdsa.Sign(rand.Reader, priv, digest)
 	if err != nil {
 		return nil, err
 	}
@@ -241,20 +259,36 @@ func signECDSAP256(priv *ecdsa.PrivateKey, content []byte) ([]byte, error) {
 		s = new(big.Int).Sub(n, s)
 	}
 
-	ret := make([]byte, 64)
-	r.FillBytes(ret[:32])
-	s.FillBytes(ret[32:])
+	size := ecdsaScalarSize(curve)
+	ret := make([]byte, 2*size)
+	r.FillBytes(ret[:size])
+	s.FillBytes(ret[size:])
 
 	return ret, nil
 }
 
 func verifyECDSAP256(pub *ecdsa.PublicKey, content, sig []byte) bool {
-	if len(sig) != 64 {
+	digest := sha256.Sum256(content)
+	return verifyECDSA(pub, elliptic.P256(), digest[:], sig)
+}
+
+func verifyECDSAP384(pub *ecdsa.PublicKey, content, sig []byte) bool {
+	digest := sha512.Sum384(content)
+	return verifyECDSA(pub, elliptic.P384(), digest[:], sig)
+}
+
+func verifyECDSA(pub *ecdsa.PublicKey, curve elliptic.Curve, digest, sig []byte) bool {
+	if pub.Curve != curve {
 		return false
 	}
 
-	r := new(big.Int).SetBytes(sig[:32])
-	s := new(big.Int).SetBytes(sig[32:])
+	size := ecdsaScalarSize(curve)
+	if len(sig) != 2*size {
+		return false
+	}
+
+	r := new(big.Int).SetBytes(sig[:size])
+	s := new(big.Int).SetBytes(sig[size:])
 
 	n := pub.Curve.Params().N
 	if r.Sign() <= 0 || s.Sign() <= 0 || r.Cmp(n) >= 0 || s.Cmp(n) >= 0 {
@@ -266,8 +300,11 @@ func verifyECDSAP256(pub *ecdsa.PublicKey, content, sig []byte) bool {
 		return false
 	}
 
-	digest := sha256.Sum256(content)
-	return ecdsa.Verify(pub, digest[:], r, s)
+	return ecdsa.Verify(pub, digest, r, s)
+}
+
+func ecdsaScalarSize(curve elliptic.Curve) int {
+	return (curve.Params().BitSize + 7) / 8
 }
 
 func (c *Controller) chooseJWK() (*jwtKey, error) {
@@ -361,6 +398,16 @@ func (c *Controller) createToken(content *authv1.TokenT0_Content) (string, error
 			return "", errors.Errorf("Invalid ECDSA signing key")
 		}
 		sig, err := signECDSAP256(priv, contentBytes)
+		if err != nil {
+			return "", err
+		}
+		ret.Signature = sig
+	case KindECDSAP384:
+		priv, ok := key.key.(*ecdsa.PrivateKey)
+		if !ok {
+			return "", errors.Errorf("Invalid ECDSA signing key")
+		}
+		sig, err := signECDSAP384(priv, contentBytes)
 		if err != nil {
 			return "", err
 		}
@@ -469,7 +516,7 @@ func (c *Controller) uidToBytes(uid string) ([]byte, error) {
 	return ret, nil
 }
 
-var rgxT0 = regexp.MustCompile(`^[A-Za-z0-9-_]{150,220}$`)
+var rgxT0 = regexp.MustCompile(`^[A-Za-z0-9-_]{150,256}$`)
 
 func (c *Controller) parseToken(tknStr string) (*authv1.TokenT0, error) {
 	tkn, _, err := c.doParseToken(tknStr)
@@ -553,6 +600,14 @@ func (c *Controller) doParseToken(tknStr string) (*authv1.TokenT0, *jwtKey, erro
 			return nil, nil, errors.Errorf("Invalid ECDSA public key")
 		}
 		if isValid := verifyECDSAP256(pub, contentByte, tkn.Signature); !isValid {
+			return nil, nil, errors.Errorf("Invalid signature")
+		}
+	case KindECDSAP384:
+		pub, ok := key.publicKey.(*ecdsa.PublicKey)
+		if !ok {
+			return nil, nil, errors.Errorf("Invalid ECDSA public key")
+		}
+		if isValid := verifyECDSAP384(pub, contentByte, tkn.Signature); !isValid {
 			return nil, nil, errors.Errorf("Invalid signature")
 		}
 	default:

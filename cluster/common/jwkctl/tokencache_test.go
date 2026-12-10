@@ -49,8 +49,13 @@ import (
 )
 
 func newCacheTestSigner(t testing.TB, kind string) crypto.Signer {
-	if kind == KindECDSAP256 {
+	switch kind {
+	case KindECDSAP256:
 		priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		assert.Nil(t, err)
+		return priv
+	case KindECDSAP384:
+		priv, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
 		assert.Nil(t, err)
 		return priv
 	}
@@ -97,6 +102,9 @@ func signCacheTestToken(t testing.TB, key *jwtKey, content *authv1.TokenT0_Conte
 	switch key.kind {
 	case KindEd25519:
 		signature = ed25519.Sign(key.key.(ed25519.PrivateKey), contentBytes)
+	case KindECDSAP384:
+		signature, err = signECDSAP384(key.key.(*ecdsa.PrivateKey), contentBytes)
+		assert.Nil(t, err)
 	default:
 		signature, err = signECDSAP256(key.key.(*ecdsa.PrivateKey), contentBytes)
 		assert.Nil(t, err)
@@ -301,7 +309,7 @@ func TestAccessTokenCache(t *testing.T) {
 }
 
 func TestVerifyAccessTokenCache(t *testing.T) {
-	for _, kind := range []string{KindEd25519, KindECDSAP256} {
+	for _, kind := range []string{KindEd25519, KindECDSAP256, KindECDSAP384} {
 		t.Run(kind, func(t *testing.T) {
 			c, _ := newCacheTestController(t, kind)
 			key, err := c.chooseJWK()
@@ -416,7 +424,7 @@ func TestVerifyAccessTokenCache(t *testing.T) {
 }
 
 func TestVerifyAccessTokenCacheInvalidTokens(t *testing.T) {
-	for _, kind := range []string{KindEd25519, KindECDSAP256} {
+	for _, kind := range []string{KindEd25519, KindECDSAP256, KindECDSAP384} {
 		t.Run(kind, func(t *testing.T) {
 			c, _ := newCacheTestController(t, kind)
 			key, err := c.chooseJWK()
@@ -460,7 +468,8 @@ func TestVerifyAccessTokenCacheInvalidTokens(t *testing.T) {
 				"", " "+tknStr, tknStr+" ", tknStr+"\n", tknStr+"=", tknStr+"a", tknStr+tknStr,
 				strings.ToUpper(tknStr), strings.ToLower(tknStr),
 				strings.Repeat("a", 139), strings.Repeat("a", 140), strings.Repeat("a", 150),
-				strings.Repeat("a", 220), strings.Repeat("a", 221), strings.Repeat("a", 300),
+				strings.Repeat("a", 220), strings.Repeat("a", 221), strings.Repeat("a", 256),
+				strings.Repeat("a", 257), strings.Repeat("a", 258), strings.Repeat("a", 300),
 				strings.Repeat("a", 301), strings.Repeat("a", 4096), strings.Repeat("é", 100))
 
 			for range 2 {
@@ -481,7 +490,7 @@ func TestVerifyAccessTokenCacheInvalidTokens(t *testing.T) {
 }
 
 func TestVerifyAccessTokenCacheAliases(t *testing.T) {
-	for _, kind := range []string{KindEd25519, KindECDSAP256} {
+	for _, kind := range []string{KindEd25519, KindECDSAP256, KindECDSAP384} {
 		t.Run(kind, func(t *testing.T) {
 			c, secret := newCacheTestController(t, kind)
 			sess := newSession()
@@ -538,7 +547,7 @@ func TestVerifyAccessTokenCacheNonCanonical(t *testing.T) {
 		return append(ret, 0)
 	}
 
-	for _, kind := range []string{KindEd25519, KindECDSAP256} {
+	for _, kind := range []string{KindEd25519, KindECDSAP256, KindECDSAP384} {
 		t.Run(kind, func(t *testing.T) {
 			c, secret := newCacheTestController(t, kind)
 			sess := newSession()
@@ -586,7 +595,7 @@ func TestVerifyAccessTokenCacheNonCanonical(t *testing.T) {
 			for i, variant := range variants {
 				assert.NotEqual(t, tknStr, variant)
 				assert.NotContains(t, variants[:i], variant)
-				assert.LessOrEqual(t, len(variant), 220)
+				assert.LessOrEqual(t, len(variant), 256)
 				variantTkn, err := c.parseToken(variant)
 				if assert.Nil(t, err, variant) {
 					assert.False(t, isCanonicalToken(variant, variantTkn), variant)
@@ -640,7 +649,7 @@ func TestVerifyAccessTokenCacheNonCanonical(t *testing.T) {
 }
 
 func TestIsCanonicalToken(t *testing.T) {
-	for _, kind := range []string{KindEd25519, KindECDSAP256} {
+	for _, kind := range []string{KindEd25519, KindECDSAP256, KindECDSAP384} {
 		t.Run(kind, func(t *testing.T) {
 			c, _ := newCacheTestController(t, kind)
 			tknStr := newCacheTestToken(t, c, newSession())
@@ -668,7 +677,7 @@ func TestIsCanonicalToken(t *testing.T) {
 
 func TestVerifyAccessTokenCacheKeyChanges(t *testing.T) {
 	ctx := context.Background()
-	for _, kind := range []string{KindEd25519, KindECDSAP256} {
+	for _, kind := range []string{KindEd25519, KindECDSAP256, KindECDSAP384} {
 		t.Run(kind, func(t *testing.T) {
 			c, secret := newCacheTestController(t, kind)
 			sess := newSession()
@@ -731,7 +740,7 @@ func TestVerifyAccessTokenCacheKeyChanges(t *testing.T) {
 			assert.Nil(t, c.ctl.onAddSecret(ctx, secret))
 			assertValid(tknStr)
 
-			for _, replacementKind := range []string{KindEd25519, KindECDSAP256} {
+			for _, replacementKind := range []string{KindEd25519, KindECDSAP256, KindECDSAP384} {
 				replacement := newCacheTestSecret(t, secret.Metadata.Uid,
 					newCacheTestSigner(t, replacementKind), secret.Metadata.CreatedAt.AsTime())
 				assert.Nil(t, c.ctl.onUpdateSecret(ctx, replacement, secret))
@@ -751,7 +760,7 @@ func TestVerifyAccessTokenCacheKeyChanges(t *testing.T) {
 }
 
 func TestVerifyAccessTokenCacheStaleKey(t *testing.T) {
-	for _, kind := range []string{KindEd25519, KindECDSAP256} {
+	for _, kind := range []string{KindEd25519, KindECDSAP256, KindECDSAP384} {
 		t.Run(kind, func(t *testing.T) {
 			c, secret := newCacheTestController(t, kind)
 			key, err := c.chooseJWK()
@@ -794,7 +803,7 @@ func TestVerifyAccessTokenCacheStaleKey(t *testing.T) {
 }
 
 func TestVerifyAccessTokenCacheKeyUID(t *testing.T) {
-	for _, kind := range []string{KindEd25519, KindECDSAP256} {
+	for _, kind := range []string{KindEd25519, KindECDSAP256, KindECDSAP384} {
 		t.Run(kind, func(t *testing.T) {
 			c, _ := newCacheTestController(t, kind)
 			key, err := c.chooseJWK()
@@ -831,7 +840,7 @@ func TestVerifyAccessTokenCacheKeyUID(t *testing.T) {
 }
 
 func TestVerifyAccessTokenCacheExpiry(t *testing.T) {
-	for _, kind := range []string{KindEd25519, KindECDSAP256} {
+	for _, kind := range []string{KindEd25519, KindECDSAP256, KindECDSAP384} {
 		t.Run(kind, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				c, _ := newCacheTestController(t, kind)
@@ -896,7 +905,7 @@ func TestVerifyAccessTokenCacheExpiry(t *testing.T) {
 }
 
 func TestVerifyAccessTokenCacheCapacity(t *testing.T) {
-	for _, kind := range []string{KindEd25519, KindECDSAP256} {
+	for _, kind := range []string{KindEd25519, KindECDSAP256, KindECDSAP384} {
 		t.Run(kind, func(t *testing.T) {
 			c, secret := newCacheTestController(t, kind)
 			c.accessTokenCache = newAccessTokenCache(8)
@@ -937,7 +946,7 @@ func TestVerifyAccessTokenCacheCapacity(t *testing.T) {
 
 func TestVerifyAccessTokenCacheConcurrent(t *testing.T) {
 	ctx := context.Background()
-	for _, kind := range []string{KindEd25519, KindECDSAP256} {
+	for _, kind := range []string{KindEd25519, KindECDSAP256, KindECDSAP384} {
 		t.Run(kind, func(t *testing.T) {
 			c, secret := newCacheTestController(t, kind)
 			c.accessTokenCache = newAccessTokenCache(8)
@@ -1049,7 +1058,7 @@ func waitForKeyLockWaiters(deadline time.Time, funcNames ...string) bool {
 }
 
 func TestVerifyAccessTokenCacheKeyLockWait(t *testing.T) {
-	for _, kind := range []string{KindEd25519, KindECDSAP256} {
+	for _, kind := range []string{KindEd25519, KindECDSAP256, KindECDSAP384} {
 		t.Run(kind, func(t *testing.T) {
 			c, secret := newCacheTestController(t, kind)
 			key, err := c.chooseJWK()
@@ -1232,7 +1241,7 @@ func TestAccessTokenCacheSecretWatcher(t *testing.T) {
 }
 
 func BenchmarkVerifyAccessToken(b *testing.B) {
-	for _, kind := range []string{KindEd25519, KindECDSAP256} {
+	for _, kind := range []string{KindEd25519, KindECDSAP256, KindECDSAP384} {
 		c, _ := newCacheTestController(b, kind)
 		tknStr := newCacheTestToken(b, c, newSession())
 		otherTknStr := newCacheTestToken(b, c, newSession())
