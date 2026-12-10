@@ -101,14 +101,13 @@ func (m *middleware) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	reqCtx.Upstream = &corev1.AccessLog_Entry_Common_Upstream{}
 	state := reqCtx.SaveAttemptState()
 	hasRun := false
-	isLLM := ucorev1.ToService(reqCtx.Service).IsLLM()
 
 	for i, cand := range p.candidates {
 		if ctx.Err() != nil {
 			return
 		}
 
-		if !m.isAvailable(reqCtx.Service, cand.cfg) {
+		if !m.isAvailable(reqCtx.Service, cand) {
 			m.addFailedAttempt(reqCtx, cand,
 				corev1.AccessLog_Entry_Common_Upstream_Attempt_UNAVAILABLE, 0)
 			continue
@@ -159,7 +158,7 @@ func (m *middleware) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	}
 
 	reqCtx.Upstream.ConfigName = ""
-	writeUnavailable(w, reqCtx, isLLM)
+	WriteUnavailable(w, reqCtx)
 }
 
 func (m *middleware) getPlan(req *http.Request, reqCtx *middlewares.RequestContext) *plan {
@@ -173,7 +172,7 @@ func (m *middleware) getPlan(req *http.Request, reqCtx *middlewares.RequestConte
 		return nil
 	}
 
-	name := getConfigName(reqCtx)
+	name := reqCtx.GetServiceConfigName()
 	isLLM := ucorev1.ToService(svc).IsLLM()
 
 	ret := &plan{
@@ -227,20 +226,21 @@ func (m *middleware) getConfig(svc *corev1.Service, name string) (*corev1.Servic
 	return vigilutils.GetServiceConfigByName(svc, name)
 }
 
-func (m *middleware) isAvailable(svc *corev1.Service, cfg *corev1.Service_Spec_Config) bool {
-	if cfg.GetHttp().GetResponse().GetDirect() != nil {
+func (m *middleware) isAvailable(svc *corev1.Service, cand *candidate) bool {
+	if cand.cfg.GetHttp().GetResponse().GetDirect() != nil {
 		return true
 	}
 
 	return m.lbManager.IsAvailable(&loadbalancer.GetUpstreamRequest{
-		Service: svc,
-		Config:  cfg,
+		Service:    svc,
+		Config:     cand.cfg,
+		ConfigName: cand.name,
 	})
 }
 
 func (m *middleware) hasAvailableAfter(svc *corev1.Service, p *plan, idx int) bool {
 	for _, cand := range p.candidates[idx+1:] {
-		if m.isAvailable(svc, cand.cfg) {
+		if m.isAvailable(svc, cand) {
 			return true
 		}
 	}
@@ -280,24 +280,6 @@ func getFailover(svc *corev1.Service,
 	}
 
 	return ret
-}
-
-func getConfigName(reqCtx *middlewares.RequestContext) string {
-	authResp := reqCtx.AuthResponse
-	if authResp != nil && authResp.Config != nil {
-		return ""
-	}
-
-	if reqCtx.ServiceConfig == reqCtx.Service.Spec.Config {
-		return "default"
-	}
-
-	switch name := authResp.GetServiceConfigName(); name {
-	case "":
-		return "default"
-	default:
-		return name
-	}
 }
 
 func getStatusCodes(failover *corev1.Service_Spec_Config_HTTP_Failover, isLLM bool) []int32 {
@@ -374,8 +356,8 @@ func finishFailedAttempt(reqCtx *middlewares.RequestContext, mark int,
 	reqCtx.RunOnResponseFrom(mark)
 }
 
-func writeUnavailable(w http.ResponseWriter, reqCtx *middlewares.RequestContext, isLLM bool) {
-	if isLLM {
+func WriteUnavailable(w http.ResponseWriter, reqCtx *middlewares.RequestContext) {
+	if ucorev1.ToService(reqCtx.Service).IsLLM() {
 		llm.WriteError(w, &llm.WriteErrorOpts{
 			Protocol:   reqCtx.LLM.GetProtocol(),
 			HTTPStatus: http.StatusServiceUnavailable,

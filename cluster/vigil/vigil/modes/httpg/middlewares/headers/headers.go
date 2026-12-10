@@ -19,7 +19,6 @@ package headers
 import (
 	"bufio"
 	"context"
-	"encoding/base64"
 	"fmt"
 	"net"
 	"net/http"
@@ -31,6 +30,7 @@ import (
 	"github.com/octelium/octelium/cluster/common/celengine"
 	"github.com/octelium/octelium/cluster/common/k8sutils"
 	"github.com/octelium/octelium/cluster/common/vutils"
+	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/httputils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares/llm"
 	"github.com/octelium/octelium/cluster/vigil/vigil/secretman"
@@ -212,59 +212,10 @@ func (m *middleware) setRequestHeaders(req *http.Request, reqCtx *middlewares.Re
 		}
 	}
 
-	if svcCfg != nil &&
-		ucorev1.ToServiceConfig(svcCfg).GetHTTPAuth() != nil {
-		authS := ucorev1.ToServiceConfig(svcCfg).GetHTTPAuth()
-
-		if authS.GetBearer() != nil &&
-			authS.GetBearer().GetFromSecret() != "" {
-			secret, err := m.secretMan.GetByName(ctx, authS.GetBearer().GetFromSecret())
-			if err == nil {
-				req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", ucorev1.ToSecret(secret).GetValueStr()))
-			} else {
-				zap.L().Warn("Could not get Bearer Secret",
-					zap.String("secretName", authS.GetBearer().GetFromSecret()), zap.Error(err))
-				return err
-			}
-		} else if authS.GetBasic() != nil &&
-			authS.GetBasic().GetPassword() != nil && authS.GetBasic().GetPassword().GetFromSecret() != "" {
-			secret, err := m.secretMan.GetByName(ctx, authS.GetBasic().GetPassword().GetFromSecret())
-			if err == nil {
-				authVal := base64.StdEncoding.EncodeToString(
-					[]byte(fmt.Sprintf("%s:%s",
-						authS.GetBasic().Username, ucorev1.ToSecret(secret).GetValueStr())))
-				req.Header.Set("Authorization", fmt.Sprintf("Basic %s", authVal))
-			} else {
-				zap.L().Warn("Could not get Basic Secret",
-					zap.String("secretName", authS.GetBasic().GetPassword().GetFromSecret()), zap.Error(err))
-				return err
-			}
-		} else if authS.GetCustom() != nil &&
-			authS.GetCustom().GetValue() != nil && authS.GetCustom().GetValue().GetFromSecret() != "" {
-			secret, err := m.secretMan.GetByName(ctx, authS.GetCustom().GetValue().GetFromSecret())
-			if err == nil {
-				req.Header.Set(authS.GetCustom().Header, ucorev1.ToSecret(secret).GetValueStr())
-			} else {
-				zap.L().Warn("Could not get Custom Auth Secret",
-					zap.String("secretName", authS.GetCustom().GetValue().GetFromSecret()), zap.Error(err))
-				return err
-			}
-		} else if authS.GetOauth2ClientCredentials() != nil &&
-			authS.GetOauth2ClientCredentials().GetClientSecret() != nil &&
-			authS.GetOauth2ClientCredentials().GetClientSecret().GetFromSecret() != "" {
-			cc := authS.GetOauth2ClientCredentials()
-			accessToken, err := m.secretMan.GetOAuth2CCToken(ctx, &secretman.GetOAuth2CCTokenReq{
-				ClientID:   cc.ClientID,
-				SecretName: cc.GetClientSecret().GetFromSecret(),
-				TokenURL:   cc.TokenURL,
-				Scopes:     cc.Scopes,
-			})
-			if err == nil {
-				req.Header.Set("Authorization", fmt.Sprintf("Bearer %s", accessToken))
-			} else {
-				zap.L().Warn("Could not get oauth2 client credentials access token", zap.Error(err))
-				return err
-			}
+	if svcCfg != nil {
+		if err := httputils.SetUpstreamAuth(ctx, req, m.secretMan,
+			ucorev1.ToServiceConfig(svcCfg).GetHTTPAuth()); err != nil {
+			return err
 		}
 	}
 

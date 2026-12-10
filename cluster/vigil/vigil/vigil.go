@@ -34,6 +34,7 @@ import (
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes"
 	"github.com/octelium/octelium/cluster/vigil/vigil/octovigilc"
 	"github.com/octelium/octelium/cluster/vigil/vigil/secretman"
+	"github.com/octelium/octelium/cluster/vigil/vigil/upstreamhealth"
 	"github.com/octelium/octelium/cluster/vigil/vigil/vcache"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/pkg/errors"
@@ -62,6 +63,8 @@ type Server struct {
 	secretMan  *secretman.SecretManager
 	lbManager  *loadbalancer.LBManager
 	vCache     *vcache.Cache
+
+	healthChecker *upstreamhealth.Checker
 
 	identityAssertionCtl *identityassertion.Controller
 }
@@ -111,6 +114,22 @@ func NewServer(ctx context.Context, opts *Opts) (*Server, error) {
 
 	ret.lbManager = loadbalancer.NewLbManager(octeliumC, ret.vCache, ret.secretMan)
 
+	cc, err := octeliumC.CoreV1Utils().GetClusterConfig(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	ret.healthChecker, err = upstreamhealth.New(ctx, &upstreamhealth.Opts{
+		Service:   svc,
+		SecretMan: ret.secretMan,
+		Domain:    cc.Status.Domain,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	ret.lbManager.SetEndpointFilter(ret.healthChecker)
+
 	ret.identityAssertionCtl, err = identityassertion.NewController(ctx, octeliumC, nil)
 	if err != nil {
 		return nil, err
@@ -130,6 +149,8 @@ func NewServer(ctx context.Context, opts *Opts) (*Server, error) {
 		if err := ret.secretMan.ApplyService(ctx); err != nil {
 			zap.L().Warn("Could not applyService for secretMan", zap.Error(err))
 		}
+
+		ret.healthChecker.Reconcile(ret.vCache.GetServiceReadOnly())
 
 		if (new.Spec.Mode != old.Spec.Mode) ||
 			(ucorev1.ToService(new).RealPort() != ucorev1.ToService(old).RealPort()) {
@@ -240,6 +261,8 @@ func (s *Server) Run(ctx context.Context) error {
 		return err
 	}
 
+	s.healthChecker.Reconcile(s.vCache.GetServiceReadOnly())
+
 	s.identityAssertionCtl.Run(ctx)
 
 	if err := s.server.Run(ctx); err != nil {
@@ -294,6 +317,8 @@ func Run(ctx context.Context) error {
 	zap.L().Info("Vigil is running", zap.String("svc", svc.Metadata.Name))
 
 	<-ctx.Done()
+
+	s.healthChecker.Close()
 
 	return nil
 }

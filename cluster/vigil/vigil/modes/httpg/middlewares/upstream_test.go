@@ -403,3 +403,55 @@ func TestRequestContextAttemptFields(t *testing.T) {
 			"RequestContext field %s must be classified for failover attempts", name)
 	}
 }
+
+func TestGetServiceConfigName(t *testing.T) {
+	defaultCfg := &corev1.Service_Spec_Config{}
+	svc := &corev1.Service{
+		Spec: &corev1.Service_Spec{
+			Config: defaultCfg,
+		},
+	}
+	namedCfg := &corev1.Service_Spec_Config{Name: "named"}
+
+	assert.Equal(t, "default", (&RequestContext{}).GetServiceConfigName())
+
+	assert.Equal(t, "default", (&RequestContext{
+		Service:       svc,
+		ServiceConfig: defaultCfg,
+		AuthResponse:  &coctovigilv1.AuthenticateAndAuthorizeResponse{ServiceConfigName: "named"},
+	}).GetServiceConfigName())
+
+	assert.Equal(t, "named", (&RequestContext{
+		Service:       svc,
+		ServiceConfig: namedCfg,
+		AuthResponse:  &coctovigilv1.AuthenticateAndAuthorizeResponse{ServiceConfigName: "named"},
+	}).GetServiceConfigName())
+
+	assert.Equal(t, "default", (&RequestContext{
+		Service:       svc,
+		ServiceConfig: namedCfg,
+		AuthResponse:  &coctovigilv1.AuthenticateAndAuthorizeResponse{},
+	}).GetServiceConfigName())
+
+	assert.Equal(t, "", (&RequestContext{
+		Service:       svc,
+		ServiceConfig: namedCfg,
+		AuthResponse: &coctovigilv1.AuthenticateAndAuthorizeResponse{
+			ServiceConfigName: "named",
+			Config:            namedCfg,
+		},
+	}).GetServiceConfigName())
+
+	assert.Equal(t, "backup", (&RequestContext{
+		Service:         svc,
+		ServiceConfig:   defaultCfg,
+		AuthResponse:    &coctovigilv1.AuthenticateAndAuthorizeResponse{Config: namedCfg},
+		UpstreamAttempt: &UpstreamAttempt{ConfigName: "backup"},
+	}).GetServiceConfigName())
+
+	assert.Equal(t, "", (&RequestContext{
+		Service:         svc,
+		ServiceConfig:   defaultCfg,
+		UpstreamAttempt: &UpstreamAttempt{},
+	}).GetServiceConfigName())
+}

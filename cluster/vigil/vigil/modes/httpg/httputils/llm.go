@@ -33,6 +33,11 @@ import (
 )
 
 const (
+	AnthropicVersionHeader  = "Anthropic-Version"
+	AnthropicDefaultVersion = "2023-06-01"
+)
+
+const (
 	maxLLMToolNames = 64
 	maxLLMTools     = 256
 	maxLLMStringLen = 256

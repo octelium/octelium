@@ -28,6 +28,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/asaskevich/govalidator"
 	"github.com/octelium/octelium/apis/main/corev1"
@@ -407,6 +409,10 @@ func (s *Server) validateService(ctx context.Context,
 		}
 	}
 
+	if err := validateHealthCheckTargets(svc); err != nil {
+		return err
+	}
+
 	if svc.Spec.IsPublic && !ucorev1.ToService(svc).IsHTTP() {
 		return serr.InvalidArg("The Service: %s is not an HTTP-based Service to be exposed publicly.", svc.Metadata.Name)
 	}
@@ -514,6 +520,13 @@ func (s *Server) validateServiceConfig(ctx context.Context,
 			if idx := slices.Index(cfgNames, cfg.Parent); idx < 0 {
 				return grpcutils.InvalidArg("Parent config name: %s does not exist", cfg.Parent)
 			}
+		}
+
+		if cfg.Upstream != nil && rscutils.IsServiceHealthCheckInherited(svc, cfg) &&
+			slices.Contains(spec.DynamicConfig.GetConfigs(), cfg) {
+			return grpcutils.InvalidArg(
+				"The Config: %s sets its own upstream while it inherits the healthCheck of its parent. Either set its own healthCheck or disable it",
+				cfgName)
 		}
 
 		cfg = rscutils.GetMergedServiceConfig(cfg, svc)
@@ -1037,6 +1050,10 @@ func (s *Server) validateServiceConfig(ctx context.Context,
 			return err
 		}
 
+		if err := validateHealthCheck(cfg.GetHttp().HealthCheck); err != nil {
+			return err
+		}
+
 	case *corev1.Service_Spec_Config_Kubernetes_:
 		if spec.Mode != corev1.Service_Spec_KUBERNETES {
 			return grpcutils.InvalidArg("KUBERNETES mode must be set for KUBERNETES config to be used")
@@ -1135,6 +1152,10 @@ func (s *Server) validateServiceConfig(ctx context.Context,
 		}
 
 		if err := validateLLMFailoverProtocols(cfg, svc); err != nil {
+			return err
+		}
+
+		if err := validateHealthCheck(cfg.GetLlm().HealthCheck); err != nil {
 			return err
 		}
 
@@ -1497,8 +1518,127 @@ func (s *Server) validateFailover(failover *corev1.Service_Spec_Config_HTTP_Fail
 		}
 	}
 
-	if _, ok := corev1.Service_Spec_Config_HTTP_Failover_AllowNonIdempotent_name[int32(failover.AllowNonIdempotent)]; !ok {
+	if _, ok := corev1.Service_Spec_Config_HTTP_Failover_IdempotencyMode_name[int32(failover.AllowNonIdempotent)]; !ok {
 		return grpcutils.InvalidArg("Invalid failover allowNonIdempotent")
+	}
+
+	return nil
+}
+
+const (
+	maxHealthCheckPathLength   = 1024
+	maxHealthCheckStatusCodes  = 16
+	maxHealthCheckThreshold    = 100
+	maxHealthCheckTargets      = 64
+	minHealthCheckInterval     = 1 * time.Second
+	maxHealthCheckInterval     = 1 * time.Hour
+	minHealthCheckTimeout      = 100 * time.Millisecond
+	maxHealthCheckDurationSecs = int64(maxHealthCheckInterval / time.Second)
+)
+
+func validateHealthCheck(healthCheck *corev1.Service_Spec_Config_HTTP_HealthCheck) error {
+	if healthCheck == nil {
+		return nil
+	}
+
+	switch healthCheck.Type.(type) {
+	case *corev1.Service_Spec_Config_HTTP_HealthCheck_Http:
+		httpC := healthCheck.GetHttp()
+		if err := validateHealthCheckPath(httpC.Path); err != nil {
+			return err
+		}
+
+		if len(httpC.ExpectedStatusCodes) > maxHealthCheckStatusCodes {
+			return grpcutils.InvalidArg("Too many healthCheck expectedStatusCodes")
+		}
+
+		for i, code := range httpC.ExpectedStatusCodes {
+			if code < 100 || code > 599 {
+				return grpcutils.InvalidArg("Invalid healthCheck expectedStatusCode: %d", code)
+			}
+
+			if slices.Contains(httpC.ExpectedStatusCodes[:i], code) {
+				return grpcutils.InvalidArg("Duplicate healthCheck expectedStatusCode: %d", code)
+			}
+		}
+	case nil:
+		if !healthCheck.IsDisabled {
+			return grpcutils.InvalidArg("HealthCheck type must be set")
+		}
+	default:
+		return grpcutils.InvalidArg("Invalid healthCheck type")
+	}
+
+	if d := healthCheck.Interval; d != nil {
+		if umetav1.ToDuration(d).ToSeconds() > maxHealthCheckDurationSecs {
+			return grpcutils.InvalidArg("HealthCheck interval is too long")
+		}
+
+		val := umetav1.ToDuration(d).ToGo()
+		if val < minHealthCheckInterval || val > maxHealthCheckInterval {
+			return grpcutils.InvalidArg("Invalid healthCheck interval")
+		}
+	}
+
+	if d := healthCheck.Timeout; d != nil {
+		if umetav1.ToDuration(d).ToSeconds() > maxHealthCheckDurationSecs {
+			return grpcutils.InvalidArg("HealthCheck timeout is too long")
+		}
+
+		val := umetav1.ToDuration(d).ToGo()
+		if val < minHealthCheckTimeout {
+			return grpcutils.InvalidArg("Invalid healthCheck timeout")
+		}
+
+		if val >= rscutils.GetHealthCheckInterval(healthCheck) {
+			return grpcutils.InvalidArg("HealthCheck timeout must be shorter than its interval")
+		}
+	}
+
+	if healthCheck.SuccessThreshold > maxHealthCheckThreshold {
+		return grpcutils.InvalidArg("Invalid healthCheck successThreshold")
+	}
+
+	if healthCheck.FailureThreshold > maxHealthCheckThreshold {
+		return grpcutils.InvalidArg("Invalid healthCheck failureThreshold")
+	}
+
+	return nil
+}
+
+func validateHealthCheckPath(arg string) error {
+	switch {
+	case arg == "":
+		return grpcutils.InvalidArg("HealthCheck path must be set")
+	case len(arg) > maxHealthCheckPathLength:
+		return grpcutils.InvalidArg("HealthCheck path is too long")
+	case !strings.HasPrefix(arg, "/") || strings.HasPrefix(arg, "//"):
+		return grpcutils.InvalidArg("HealthCheck path must be an absolute path: %s", arg)
+	case !utf8.ValidString(arg) || strings.ContainsFunc(arg, func(r rune) bool {
+		return r == '#' || unicode.IsSpace(r) || unicode.IsControl(r)
+	}):
+		return grpcutils.InvalidArg("Invalid healthCheck path: %s", arg)
+	}
+
+	if _, err := url.ParseRequestURI(arg); err != nil {
+		return grpcutils.InvalidArg("Invalid healthCheck path: %s", arg)
+	}
+
+	return nil
+}
+
+func validateHealthCheckTargets(svc *corev1.Service) error {
+	var fingerprints []string
+
+	for _, target := range rscutils.GetHealthCheckTargets(svc) {
+		if slices.Contains(fingerprints, target.Fingerprint) {
+			continue
+		}
+
+		fingerprints = append(fingerprints, target.Fingerprint)
+		if len(fingerprints) > maxHealthCheckTargets {
+			return grpcutils.InvalidArg("Too many health checked upstream endpoints")
+		}
 	}
 
 	return nil

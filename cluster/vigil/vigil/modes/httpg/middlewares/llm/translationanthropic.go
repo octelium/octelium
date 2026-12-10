@@ -21,14 +21,15 @@ import (
 	"fmt"
 
 	"github.com/octelium/octelium/apis/main/corev1"
+	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/httputils"
 	"github.com/octelium/octelium/pkg/utils/utilrand"
 )
 
 const anthropicMessagesPath = "/v1/messages"
 
 const (
-	anthropicVersionHeader  = "Anthropic-Version"
-	anthropicDefaultVersion = "2023-06-01"
+	anthropicVersionHeader  = httputils.AnthropicVersionHeader
+	anthropicDefaultVersion = httputils.AnthropicDefaultVersion
 )
 
 var anthropicMessagesFields = newTransFields([]string{

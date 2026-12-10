@@ -201,9 +201,14 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	proxy, err := s.getProxy(ctx)
 	if err != nil {
 		zap.L().Warn("Could not getProxy", zap.Error(err))
-		if errors.Is(err, loadbalancer.ErrNoUpstream) {
+		switch {
+		case errors.Is(err, loadbalancer.ErrNoHealthyUpstream):
 			reqCtx.SetUpstreamOutcome(middlewares.UpstreamOutcomeNoUpstream, 0)
-		} else {
+			failover.WriteUnavailable(w, reqCtx)
+			return
+		case errors.Is(err, loadbalancer.ErrNoUpstream):
+			reqCtx.SetUpstreamOutcome(middlewares.UpstreamOutcomeNoUpstream, 0)
+		default:
 			reqCtx.SetUpstreamOutcome(middlewares.UpstreamOutcomeError, 0)
 		}
 		w.WriteHeader(http.StatusBadGateway)
@@ -309,8 +314,9 @@ func (s *Server) getLLMSemanticOpts() *llm.SemanticOpts {
 		Upstream: func(ctx context.Context) (*url.URL, error) {
 			reqCtx := middlewares.GetCtxRequestContext(ctx)
 			upstream, err := s.lbManager.GetUpstreamByConfig(ctx, &loadbalancer.GetUpstreamRequest{
-				Service: reqCtx.Service,
-				Config:  reqCtx.ServiceConfig,
+				Service:    reqCtx.Service,
+				Config:     reqCtx.ServiceConfig,
+				ConfigName: reqCtx.GetServiceConfigName(),
 			})
 			if err != nil {
 				return nil, err

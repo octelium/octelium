@@ -23,12 +23,14 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/miekg/dns"
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
+	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/admin"
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
@@ -309,4 +311,78 @@ func TestDisabledModes(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestServerUpstreamHealthCheck(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	tst, err := tests.Initialize(nil)
+	require.Nil(t, err)
+	t.Cleanup(func() { cancel(); tst.Destroy() })
+
+	var healthStatus atomic.Int32
+	healthStatus.Store(http.StatusServiceUnavailable)
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/health" {
+			w.WriteHeader(int(healthStatus.Load()))
+			return
+		}
+		fmt.Fprint(w, "upstream")
+	}))
+	t.Cleanup(upstream.Close)
+
+	adminSrv := admin.NewServer(&admin.Opts{OcteliumC: tst.C.OcteliumC, IsEmbedded: true})
+	svc, err := adminSrv.CreateService(ctx, &corev1.Service{
+		Metadata: &metav1.Metadata{Name: utilrand.GetRandomStringCanonical(8)},
+		Spec: &corev1.Service_Spec{
+			Mode: corev1.Service_Spec_HTTP, Port: uint32(tests.GetPort()), IsAnonymous: true, IsPublic: true,
+			Config: &corev1.Service_Spec_Config{
+				Upstream: &corev1.Service_Spec_Config_Upstream{Type: &corev1.Service_Spec_Config_Upstream_Url{Url: upstream.URL}},
+				Type: &corev1.Service_Spec_Config_Http{Http: &corev1.Service_Spec_Config_HTTP{
+					HealthCheck: &corev1.Service_Spec_Config_HTTP_HealthCheck{
+						Type: &corev1.Service_Spec_Config_HTTP_HealthCheck_Http{
+							Http: &corev1.Service_Spec_Config_HTTP_HealthCheck_HTTP{Path: "/health"},
+						},
+						Interval: &metav1.Duration{Type: &metav1.Duration_Seconds{Seconds: 1}},
+					},
+				}},
+			},
+		},
+	})
+	require.Nil(t, err)
+	srv, err := NewServer(ctx, &Opts{OcteliumC: tst.C.OcteliumC, Service: svc})
+	require.Nil(t, err)
+	t.Cleanup(func() { cancel(); srv.server.Close(); srv.healthChecker.Close() })
+	require.Nil(t, srv.Run(ctx))
+
+	client := &http.Client{Timeout: time.Second}
+	t.Cleanup(client.CloseIdleConnections)
+	addr := fmt.Sprintf("http://127.0.0.1:%d", ucorev1.ToService(svc).RealPort())
+	waitResponse := func(t *testing.T, status int, body string) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			resp, err := client.Get(addr)
+			if err != nil {
+				return false
+			}
+			defer resp.Body.Close()
+			got, err := io.ReadAll(resp.Body)
+			return err == nil && resp.StatusCode == status && string(got) == body
+		}, 10*time.Second, 20*time.Millisecond, "expected status %d and body %q", status, body)
+	}
+
+	waitResponse(t, http.StatusServiceUnavailable, "")
+
+	healthStatus.Store(http.StatusOK)
+	waitResponse(t, http.StatusOK, "upstream")
+
+	healthStatus.Store(http.StatusServiceUnavailable)
+	waitResponse(t, http.StatusServiceUnavailable, "")
+
+	svc, err = tst.C.OcteliumC.CoreC().GetService(ctx, &rmetav1.GetOptions{Uid: svc.Metadata.Uid})
+	require.Nil(t, err)
+	svc.Spec.Config.GetHttp().HealthCheck.IsDisabled = true
+	_, err = adminSrv.UpdateService(ctx, svc)
+	require.Nil(t, err)
+
+	waitResponse(t, http.StatusOK, "upstream")
 }

@@ -1018,3 +1018,157 @@ func TestGetUpstreamByConfig(t *testing.T) {
 		assert.True(t, lb.IsAvailable(&GetUpstreamRequest{Service: managed, Config: &corev1.Service_Spec_Config{}}))
 	}
 }
+
+type tstEndpointFilter struct {
+	unhealthy map[string][]string
+}
+
+func (f *tstEndpointFilter) IsHealthy(configName string,
+	endpoint *corev1.Service_Spec_Config_Upstream_Loadbalance_Endpoint) bool {
+	for _, u := range f.unhealthy[configName] {
+		if u == endpoint.Url {
+			return false
+		}
+	}
+
+	return true
+}
+
+func TestGetUpstreamByConfigHealth(t *testing.T) {
+	vc, err := vcache.NewCache(t.Context())
+	require.Nil(t, err)
+
+	cfg := &corev1.Service_Spec_Config{
+		Upstream: &corev1.Service_Spec_Config_Upstream{
+			Type: &corev1.Service_Spec_Config_Upstream_Loadbalance_{
+				Loadbalance: &corev1.Service_Spec_Config_Upstream_Loadbalance{
+					Endpoints: []*corev1.Service_Spec_Config_Upstream_Loadbalance_Endpoint{
+						{Url: "https://a.example.com"},
+						{Url: "https://b.example.com"},
+						{Url: "https://c.example.com"},
+					},
+				},
+			},
+		},
+	}
+	svc := &corev1.Service{
+		Metadata: &metav1.Metadata{Uid: "service"},
+		Spec: &corev1.Service_Spec{
+			Mode:   corev1.Service_Spec_HTTP,
+			Config: cfg,
+		},
+		Status: &corev1.Service_Status{},
+	}
+	vc.SetService(svc)
+	lb := NewLbManager(nil, vc, nil)
+
+	getHosts := func(cfgName string) map[string]bool {
+		ret := make(map[string]bool)
+		for range 200 {
+			got, err := lb.GetUpstreamByConfig(t.Context(), &GetUpstreamRequest{
+				Service:    svc,
+				Config:     cfg,
+				ConfigName: cfgName,
+			})
+			require.Nil(t, err)
+			ret[got.Host] = true
+		}
+		return ret
+	}
+
+	all := map[string]bool{"a.example.com": true, "b.example.com": true, "c.example.com": true}
+
+	assert.Equal(t, all, getHosts("default"))
+
+	filter := &tstEndpointFilter{unhealthy: map[string][]string{
+		"default": {"https://a.example.com", "https://c.example.com"},
+	}}
+	lb.SetEndpointFilter(filter)
+
+	assert.Equal(t, map[string]bool{"b.example.com": true}, getHosts("default"))
+	assert.Equal(t, all, getHosts("other"))
+	assert.Equal(t, all, getHosts(""))
+	assert.True(t, lb.IsAvailable(&GetUpstreamRequest{Service: svc, Config: cfg, ConfigName: "default"}))
+
+	filter.unhealthy["default"] = []string{"https://b.example.com"}
+	assert.Equal(t, map[string]bool{"a.example.com": true, "c.example.com": true}, getHosts("default"))
+
+	filter.unhealthy["default"] = []string{"https://a.example.com", "https://b.example.com", "https://c.example.com"}
+
+	_, err = lb.GetUpstreamByConfig(t.Context(), &GetUpstreamRequest{
+		Service:    svc,
+		Config:     cfg,
+		ConfigName: "default",
+	})
+	assert.ErrorIs(t, err, ErrNoHealthyUpstream)
+	assert.NotErrorIs(t, err, ErrNoUpstream)
+	assert.False(t, lb.IsAvailable(&GetUpstreamRequest{Service: svc, Config: cfg, ConfigName: "default"}))
+	assert.True(t, lb.IsAvailable(&GetUpstreamRequest{Service: svc, Config: cfg}))
+	assert.Equal(t, all, getHosts(""))
+
+	_, err = lb.GetUpstreamByConfig(t.Context(), &GetUpstreamRequest{
+		Service:    svc,
+		Config:     &corev1.Service_Spec_Config{},
+		ConfigName: "default",
+	})
+	assert.ErrorIs(t, err, ErrNoUpstream)
+
+	{
+		mixedCfg := &corev1.Service_Spec_Config{
+			Upstream: &corev1.Service_Spec_Config_Upstream{
+				Type: &corev1.Service_Spec_Config_Upstream_Loadbalance_{
+					Loadbalance: &corev1.Service_Spec_Config_Upstream_Loadbalance{
+						Endpoints: []*corev1.Service_Spec_Config_Upstream_Loadbalance_Endpoint{
+							{Url: "https://a.example.com"},
+							{Url: "http://localhost:8080", User: "user"},
+						},
+					},
+				},
+			},
+		}
+		filter.unhealthy["mixed"] = []string{"https://a.example.com"}
+
+		req := &GetUpstreamRequest{Service: svc, Config: mixedCfg, ConfigName: "mixed"}
+		assert.False(t, lb.IsAvailable(req))
+
+		_, err := lb.GetUpstreamByConfig(t.Context(), req)
+		assert.ErrorIs(t, err, ErrNoUpstream)
+
+		sess := newTestSession("session", "user", "service", 8080)
+		lb.SetSession(sess)
+		assert.True(t, lb.IsAvailable(req))
+
+		for range 50 {
+			got, err := lb.GetUpstreamByConfig(t.Context(), req)
+			require.Nil(t, err)
+			assert.True(t, got.IsUser)
+		}
+	}
+}
+
+func TestNewURLUpstream(t *testing.T) {
+	got, err := NewURLUpstream(&corev1.Service_Spec_Config_Upstream_Loadbalance_Endpoint{
+		Url: "https://example.com:8443/base",
+	})
+	require.Nil(t, err)
+	assert.Equal(t, "example.com:8443", got.HostPort)
+	assert.Equal(t, "example.com", got.Host)
+	assert.Equal(t, 8443, got.Port)
+	assert.Equal(t, "example.com", got.SNIHost)
+	assert.Equal(t, "https", got.URL.Scheme)
+	assert.Equal(t, "/base", got.GetPath())
+	assert.False(t, got.IsUser)
+
+	got, err = NewURLUpstream(&corev1.Service_Spec_Config_Upstream_Loadbalance_Endpoint{
+		Url: "http://192.0.2.10",
+	})
+	require.Nil(t, err)
+	assert.Equal(t, "192.0.2.10:80", got.HostPort)
+	assert.Empty(t, got.SNIHost)
+
+	_, err = NewURLUpstream(&corev1.Service_Spec_Config_Upstream_Loadbalance_Endpoint{
+		Url:  "http://localhost:8080",
+		User: "user",
+	})
+	assert.NotNil(t, err)
+}

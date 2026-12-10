@@ -17,23 +17,19 @@
 package httpg
 
 import (
-	"context"
 	"crypto/sha256"
 	"crypto/tls"
 	"encoding/hex"
 	"fmt"
-	"net"
 	"net/http"
 	"net/http/httptrace"
 	"strings"
-	"time"
 
-	"github.com/aws/aws-sdk-go-v2/aws"
-	sigv4 "github.com/aws/aws-sdk-go-v2/aws/signer/v4"
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/cluster/common/celengine"
 	"github.com/octelium/octelium/cluster/common/identityassertion"
 	"github.com/octelium/octelium/cluster/vigil/vigil/loadbalancer"
+	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/httputils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares"
 	"github.com/octelium/octelium/cluster/vigil/vigil/mtls"
 	"github.com/octelium/octelium/cluster/vigil/vigil/secretman"
@@ -41,17 +37,6 @@ import (
 	"github.com/pkg/errors"
 	"golang.org/x/net/http/httpguts"
 	"golang.org/x/net/http2"
-)
-
-const (
-	upstreamIdleConnTimeout     = 90 * time.Second
-	upstreamMaxIdleConns        = 256
-	upstreamMaxIdleConnsPerHost = 32
-	upstreamDialTimeout         = 30 * time.Second
-	upstreamDialKeepAlive       = 30 * time.Second
-	upstreamTLSHandshakeTimeout = 10 * time.Second
-	upstreamReadBufferSize      = 32 * 1024
-	upstreamWriteBufferSize     = 32 * 1024
 )
 
 var errUpstreamCredentials = errors.New("Could not set the upstream credentials")
@@ -146,32 +131,8 @@ func (r *roundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 
 func (r *roundTripper) signSigV4(req *http.Request,
 	cfg *corev1.Service_Spec_Config_HTTP_Auth_Sigv4, body []byte) (*http.Request, error) {
-	ctx := req.Context()
-
-	secret, err := r.secretMan.GetByName(ctx, cfg.GetSecretAccessKey().GetFromSecret())
+	ret, err := httputils.SignSigV4(req, r.secretMan, cfg, body)
 	if err != nil {
-		return nil, fmt.Errorf("%w: %w", errUpstreamCredentials, err)
-	}
-
-	payloadHash := fmt.Sprintf("%x", sha256.Sum256(body))
-
-	ret := req.Clone(ctx)
-	ret.Header.Set("X-Amz-Content-Sha256", payloadHash)
-
-	signer := sigv4.NewSigner(func(o *sigv4.SignerOptions) {
-		o.DisableURIPathEscaping = cfg.Service == "s3"
-	})
-
-	if err := signer.SignHTTP(ctx,
-		aws.Credentials{
-			AccessKeyID:     cfg.AccessKeyID,
-			SecretAccessKey: ucorev1.ToSecret(secret).GetValueStr(),
-		},
-		ret,
-		payloadHash,
-		cfg.Service,
-		cfg.Region,
-		time.Now()); err != nil {
 		return nil, fmt.Errorf("%w: %w", errUpstreamCredentials, err)
 	}
 
@@ -210,15 +171,7 @@ func (r *roundTripper) getRoundTripper(req *http.Request) (http.RoundTripper, er
 			return rt, rt.CloseIdleConnections, nil
 
 		case transportModeHTTP2TLS:
-			rt := newUpstreamTransportHTTP1(tlsCfg)
-			t2, err := http2.ConfigureTransports(rt)
-			if err != nil {
-				return nil, nil, err
-			}
-			t2.IdleConnTimeout = upstreamIdleConnTimeout
-			t2.ReadIdleTimeout = 0
-			t2.PingTimeout = 0
-
+			rt := httputils.NewUpstreamTransportHTTP2TLS(tlsCfg)
 			return rt, rt.CloseIdleConnections, nil
 
 		default:
@@ -253,18 +206,7 @@ func isHTTP2RequestUpstream(req *http.Request,
 }
 
 func isUpstreamH2(svc *corev1.Service, svcCfg *corev1.Service_Spec_Config) bool {
-	s := ucorev1.ToService(svc)
-
-	if s.IsGRPC() {
-		return true
-	}
-
-	switch s.BackendSchemeByConfig(svcCfg) {
-	case "grpc", "h2c":
-		return true
-	default:
-		return false
-	}
+	return httputils.IsUpstreamH2(svc, svcCfg)
 }
 
 func (r *roundTripper) getTransportKey(
@@ -298,73 +240,10 @@ func (r *roundTripper) getTransportKey(
 	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
-func newUpstreamDialer() *net.Dialer {
-	return &net.Dialer{
-		Timeout:   upstreamDialTimeout,
-		KeepAlive: upstreamDialKeepAlive,
-	}
-}
-
 func newUpstreamTransportHTTP1(tlsCfg *tls.Config) *http.Transport {
-
-	dialer := newUpstreamDialer()
-
-	if tlsCfg != nil {
-		tlsCfg = tlsCfg.Clone()
-	}
-
-	return &http.Transport{
-		TLSClientConfig: tlsCfg,
-
-		Proxy: http.ProxyFromEnvironment,
-
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			return dialer.DialContext(ctx, network, addr)
-		},
-
-		IdleConnTimeout:       upstreamIdleConnTimeout,
-		TLSHandshakeTimeout:   upstreamTLSHandshakeTimeout,
-		ExpectContinueTimeout: 1 * time.Second,
-
-		MaxIdleConns:        upstreamMaxIdleConns,
-		MaxIdleConnsPerHost: upstreamMaxIdleConnsPerHost,
-
-		MaxConnsPerHost: 0,
-
-		ResponseHeaderTimeout: 0,
-
-		ReadBufferSize:  upstreamReadBufferSize,
-		WriteBufferSize: upstreamWriteBufferSize,
-	}
+	return httputils.NewUpstreamTransportHTTP1(tlsCfg)
 }
 
 func newUpstreamTransportH2(tlsCfg *tls.Config, isTLS bool) *http2.Transport {
-
-	dialer := newUpstreamDialer()
-
-	if tlsCfg != nil {
-		tlsCfg = tlsCfg.Clone()
-	}
-
-	return &http2.Transport{
-		TLSClientConfig: tlsCfg,
-		AllowHTTP:       !isTLS,
-
-		DialTLSContext: func(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error) {
-			if !isTLS {
-				return dialer.DialContext(ctx, network, addr)
-			}
-
-			return (&tls.Dialer{
-				NetDialer: dialer,
-				Config:    cfg,
-			}).DialContext(ctx, network, addr)
-		},
-
-		IdleConnTimeout: upstreamIdleConnTimeout,
-		ReadIdleTimeout: 0,
-		PingTimeout:     0,
-
-		StrictMaxConcurrentStreams: false,
-	}
+	return httputils.NewUpstreamTransportH2(tlsCfg, isTLS)
 }

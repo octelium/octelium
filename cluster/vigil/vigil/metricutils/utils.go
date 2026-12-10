@@ -241,6 +241,59 @@ func (m *CommonMetrics) AddUpstreamFailover(config, result string) {
 			attribute.String("result", result)))
 }
 
+type UpstreamHealthMetrics struct {
+	HealthChecks       metric.Int64Counter
+	UnhealthyEndpoints metric.Int64ObservableGauge
+	CommonAttributeSet attribute.Set
+
+	registration metric.Registration
+}
+
+func NewUpstreamHealthMetrics(ctx context.Context,
+	svc *corev1.Service, getUnhealthy func() int64) (*UpstreamHealthMetrics, error) {
+	ret := &UpstreamHealthMetrics{
+		CommonAttributeSet: GetServiceAttributes(svc),
+	}
+	var err error
+
+	meter := otelutils.GetMeter()
+
+	ret.HealthChecks, err = meter.Int64Counter("upstream.health_check",
+		metric.WithDescription("Total number of the active health checks of the upstream endpoints"))
+	if err != nil {
+		return nil, err
+	}
+
+	ret.UnhealthyEndpoints, err = meter.Int64ObservableGauge("upstream.unhealthy",
+		metric.WithDescription("Number of the actively health checked upstream endpoints that are unhealthy"))
+	if err != nil {
+		return nil, err
+	}
+
+	ret.registration, err = meter.RegisterCallback(func(ctx context.Context, o metric.Observer) error {
+		o.ObserveInt64(ret.UnhealthyEndpoints, getUnhealthy(),
+			metric.WithAttributeSet(ret.CommonAttributeSet))
+		return nil
+	}, ret.UnhealthyEndpoints)
+	if err != nil {
+		return nil, err
+	}
+
+	return ret, nil
+}
+
+func (m *UpstreamHealthMetrics) AddHealthCheck(config, result string) {
+	m.HealthChecks.Add(context.Background(), 1,
+		metric.WithAttributeSet(m.CommonAttributeSet),
+		metric.WithAttributes(
+			attribute.String("config", config),
+			attribute.String("result", result)))
+}
+
+func (m *UpstreamHealthMetrics) Close() error {
+	return m.registration.Unregister()
+}
+
 func (m *CommonMetrics) addOpts(
 	additionalAttrSets ...metric.MeasurementOption) []metric.AddOption {
 	ret := make([]metric.AddOption, 0, len(additionalAttrSets)+1)

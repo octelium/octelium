@@ -98,6 +98,28 @@ func (a *UpstreamAttempt) GetResponseHeaderTimeout() time.Duration {
 	return a.ResponseHeaderTimeout
 }
 
+func (r *RequestContext) GetServiceConfigName() string {
+	if r.UpstreamAttempt != nil {
+		return r.UpstreamAttempt.ConfigName
+	}
+
+	authResp := r.AuthResponse
+	if authResp != nil && authResp.Config != nil {
+		return ""
+	}
+
+	if r.Service != nil && r.Service.Spec != nil && r.ServiceConfig == r.Service.Spec.Config {
+		return "default"
+	}
+
+	switch name := authResp.GetServiceConfigName(); name {
+	case "":
+		return "default"
+	default:
+		return name
+	}
+}
+
 func (r *RequestContext) ResetUpstreamOutcome() {
 	r.UpstreamOutcome = UpstreamOutcome{}
 }

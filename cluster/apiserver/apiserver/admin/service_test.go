@@ -4550,3 +4550,140 @@ func TestServiceFailoverValidation(t *testing.T) {
 		assert.NotNil(t, s.ValidateServiceConfig(t.Context(), translated, svc, false))
 	}
 }
+
+func TestServiceHealthCheckValidation(t *testing.T) {
+	s := &Server{}
+
+	newSvc := func(mode corev1.Service_Spec_Mode, defaultCfg string, named ...string) *corev1.Service {
+		ret := &corev1.Service{Spec: &corev1.Service_Spec{Mode: mode}}
+		if defaultCfg != "" {
+			ret.Spec.Config = tstServiceConfig(t, defaultCfg)
+		}
+		if len(named) > 0 {
+			ret.Spec.DynamicConfig = &corev1.Service_Spec_DynamicConfig{}
+			for _, itm := range named {
+				ret.Spec.DynamicConfig.Configs = append(ret.Spec.DynamicConfig.Configs,
+					tstServiceConfig(t, itm))
+			}
+		}
+		return ret
+	}
+
+	{
+		svc := newSvc(corev1.Service_Spec_HTTP,
+			`{"upstream":{"url":"https://a.example.com"},"http":{"healthCheck":{"http":{"path":"/health?full=1","expectedStatusCodes":[200,204],"includeAuth":true},"interval":{"seconds":5},"timeout":{"milliseconds":4900},"successThreshold":2,"failureThreshold":100}}}`,
+			`{"name":"inheriting","parent":"default","http":{"enableRequestBuffering":true}}`,
+			`{"name":"own","parent":"default","upstream":{"url":"https://b.example.com"},"http":{"healthCheck":{"http":{"path":"/ready"}}}}`,
+			`{"name":"disabled","parent":"default","upstream":{"url":"https://c.example.com"},"http":{"healthCheck":{"isDisabled":true}}}`,
+			`{"name":"unchecked","upstream":{"url":"https://d.example.com"}}`,
+		)
+		err := s.ValidateServiceConfig(t.Context(), svc.Spec.Config, svc, false)
+		assert.Nil(t, err, "%+v", err)
+		for _, cfg := range svc.Spec.DynamicConfig.Configs {
+			err := s.ValidateServiceConfig(t.Context(), cfg, svc, false)
+			assert.Nil(t, err, "%s: %+v", cfg.Name, err)
+		}
+		assert.Nil(t, validateHealthCheckTargets(svc))
+
+		svc.Spec.DynamicConfig.Configs = append(svc.Spec.DynamicConfig.Configs,
+			tstServiceConfig(t, `{"name":"override","parent":"default","upstream":{"url":"https://e.example.com"}}`))
+		assert.NotNil(t, s.ValidateServiceConfig(t.Context(),
+			svc.Spec.DynamicConfig.Configs[len(svc.Spec.DynamicConfig.Configs)-1], svc, false))
+
+		generated := tstServiceConfig(t, `{"parent":"default","upstream":{"url":"https://f.example.com"}}`)
+		err = s.ValidateServiceConfig(t.Context(), generated, svc, true)
+		assert.Nil(t, err, "%+v", err)
+	}
+
+	{
+		svc := newSvc(corev1.Service_Spec_LLM,
+			`{"upstream":{"url":"https://api.example.com"},"llm":{"healthCheck":{"http":{"path":"/v1/models","includeAuth":true}}}}`,
+			`{"name":"inheriting","parent":"default","llm":{"model":{"value":"backup-model"}}}`,
+			`{"name":"override","parent":"default","upstream":{"url":"https://backup.example.com"}}`,
+		)
+		err := s.ValidateServiceConfig(t.Context(), svc.Spec.Config, svc, false)
+		assert.Nil(t, err, "%+v", err)
+		err = s.ValidateServiceConfig(t.Context(), svc.Spec.DynamicConfig.Configs[0], svc, false)
+		assert.Nil(t, err, "%+v", err)
+		assert.NotNil(t, s.ValidateServiceConfig(t.Context(), svc.Spec.DynamicConfig.Configs[1], svc, false))
+
+		svc.Spec.DynamicConfig.Configs[1].Type = &corev1.Service_Spec_Config_Llm{
+			Llm: &corev1.Service_Spec_Config_LLM{
+				HealthCheck: &corev1.Service_Spec_Config_HTTP_HealthCheck{IsDisabled: true},
+			},
+		}
+		err = s.ValidateServiceConfig(t.Context(), svc.Spec.DynamicConfig.Configs[1], svc, false)
+		assert.Nil(t, err, "%+v", err)
+	}
+
+	for _, value := range []string{
+		`{}`,
+		`{"interval":{"seconds":10}}`,
+		`{"http":{}}`,
+		`{"http":{"path":"health"}}`,
+		`{"http":{"path":"//evil.example.com/health"}}`,
+		`{"http":{"path":"/health#fragment"}}`,
+		`{"http":{"path":"/he alth"}}`,
+		`{"http":{"path":"/health\n"}}`,
+		`{"http":{"path":"/health\u0000"}}`,
+		`{"http":{"path":"/` + strings.Repeat("a", 1024) + `"}}`,
+		`{"http":{"path":"/health","expectedStatusCodes":[99]}}`,
+		`{"http":{"path":"/health","expectedStatusCodes":[600]}}`,
+		`{"http":{"path":"/health","expectedStatusCodes":[200,200]}}`,
+		`{"http":{"path":"/health","expectedStatusCodes":[` + strings.Repeat("200,", 16) + `201]}}`,
+		`{"http":{"path":"/health"},"interval":{"milliseconds":999}}`,
+		`{"http":{"path":"/health"},"interval":{"minutes":61}}`,
+		`{"http":{"path":"/health"},"interval":{"months":4294967295}}`,
+		`{"http":{"path":"/health"},"timeout":{"milliseconds":99}}`,
+		`{"http":{"path":"/health"},"timeout":{"seconds":10}}`,
+		`{"http":{"path":"/health"},"interval":{"seconds":2},"timeout":{"seconds":2}}`,
+		`{"http":{"path":"/health"},"timeout":{"months":4294967295}}`,
+		`{"http":{"path":"/health"},"successThreshold":101}`,
+		`{"http":{"path":"/health"},"failureThreshold":101}`,
+	} {
+		svc := newSvc(corev1.Service_Spec_HTTP,
+			`{"upstream":{"url":"https://a.example.com"},"http":{"healthCheck":`+value+`}}`)
+		assert.NotNil(t, s.ValidateServiceConfig(t.Context(), svc.Spec.Config, svc, false), value)
+	}
+
+	for _, value := range []string{
+		`{"isDisabled":true}`,
+		`{"http":{"path":"/"}}`,
+		`{"http":{"path":"/health/%2F?x=y&z"}}`,
+		`{"http":{"path":"/health"},"interval":{"hours":1},"timeout":{"minutes":59}}`,
+		`{"http":{"path":"/health"},"interval":{"seconds":1}}`,
+		`{"http":{"path":"/health","expectedStatusCodes":[100,599]}}`,
+	} {
+		svc := newSvc(corev1.Service_Spec_HTTP,
+			`{"upstream":{"url":"https://a.example.com"},"http":{"healthCheck":`+value+`}}`)
+		err := s.ValidateServiceConfig(t.Context(), svc.Spec.Config, svc, false)
+		assert.Nil(t, err, "%s: %+v", value, err)
+	}
+
+	{
+		var named []string
+		for i := range 70 {
+			named = append(named, fmt.Sprintf(
+				`{"name":"cfg-%d","parent":"default","upstream":{"url":"https://%d.example.com"},"http":{"healthCheck":{"http":{"path":"/health"}}}}`, i, i))
+		}
+
+		svc := newSvc(corev1.Service_Spec_HTTP,
+			`{"upstream":{"url":"https://a.example.com"},"http":{"healthCheck":{"http":{"path":"/health"}}}}`,
+			named[:63]...)
+		assert.Nil(t, validateHealthCheckTargets(svc))
+
+		svc = newSvc(corev1.Service_Spec_HTTP,
+			`{"upstream":{"url":"https://a.example.com"},"http":{"healthCheck":{"http":{"path":"/health"}}}}`,
+			named[:64]...)
+		assert.NotNil(t, validateHealthCheckTargets(svc))
+
+		var inheriting []string
+		for i := range 500 {
+			inheriting = append(inheriting, fmt.Sprintf(`{"name":"cfg-%d","parent":"default"}`, i))
+		}
+		svc = newSvc(corev1.Service_Spec_HTTP,
+			`{"upstream":{"loadbalance":{"endpoints":[{"url":"https://a.example.com"},{"url":"https://b.example.com"}]}},"http":{"healthCheck":{"http":{"path":"/health"}}}}`,
+			inheriting...)
+		assert.Nil(t, validateHealthCheckTargets(svc))
+	}
+}

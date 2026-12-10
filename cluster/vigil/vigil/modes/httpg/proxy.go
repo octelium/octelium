@@ -128,8 +128,9 @@ func (s *Server) getProxy(ctx context.Context) (http.Handler, error) {
 	}
 
 	upstream, err := s.lbManager.GetUpstreamByConfig(ctx, &loadbalancer.GetUpstreamRequest{
-		Service: svc,
-		Config:  cfg,
+		Service:    svc,
+		Config:     cfg,
+		ConfigName: reqCtx.GetServiceConfigName(),
 	})
 	if err != nil {
 		return nil, err
@@ -150,24 +151,7 @@ func (s *Server) getProxy(ctx context.Context) (http.Handler, error) {
 
 			forwardedScheme := getForwardedScheme(inReq, svc)
 
-			switch upstream.URL.Scheme {
-			case "https", "http":
-				outReq.URL.Scheme = upstream.URL.Scheme
-			case "ws":
-				outReq.URL.Scheme = "http"
-			case "grpc", "h2c":
-				outReq.URL.Scheme = "http"
-			case "wss":
-				outReq.URL.Scheme = "https"
-			default:
-				if cfg != nil &&
-					(cfg.ClientCertificate != nil ||
-						(cfg.Tls != nil && cfg.Tls.ClientCertificate != nil)) {
-					outReq.URL.Scheme = "https"
-				} else {
-					outReq.URL.Scheme = "http"
-				}
-			}
+			outReq.URL.Scheme = httputils.GetUpstreamScheme(upstream.URL.Scheme, cfg)
 
 			if headerCfg != nil && headerCfg.Host != nil {
 				hostCfg := headerCfg.Host

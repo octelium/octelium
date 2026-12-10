@@ -21,7 +21,9 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"slices"
 	"strings"
+	"sync/atomic"
 
 	"github.com/asaskevich/govalidator"
 	"github.com/octelium/octelium/apis/cluster/coctovigilv1"
@@ -47,6 +49,11 @@ type LBManager struct {
 	cache     *cache
 	vCache    *vcache.Cache
 	secretMan *secretman.SecretManager
+	filter    atomic.Pointer[EndpointFilter]
+}
+
+type EndpointFilter interface {
+	IsHealthy(configName string, endpoint *corev1.Service_Spec_Config_Upstream_Loadbalance_Endpoint) bool
 }
 
 func NewLbManager(octeliumC octeliumc.ClientInterface,
@@ -74,6 +81,23 @@ type Upstream struct {
 }
 
 var ErrNoUpstream = errors.Errorf("No upstreams found")
+var ErrNoHealthyUpstream = errors.Errorf("No healthy upstreams found")
+
+func (l *LBManager) SetEndpointFilter(filter EndpointFilter) {
+	l.filter.Store(&filter)
+}
+
+func (l *LBManager) getFilter(cfgName string) EndpointFilter {
+	if cfgName == "" {
+		return nil
+	}
+
+	if ret := l.filter.Load(); ret != nil {
+		return *ret
+	}
+
+	return nil
+}
 
 func (u *Upstream) GetPath() string {
 	if u == nil {
@@ -89,7 +113,7 @@ func (u *Upstream) GetPath() string {
 }
 
 func (l *LBManager) getUpstreamFromSvc(ctx context.Context,
-	svc *corev1.Service, cfg *corev1.Service_Spec_Config) (*Upstream, error) {
+	svc *corev1.Service, cfg *corev1.Service_Spec_Config, cfgName string) (*Upstream, error) {
 
 	var u *corev1.Service_Spec_Config_Upstream_Loadbalance_Endpoint
 	if ucorev1.ToService(svc).IsManagedService() {
@@ -116,10 +140,45 @@ func (l *LBManager) getUpstreamFromSvc(ctx context.Context,
 			return nil, ErrNoUpstream
 		}
 
+		upstrs = l.getHealthyEndpoints(cfgName, upstrs)
+		if len(upstrs) == 0 {
+			return nil, ErrNoHealthyUpstream
+		}
+
 		u = upstrs[utilrand.GetRandomRangeMath(0, len(upstrs)-1)]
 	}
 
 	return l.doGetUpstream(u, svc)
+}
+
+func (l *LBManager) isHealthy(cfgName string,
+	endpoint *corev1.Service_Spec_Config_Upstream_Loadbalance_Endpoint) bool {
+	filter := l.getFilter(cfgName)
+	return filter == nil || filter.IsHealthy(cfgName, endpoint)
+}
+
+func (l *LBManager) getHealthyEndpoints(cfgName string,
+	endpoints []*corev1.Service_Spec_Config_Upstream_Loadbalance_Endpoint) []*corev1.Service_Spec_Config_Upstream_Loadbalance_Endpoint {
+	filter := l.getFilter(cfgName)
+	if filter == nil {
+		return endpoints
+	}
+
+	idx := slices.IndexFunc(endpoints, func(endpoint *corev1.Service_Spec_Config_Upstream_Loadbalance_Endpoint) bool {
+		return !filter.IsHealthy(cfgName, endpoint)
+	})
+	if idx < 0 {
+		return endpoints
+	}
+
+	ret := slices.Clone(endpoints[:idx])
+	for _, endpoint := range endpoints[idx+1:] {
+		if filter.IsHealthy(cfgName, endpoint) {
+			ret = append(ret, endpoint)
+		}
+	}
+
+	return ret
 }
 
 func (l *LBManager) getKubeconfigEndpoint(ctx context.Context,
@@ -152,6 +211,10 @@ func (l *LBManager) doGetUpstream(
 	u *corev1.Service_Spec_Config_Upstream_Loadbalance_Endpoint,
 	svc *corev1.Service) (*Upstream, error) {
 
+	if u.User == "" {
+		return NewURLUpstream(u)
+	}
+
 	murl, err := url.Parse(u.Url)
 	if err != nil {
 		return nil, err
@@ -159,17 +222,6 @@ func (l *LBManager) doGetUpstream(
 	url := &url.URL{
 		Scheme: murl.Scheme,
 		Host:   murl.Host,
-	}
-
-	if u.User == "" {
-		return &Upstream{
-			HostPort: net.JoinHostPort(url.Hostname(), fmt.Sprintf("%d", ucorev1.EndpointRealPort(u))),
-			Host:     url.Hostname(),
-			Port:     ucorev1.EndpointRealPort(u),
-			SNIHost:  getSNIHost(url.Hostname()),
-			URL:      url,
-			Path:     murl.Path,
-		}, nil
 	}
 
 	sess := l.cache.getByUserName(u.User, svc)
@@ -221,18 +273,43 @@ func (l *LBManager) doGetUpstream(
 	return ret, nil
 }
 
+func NewURLUpstream(u *corev1.Service_Spec_Config_Upstream_Loadbalance_Endpoint) (*Upstream, error) {
+	if u.User != "" {
+		return nil, errors.Errorf("The upstream endpoint is served by a User")
+	}
+
+	murl, err := url.Parse(u.Url)
+	if err != nil {
+		return nil, err
+	}
+	url := &url.URL{
+		Scheme: murl.Scheme,
+		Host:   murl.Host,
+	}
+
+	return &Upstream{
+		HostPort: net.JoinHostPort(url.Hostname(), fmt.Sprintf("%d", ucorev1.EndpointRealPort(u))),
+		Host:     url.Hostname(),
+		Port:     ucorev1.EndpointRealPort(u),
+		SNIHost:  getSNIHost(url.Hostname()),
+		URL:      url,
+		Path:     murl.Path,
+	}, nil
+}
+
 func (l *LBManager) GetUpstream(ctx context.Context, authResp *coctovigilv1.AuthenticateAndAuthorizeResponse) (*Upstream, error) {
 
 	if authResp == nil || authResp.RequestContext == nil || authResp.RequestContext.Service == nil {
 		return nil, ErrNoUpstream
 	}
 
-	return l.getUpstreamFromSvc(ctx, authResp.RequestContext.Service, vigilutils.GetServiceConfig(ctx, authResp))
+	return l.getUpstreamFromSvc(ctx, authResp.RequestContext.Service, vigilutils.GetServiceConfig(ctx, authResp), "")
 }
 
 type GetUpstreamRequest struct {
-	Service *corev1.Service
-	Config  *corev1.Service_Spec_Config
+	Service    *corev1.Service
+	Config     *corev1.Service_Spec_Config
+	ConfigName string
 }
 
 func (l *LBManager) GetUpstreamByConfig(ctx context.Context, req *GetUpstreamRequest) (*Upstream, error) {
@@ -240,7 +317,7 @@ func (l *LBManager) GetUpstreamByConfig(ctx context.Context, req *GetUpstreamReq
 		return nil, ErrNoUpstream
 	}
 
-	return l.getUpstreamFromSvc(ctx, req.Service, req.Config)
+	return l.getUpstreamFromSvc(ctx, req.Service, req.Config, req.ConfigName)
 }
 
 func (l *LBManager) IsAvailable(req *GetUpstreamRequest) bool {
@@ -262,7 +339,10 @@ func (l *LBManager) IsAvailable(req *GetUpstreamRequest) bool {
 
 	for _, endpoint := range ucorev1.ToService(svc).GetAllUpstreamEndpointsByConfig(cfg) {
 		if endpoint.User == "" {
-			return true
+			if l.isHealthy(req.ConfigName, endpoint) {
+				return true
+			}
+			continue
 		}
 
 		if _, err := l.doGetUpstream(endpoint, svc); err == nil {

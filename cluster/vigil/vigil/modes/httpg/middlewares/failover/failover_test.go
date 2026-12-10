@@ -337,7 +337,7 @@ func TestGetPlanLLM(t *testing.T) {
 func TestIsReplaySafe(t *testing.T) {
 	for _, tc := range []struct {
 		method    string
-		allow     corev1.Service_Spec_Config_HTTP_Failover_AllowNonIdempotent
+		allow     corev1.Service_Spec_Config_HTTP_Failover_IdempotencyMode
 		isLLM     bool
 		operation corev1.RequestContext_Request_LLM_Route
 		res       bool

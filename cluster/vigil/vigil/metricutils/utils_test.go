@@ -380,3 +380,71 @@ func TestAddUsageRegistersZeroedCounters(t *testing.T) {
 		}
 	}
 }
+
+func findGaugeDataPoints(rm *metricdata.ResourceMetrics, name string) []metricdata.DataPoint[int64] {
+	for _, sm := range rm.ScopeMetrics {
+		for _, m := range sm.Metrics {
+			if m.Name != name {
+				continue
+			}
+			if gauge, ok := m.Data.(metricdata.Gauge[int64]); ok {
+				return gauge.DataPoints
+			}
+		}
+	}
+
+	return nil
+}
+
+func TestUpstreamHealthMetrics(t *testing.T) {
+	ctx := context.Background()
+	reader := setTestMeterProvider(t)
+
+	var unhealthy int64 = 2
+	m, err := NewUpstreamHealthMetrics(ctx, newTestSvc(), func() int64 {
+		return unhealthy
+	})
+	assert.Nil(t, err)
+
+	m.AddHealthCheck("default", "FAILURE")
+	m.AddHealthCheck("default", "FAILURE")
+
+	var rm metricdata.ResourceMetrics
+	assert.Nil(t, reader.Collect(ctx, &rm))
+
+	dp := findSumDataPoint(t, &rm, "upstream.health_check")
+	assert.Equal(t, int64(2), dp.Value)
+
+	val, ok := dp.Attributes.Value("config")
+	assert.True(t, ok)
+	assert.Equal(t, "default", val.AsString())
+
+	val, ok = dp.Attributes.Value("result")
+	assert.True(t, ok)
+	assert.Equal(t, "FAILURE", val.AsString())
+
+	val, ok = dp.Attributes.Value(attribute.Key(GetKey("name")))
+	assert.True(t, ok)
+	assert.Equal(t, "svc1", val.AsString())
+
+	gauge := findGaugeDataPoints(&rm, "upstream.unhealthy")
+	assert.Len(t, gauge, 1)
+	assert.Equal(t, int64(2), gauge[0].Value)
+
+	val, ok = gauge[0].Attributes.Value(attribute.Key(GetKey("name")))
+	assert.True(t, ok)
+	assert.Equal(t, "svc1", val.AsString())
+
+	unhealthy = 0
+	rm = metricdata.ResourceMetrics{}
+	assert.Nil(t, reader.Collect(ctx, &rm))
+	gauge = findGaugeDataPoints(&rm, "upstream.unhealthy")
+	assert.Len(t, gauge, 1)
+	assert.Equal(t, int64(0), gauge[0].Value)
+
+	assert.Nil(t, m.Close())
+
+	rm = metricdata.ResourceMetrics{}
+	assert.Nil(t, reader.Collect(ctx, &rm))
+	assert.Empty(t, findGaugeDataPoints(&rm, "upstream.unhealthy"))
+}
