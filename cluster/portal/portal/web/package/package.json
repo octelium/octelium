@@ -15,7 +15,7 @@
   "dependencies": {
     "@fontsource/jetbrains-mono": "^5.3.0",
     "@fontsource/plus-jakarta-sans": "^5.3.0",
-    "@mantine/core": "~9.8.2",
+    "@mantine/core": "~9.8.3",
     "@mantine/hooks": "~9.8.2",
     "@octelium/apis": "^1.0.13",
     "@protobuf-ts/grpcweb-transport": "^2.11.1",
