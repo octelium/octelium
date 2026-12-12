@@ -1488,6 +1488,12 @@ func TestGetIdentityFingerprint(t *testing.T) {
 		{"NoDevice", func(i *corev1.RequestContext) { i.Device = nil }},
 		{"NoDeviceStatus", func(i *corev1.RequestContext) { i.Device.Status = nil }},
 		{"NoPosture", func(i *corev1.RequestContext) { i.Device.Status.Posture = nil }},
+		{"SessionRisk", func(i *corev1.RequestContext) {
+			i.Session.Status.Risk = &corev1.RiskState{Level: corev1.RiskState_HIGH}
+		}},
+		{"UserRisk", func(i *corev1.RequestContext) {
+			i.User.Status = &corev1.User_Status{Risk: &corev1.RiskState{Level: corev1.RiskState_HIGH}}
+		}},
 		{"ProbeAttempt", func(i *corev1.RequestContext) {
 			i.Device.Status.ProbeAttempt = &corev1.Device_Status_ProbeAttempt{Uid: "attempt"}
 		}},
@@ -2399,4 +2405,69 @@ func TestUnchangedIdentityStillReevaluatesAuthorization(t *testing.T) {
 			assert.Equal(t, first.IdentityFingerprint, restored.IdentityFingerprint)
 		})
 	}
+}
+
+func TestAuthorizationRisk(t *testing.T) {
+	srv, coreC := newAuthorizationService(t)
+	di, err := srv.s.GetDownstreamInfo(t.Context(), "100.64.0.2")
+	assert.Nil(t, err)
+
+	additional := &coctovigilv1.Authorization{InlinePolicies: []*corev1.InlinePolicy{{
+		Name: "deny-risk", Spec: &corev1.Policy_Spec{Rules: []*corev1.Policy_Spec_Rule{{
+			Name: "deny-risk", Effect: corev1.Policy_Spec_Rule_DENY,
+			Condition: &corev1.Condition{Type: &corev1.Condition_Any_{Any: &corev1.Condition_Any{
+				Of: []*corev1.Condition{
+					{Type: &corev1.Condition_Match{Match: `ctx.session.status.risk.level == "HIGH"`}},
+					{Type: &corev1.Condition_Match{Match: `ctx.user.status.risk.level == "CRITICAL"`}},
+				},
+			}}},
+		}}},
+	}}}
+
+	isAuthorized := func() bool {
+		resp, err := srv.s.DoAuthorize(t.Context(), srv.s.getReqCtx(di, nil, coreC.service), additional)
+		assert.Nil(t, err)
+		return resp.IsAuthorized
+	}
+
+	assert.True(t, isAuthorized())
+
+	{
+		sess := pbutils.Clone(di.Session).(*corev1.Session)
+		sess.Status.Risk = &corev1.RiskState{
+			Level:     corev1.RiskState_HIGH,
+			ExpiresAt: timestamppb.New(time.Now().Add(time.Hour)),
+		}
+		assert.Nil(t, srv.s.cache.SetSession(sess))
+		di, err = srv.s.GetDownstreamInfo(t.Context(), "100.64.0.2")
+		assert.Nil(t, err)
+		assert.True(t, di.Session == sess)
+	}
+	assert.False(t, isAuthorized())
+
+	di.Session.Status.Risk.ExpiresAt = timestamppb.New(time.Now().Add(-time.Second))
+	assert.True(t, isAuthorized())
+
+	{
+		usr := pbutils.Clone(di.User).(*corev1.User)
+		usr.Status.Risk = &corev1.RiskState{
+			Level:     corev1.RiskState_CRITICAL,
+			ExpiresAt: timestamppb.New(time.Now().Add(time.Hour)),
+		}
+		assert.Nil(t, srv.s.cache.SetUser(usr))
+		di, err = srv.s.GetDownstreamInfo(t.Context(), "100.64.0.2")
+		assert.Nil(t, err)
+		assert.True(t, di.User == usr)
+	}
+	assert.False(t, isAuthorized())
+
+	di.User.Status.Risk.ExpiresAt = nil
+	assert.True(t, isAuthorized())
+
+	resp, err := srv.GetDownstreamFromSessionUID(t.Context(), &coctovigilv1.GetDownstreamFromSessionUIDRequest{
+		SessionUID: di.Session.Metadata.Uid,
+	})
+	assert.Nil(t, err)
+	assert.Nil(t, resp.Session.Status.Risk)
+	assert.Nil(t, resp.User.Status.Risk)
 }

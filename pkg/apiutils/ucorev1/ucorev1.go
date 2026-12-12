@@ -1368,3 +1368,33 @@ func (d *Device) IsPostureUsable(now time.Time) bool {
 
 	return now.Before(d.Status.Posture.ExpiresAt.AsTime())
 }
+
+func IsRiskUsable(risk *corev1.RiskState, now time.Time) bool {
+	if risk == nil || risk.Level == corev1.RiskState_LEVEL_UNSET || !risk.ExpiresAt.IsValid() {
+		return false
+	}
+
+	return now.Before(risk.ExpiresAt.AsTime())
+}
+
+func GetEffectiveUser(usr *corev1.User, now time.Time) *corev1.User {
+	if usr.GetStatus().GetRisk() == nil || IsRiskUsable(usr.Status.Risk, now) {
+		return usr
+	}
+
+	ret := proto.Clone(usr).(*corev1.User)
+	ret.Status.Risk = nil
+
+	return ret
+}
+
+func GetEffectiveSession(sess *corev1.Session, now time.Time) *corev1.Session {
+	if sess.GetStatus().GetRisk() == nil || IsRiskUsable(sess.Status.Risk, now) {
+		return sess
+	}
+
+	ret := proto.Clone(sess).(*corev1.Session)
+	ret.Status.Risk = nil
+
+	return ret
+}

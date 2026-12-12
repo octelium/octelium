@@ -220,11 +220,12 @@ func (s *Server) getReqCtx(di *acache.DownstreamInfo, req *corev1.RequestContext
 			Request: req,
 		}
 	} else {
+		now := time.Now()
 		reqCtx = &corev1.RequestContext{
-			User:    di.User,
-			Device:  getEffectiveDevice(di.Device, di.Session, time.Now()),
+			User:    ucorev1.GetEffectiveUser(di.User, now),
+			Device:  getEffectiveDevice(di.Device, di.Session, now),
 			Service: svc,
-			Session: di.Session,
+			Session: ucorev1.GetEffectiveSession(di.Session, now),
 			Groups:  di.Groups,
 			Request: req,
 		}

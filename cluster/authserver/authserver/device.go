@@ -714,7 +714,7 @@ func (s *server) getIssuableProbes(ctx context.Context,
 
 	inputMap := map[string]any{
 		"ctx": map[string]any{
-			"user":   pbutils.MustConvertToMap(usr),
+			"user":   pbutils.MustConvertToMap(ucorev1.GetEffectiveUser(usr, time.Now())),
 			"device": pbutils.MustConvertToMap(dev),
 		},
 	}

@@ -35,6 +35,7 @@ import (
 	"github.com/octelium/octelium/cluster/common/apivalidation"
 	"github.com/octelium/octelium/cluster/common/authevents"
 	"github.com/octelium/octelium/cluster/common/grpcutils"
+	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/octelium/octelium/pkg/grpcerr"
@@ -243,11 +244,12 @@ func (s *server) doPostAuthenticatorAuthenticationRules(ctx context.Context,
 		return nil
 	}
 
+	now := time.Now()
 	inputMap := map[string]any{
 		"ctx": map[string]any{
 			"authenticator": pbutils.MustConvertToMap(authn),
-			"user":          pbutils.MustConvertToMap(usr),
-			"session":       pbutils.MustConvertToMap(sess),
+			"user":          pbutils.MustConvertToMap(ucorev1.GetEffectiveUser(usr, now)),
+			"session":       pbutils.MustConvertToMap(ucorev1.GetEffectiveSession(sess, now)),
 			"info":          pbutils.MustConvertToMap(authInfo),
 		},
 	}

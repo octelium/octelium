@@ -986,7 +986,7 @@ func (s *server) doPostAuthenticationRules(ctx context.Context,
 	}
 	inputMap := map[string]any{
 		"ctx": map[string]any{
-			"user":               pbutils.MustConvertToMap(usr),
+			"user":               pbutils.MustConvertToMap(ucorev1.GetEffectiveUser(usr, time.Now())),
 			"identityProvider":   pbutils.MustConvertToMap(idp),
 			"authenticationInfo": pbutils.MustConvertToMap(authInfo),
 		},
@@ -1080,11 +1080,12 @@ func (s *server) doAuthenticatorEnforcementRule(ctx context.Context,
 	authnList *corev1.AuthenticatorList) (corev1.ClusterConfig_Spec_Authenticator_EnforcementRule_Effect,
 	error) {
 
+	now := time.Now()
 	inputMap := map[string]any{
 		"ctx": map[string]any{
-			"user":              pbutils.MustConvertToMap(usr),
+			"user":              pbutils.MustConvertToMap(ucorev1.GetEffectiveUser(usr, now)),
 			"identityProvider":  pbutils.MustConvertToMap(idp),
-			"session":           pbutils.MustConvertToMap(sess),
+			"session":           pbutils.MustConvertToMap(ucorev1.GetEffectiveSession(sess, now)),
 			"authenticatorList": pbutils.MustConvertToMap(authnList),
 		},
 	}

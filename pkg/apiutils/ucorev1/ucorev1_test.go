@@ -484,3 +484,75 @@ func TestDevicePostureStoredBeforeRedesign(t *testing.T) {
 	assert.Equal(t, corev1.Device_Status_Posture_PASS, ret.Status.Posture.DiskEncryption)
 	assert.Equal(t, corev1.Device_Status_Posture_SIGNAL_STATE_UNKNOWN, ret.Status.Posture.OsIntegrity)
 }
+
+func TestIsRiskUsable(t *testing.T) {
+	now := time.Now()
+
+	assert.False(t, IsRiskUsable(nil, now))
+	assert.False(t, IsRiskUsable(&corev1.RiskState{
+		ExpiresAt: timestamppb.New(now.Add(time.Hour)),
+	}, now))
+	assert.False(t, IsRiskUsable(&corev1.RiskState{
+		Level: corev1.RiskState_HIGH,
+	}, now))
+	assert.False(t, IsRiskUsable(&corev1.RiskState{
+		Level:     corev1.RiskState_HIGH,
+		ExpiresAt: timestamppb.New(now),
+	}, now))
+	assert.False(t, IsRiskUsable(&corev1.RiskState{
+		Level:     corev1.RiskState_HIGH,
+		ExpiresAt: &timestamppb.Timestamp{Nanos: -1},
+	}, now))
+	assert.True(t, IsRiskUsable(&corev1.RiskState{
+		Level:     corev1.RiskState_HIGH,
+		ExpiresAt: timestamppb.New(now.Add(time.Second)),
+	}, now))
+}
+
+func TestGetEffectiveUserAndSession(t *testing.T) {
+	now := time.Now()
+
+	assert.Nil(t, GetEffectiveUser(nil, now))
+	assert.Nil(t, GetEffectiveSession(nil, now))
+
+	{
+		usr := &corev1.User{Status: &corev1.User_Status{}}
+		assert.True(t, GetEffectiveUser(usr, now) == usr)
+	}
+
+	{
+		usr := &corev1.User{
+			Status: &corev1.User_Status{
+				Risk: &corev1.RiskState{
+					Level:     corev1.RiskState_HIGH,
+					ExpiresAt: timestamppb.New(now.Add(time.Minute)),
+				},
+			},
+		}
+		assert.True(t, GetEffectiveUser(usr, now) == usr)
+
+		ret := GetEffectiveUser(usr, now.Add(time.Minute))
+		assert.False(t, ret == usr)
+		assert.Nil(t, ret.Status.Risk)
+		assert.NotNil(t, usr.Status.Risk)
+	}
+
+	{
+		sess := &corev1.Session{
+			Status: &corev1.Session_Status{
+				IsLocked: true,
+				Risk: &corev1.RiskState{
+					Level:     corev1.RiskState_MEDIUM,
+					ExpiresAt: timestamppb.New(now.Add(time.Minute)),
+				},
+			},
+		}
+		assert.True(t, GetEffectiveSession(sess, now) == sess)
+
+		ret := GetEffectiveSession(sess, now.Add(time.Hour))
+		assert.False(t, ret == sess)
+		assert.Nil(t, ret.Status.Risk)
+		assert.True(t, ret.Status.IsLocked)
+		assert.NotNil(t, sess.Status.Risk)
+	}
+}

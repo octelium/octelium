@@ -31,6 +31,7 @@ import (
 	"github.com/octelium/octelium/cluster/common/celengine"
 	"github.com/octelium/octelium/cluster/common/grpcutils"
 	"github.com/octelium/octelium/cluster/octovigil/octovigil/acache"
+	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/octelium/octelium/pkg/common/pbutils"
 )
 
@@ -117,7 +118,7 @@ func (s *internalService) AuthenticateAndAuthorize(
 	return resp, nil
 }
 
-const identityFingerprintVersion = 1
+const identityFingerprintVersion = 2
 
 func getIdentityFingerprint(reqCtx *corev1.RequestContext) []byte {
 	if reqCtx.GetSession() == nil {
@@ -130,11 +131,15 @@ func getIdentityFingerprint(reqCtx *corev1.RequestContext) []byte {
 	if ret, ok = appendIdentityMetadata(ret, reqCtx.Session.Metadata); !ok {
 		return nil
 	}
+	ret = append(ret, getIdentityFingerprintBool(reqCtx.Session.GetStatus().GetRisk() != nil))
 
 	if reqCtx.User == nil {
 		ret = append(ret, 0)
-	} else if ret, ok = appendIdentityMetadata(ret, reqCtx.User.Metadata); !ok {
-		return nil
+	} else {
+		if ret, ok = appendIdentityMetadata(ret, reqCtx.User.Metadata); !ok {
+			return nil
+		}
+		ret = append(ret, getIdentityFingerprintBool(reqCtx.User.GetStatus().GetRisk() != nil))
 	}
 
 	ret = binary.AppendUvarint(ret, uint64(len(reqCtx.Groups)))
@@ -212,11 +217,12 @@ func (s *internalService) GetDownstreamFromSessionUID(
 		zap.L().Debug("GetDownstreamFromSessionUID request done",
 			zap.Float32("time", float32(time.Since(startedAt).Nanoseconds())/1000000))
 	*/
+	now := time.Now()
 	return &coctovigilv1.GetDownstreamFromSessionUIDResponse{
-		Session: di.Session,
-		User:    di.User,
+		Session: ucorev1.GetEffectiveSession(di.Session, now),
+		User:    ucorev1.GetEffectiveUser(di.User, now),
 		Groups:  di.Groups,
-		Device:  getEffectiveDevice(di.Device, di.Session, time.Now()),
+		Device:  getEffectiveDevice(di.Device, di.Session, now),
 	}, nil
 }
 
