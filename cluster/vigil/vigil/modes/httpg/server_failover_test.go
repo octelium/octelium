@@ -343,9 +343,9 @@ func TestServerFailoverHTTP(t *testing.T) {
 		assertDelta(before, 1, 1)
 	})
 
-	t.Run("allow non idempotent", func(t *testing.T) {
+	t.Run("non-idempotent replay enabled", func(t *testing.T) {
 		setFailover(func(cfg *corev1.Service_Spec_Config) {
-			cfg.GetHttp().Failover.AllowNonIdempotent = corev1.Service_Spec_Config_HTTP_Failover_ENABLED
+			cfg.GetHttp().Failover.NonIdempotentReplayMode = corev1.Service_Spec_Config_HTTP_Failover_ENABLED
 			cfg.GetHttp().Failover.StatusCodes = []int32{http.StatusTooManyRequests}
 		})
 		defer setFailover(nil)

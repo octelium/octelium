@@ -1518,8 +1518,8 @@ func (s *Server) validateFailover(failover *corev1.Service_Spec_Config_HTTP_Fail
 		}
 	}
 
-	if _, ok := corev1.Service_Spec_Config_HTTP_Failover_IdempotencyMode_name[int32(failover.AllowNonIdempotent)]; !ok {
-		return grpcutils.InvalidArg("Invalid failover allowNonIdempotent")
+	if _, ok := corev1.Service_Spec_Config_HTTP_Failover_NonIdempotentReplayMode_name[int32(failover.NonIdempotentReplayMode)]; !ok {
+		return grpcutils.InvalidArg("Invalid failover nonIdempotentReplayMode")
 	}
 
 	return nil

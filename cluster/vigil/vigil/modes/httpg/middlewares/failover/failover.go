@@ -301,7 +301,7 @@ func isReplaySafe(req *http.Request, reqCtx *middlewares.RequestContext,
 		return true
 	}
 
-	switch failover.AllowNonIdempotent {
+	switch failover.NonIdempotentReplayMode {
 	case corev1.Service_Spec_Config_HTTP_Failover_ENABLED:
 		return true
 	case corev1.Service_Spec_Config_HTTP_Failover_DISABLED:

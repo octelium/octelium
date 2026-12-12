@@ -171,7 +171,7 @@ func TestGetPlan(t *testing.T) {
 	svc := tstService(t, corev1.Service_Spec_HTTP,
 		`{"upstream":{"url":"https://a.example.com"},"http":{"failover":{"configs":["backup","missing","backup","default","other"]}}}`,
 		`{"name":"backup","parent":"default","upstream":{"url":"https://b.example.com"}}`,
-		`{"name":"other","upstream":{"url":"https://c.example.com"},"http":{"failover":{"configs":["backup"],"statusCodes":[429],"responseHeaderTimeout":{"milliseconds":250},"allowNonIdempotent":"ENABLED"}}}`,
+		`{"name":"other","upstream":{"url":"https://c.example.com"},"http":{"failover":{"configs":["backup"],"statusCodes":[429],"responseHeaderTimeout":{"milliseconds":250},"nonIdempotentReplayMode":"ENABLED"}}}`,
 		`{"name":"disabled","upstream":{"url":"https://d.example.com"},"http":{"failover":{"configs":["backup"],"isDisabled":true}}}`,
 		`{"name":"none","upstream":{"url":"https://e.example.com"}}`,
 	)
@@ -300,6 +300,11 @@ func TestGetPlanLLM(t *testing.T) {
 		assert.Equal(t, []string{"default", "same", "translated", "explicit"}, getNames(p))
 		assert.Equal(t, defaultLLMStatusCodes, p.statusCodes)
 		assert.True(t, p.isReplaySafe)
+
+		reqCtx.ServiceConfig = tstConfig(t, `{"llm":{"failover":{"configs":["same"],"nonIdempotentReplayMode":"DISABLED"}}}`)
+		p = m.getPlan(req, reqCtx)
+		require.NotNil(t, p)
+		assert.False(t, p.isReplaySafe)
 	}
 
 	{
@@ -336,11 +341,11 @@ func TestGetPlanLLM(t *testing.T) {
 
 func TestIsReplaySafe(t *testing.T) {
 	for _, tc := range []struct {
-		method    string
-		allow     corev1.Service_Spec_Config_HTTP_Failover_IdempotencyMode
-		isLLM     bool
-		operation corev1.RequestContext_Request_LLM_Route
-		res       bool
+		method     string
+		replayMode corev1.Service_Spec_Config_HTTP_Failover_NonIdempotentReplayMode
+		isLLM      bool
+		operation  corev1.RequestContext_Request_LLM_Route
+		res        bool
 	}{
 		{method: http.MethodGet, res: true},
 		{method: http.MethodHead, res: true},
@@ -348,12 +353,12 @@ func TestIsReplaySafe(t *testing.T) {
 		{method: http.MethodTrace, res: true},
 		{method: http.MethodPut, res: true},
 		{method: http.MethodDelete, res: true},
-		{method: http.MethodGet, allow: corev1.Service_Spec_Config_HTTP_Failover_DISABLED, res: true},
+		{method: http.MethodGet, replayMode: corev1.Service_Spec_Config_HTTP_Failover_DISABLED, res: true},
 		{method: http.MethodPost},
 		{method: http.MethodPatch},
-		{method: http.MethodPost, allow: corev1.Service_Spec_Config_HTTP_Failover_ENABLED, res: true},
-		{method: http.MethodPatch, allow: corev1.Service_Spec_Config_HTTP_Failover_ENABLED, res: true},
-		{method: http.MethodPost, allow: corev1.Service_Spec_Config_HTTP_Failover_DISABLED},
+		{method: http.MethodPost, replayMode: corev1.Service_Spec_Config_HTTP_Failover_ENABLED, res: true},
+		{method: http.MethodPatch, replayMode: corev1.Service_Spec_Config_HTTP_Failover_ENABLED, res: true},
+		{method: http.MethodPost, replayMode: corev1.Service_Spec_Config_HTTP_Failover_DISABLED},
 		{method: http.MethodPost, isLLM: true, operation: corev1.RequestContext_Request_LLM_CHAT_COMPLETIONS, res: true},
 		{method: http.MethodPost, isLLM: true, operation: corev1.RequestContext_Request_LLM_MESSAGES, res: true},
 		{method: http.MethodPost, isLLM: true, operation: corev1.RequestContext_Request_LLM_EMBEDDINGS, res: true},
@@ -368,17 +373,17 @@ func TestIsReplaySafe(t *testing.T) {
 		{method: http.MethodPost, isLLM: true, operation: corev1.RequestContext_Request_LLM_ROUTE_UNSET},
 		{method: http.MethodPost, isLLM: true},
 		{method: http.MethodPost, isLLM: true, operation: corev1.RequestContext_Request_LLM_CHAT_COMPLETIONS,
-			allow: corev1.Service_Spec_Config_HTTP_Failover_DISABLED},
+			replayMode: corev1.Service_Spec_Config_HTTP_Failover_DISABLED},
 		{method: http.MethodPost, isLLM: true, operation: corev1.RequestContext_Request_LLM_INVOKE_MODEL,
-			allow: corev1.Service_Spec_Config_HTTP_Failover_ENABLED, res: true},
+			replayMode: corev1.Service_Spec_Config_HTTP_Failover_ENABLED, res: true},
 	} {
 		reqCtx := &middlewares.RequestContext{}
 		if tc.operation != corev1.RequestContext_Request_LLM_ROUTE_UNSET {
 			reqCtx.LLM = &httputils.LLMRequest{Route: tc.operation}
 		}
 		assert.Equal(t, tc.res, isReplaySafe(httptest.NewRequest(tc.method, "/", nil), reqCtx,
-			&corev1.Service_Spec_Config_HTTP_Failover{AllowNonIdempotent: tc.allow}, tc.isLLM),
-			"%s %s %v %s", tc.method, tc.allow, tc.isLLM, tc.operation)
+			&corev1.Service_Spec_Config_HTTP_Failover{NonIdempotentReplayMode: tc.replayMode}, tc.isLLM),
+			"%s %s %v %s", tc.method, tc.replayMode, tc.isLLM, tc.operation)
 	}
 }
 

@@ -4466,7 +4466,7 @@ func TestServiceFailoverValidation(t *testing.T) {
 
 	{
 		svc := newSvc(corev1.Service_Spec_HTTP,
-			`{"http":{"failover":{"configs":["backup","other"],"statusCodes":[429,503],"responseHeaderTimeout":{"milliseconds":100},"allowNonIdempotent":"ENABLED"}}}`,
+			`{"http":{"failover":{"configs":["backup","other"],"statusCodes":[429,503],"responseHeaderTimeout":{"milliseconds":100},"nonIdempotentReplayMode":"ENABLED"}}}`,
 			`{"name":"backup","parent":"default","http":{"failover":{"configs":["default"]}}}`,
 			`{"name":"other","http":{"failover":{"isDisabled":true}}}`,
 		)
@@ -4499,7 +4499,7 @@ func TestServiceFailoverValidation(t *testing.T) {
 		`{"failover":{"configs":["backup"],"responseHeaderTimeout":{"months":4294967295}}}`,
 		`{"failover":{"configs":["backup"],"responseHeaderTimeout":{"days":616385997}}}`,
 		`{"failover":{"configs":["backup"],"responseHeaderTimeout":{"seconds":601}}}`,
-		`{"failover":{"configs":["backup"],"allowNonIdempotent":3}}`,
+		`{"failover":{"configs":["backup"],"nonIdempotentReplayMode":3}}`,
 	} {
 		named := []string{`{"name":"backup"}`}
 		for i := 1; i <= 8; i++ {
@@ -4523,7 +4523,7 @@ func TestServiceFailoverValidation(t *testing.T) {
 
 	{
 		svc := newSvc(corev1.Service_Spec_LLM,
-			`{"llm":{"protocol":"ANTHROPIC","failover":{"configs":["inherited","translated"],"allowNonIdempotent":"DISABLED"}}}`,
+			`{"llm":{"protocol":"ANTHROPIC","failover":{"configs":["inherited","translated"],"nonIdempotentReplayMode":"DISABLED"}}}`,
 			`{"name":"inherited","parent":"default","llm":{"model":{"value":"backup-model"}}}`,
 			`{"name":"translated","llm":{"protocol":"ANTHROPIC","translation":{"upstreamProtocol":"OPENAI"}}}`,
 			`{"name":"openai","llm":{}}`,
