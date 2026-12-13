@@ -1,6 +1,6 @@
 module github.com/octelium/octelium/cluster/common
 
-go 1.27.4
+go 1.27.5
 
 require (
 	cel.dev/cel-go v0.33.4
