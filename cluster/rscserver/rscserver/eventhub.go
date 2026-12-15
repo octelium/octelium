@@ -65,6 +65,15 @@ func parseStreamID(id string) (uint64, uint64, error) {
 	return msVal, seqVal, nil
 }
 
+func isValidStreamID(id string) bool {
+	if !strings.Contains(id, "-") {
+		return false
+	}
+
+	_, _, err := parseStreamID(id)
+	return err == nil
+}
+
 func compareStreamIDs(a, b string) int {
 	aMS, aSeq, err := parseStreamID(a)
 	if err != nil {
@@ -335,32 +344,43 @@ func (h *eventHub) dispatch(streamKey, id string, ev *rmetav1.WatchEvent) {
 	}
 }
 
-func (h *eventHub) handleMessage(streamKey, api, version, kind string, msg redis.XMessage) error {
+func parseWatchEventMessage(api, version, kind string, msg redis.XMessage) (*rmetav1.WatchEvent, error) {
 	dataI, ok := msg.Values[rscStreamFieldData]
 	if !ok {
-		return errors.Errorf("The stream entry has no data field")
+		return nil, errors.Errorf("The stream entry has no data field")
 	}
 
 	data, ok := dataI.(string)
 	if !ok {
-		return errors.Errorf("The stream entry data field is not a string")
+		return nil, errors.Errorf("The stream entry data field is not a string")
 	}
 
 	ev := &rmetav1.WatchEvent{}
 	if err := pbutils.Unmarshal([]byte(data), ev); err != nil {
-		return errors.Errorf("Could not unmarshal the Watch event: %+v", err)
+		return nil, errors.Errorf("Could not unmarshal the Watch event: %+v", err)
 	}
 
 	if ev.Event == nil {
-		return errors.Errorf("The Watch event has no event")
+		return nil, errors.Errorf("The Watch event has no event")
 	}
 
 	if ev.Event.ApiVersion != vutils.GetApiVersion(api, version) {
-		return errors.Errorf("Mismatched Watch event apiVersion: %s", ev.Event.ApiVersion)
+		return nil, errors.Errorf("Mismatched Watch event apiVersion: %s", ev.Event.ApiVersion)
 	}
 
 	if ev.Event.Kind != kind {
-		return errors.Errorf("Mismatched Watch event kind: %s", ev.Event.Kind)
+		return nil, errors.Errorf("Mismatched Watch event kind: %s", ev.Event.Kind)
+	}
+
+	ev.Id = msg.ID
+
+	return ev, nil
+}
+
+func (h *eventHub) handleMessage(streamKey, api, version, kind string, msg redis.XMessage) error {
+	ev, err := parseWatchEventMessage(api, version, kind, msg)
+	if err != nil {
+		return err
 	}
 
 	h.dispatch(streamKey, msg.ID, ev)

@@ -143,6 +143,8 @@ func (s *Server) handleStreamRequest(srv any, stream grpc.ServerStream, info *gr
 const (
 	maxWatchInitialPages    = 5000
 	watchInitialItemsPerPag = 500
+	watchAfterIDPageSize    = 500
+	watchAfterIDLast        = "$"
 )
 
 var errWatchSubscriberClosed = status.Error(codes.Aborted,
@@ -201,8 +203,74 @@ func (s *Server) sendInitialState(ctx context.Context,
 	}
 }
 
+func (s *Server) sendEventsAfterID(ctx context.Context,
+	sub *eventSubscriber, stream grpc.ServerStream, req *rmetav1.WatchOptions, api, version, kind string) error {
+
+	cursor := req.AfterID
+
+	if compareStreamIDs(cursor, sub.barrierID) > 0 {
+		return status.Errorf(codes.OutOfRange, "The Watch stream does not contain the event %s", cursor)
+	}
+
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-sub.Done():
+			return errWatchSubscriberClosed
+		default:
+		}
+
+		msgs, err := s.redisC.XRangeN(ctx, sub.streamKey, cursor, sub.barrierID, watchAfterIDPageSize+1).Result()
+		if err != nil {
+			return status.Errorf(codes.Unavailable, "Could not read the Watch stream: %+v", err)
+		}
+
+		if len(msgs) == 0 || msgs[0].ID != cursor {
+			return status.Errorf(codes.OutOfRange, "The Watch stream does not contain the event %s", cursor)
+		}
+
+		for _, msg := range msgs[1:] {
+			ev, err := parseWatchEventMessage(api, version, kind, msg)
+			if err != nil {
+				return status.Errorf(codes.Internal, "Invalid Watch stream entry %s: %+v", msg.ID, err)
+			}
+
+			ev, err = s.getStreamWatchEvent(ctx, req, ev, api, version, kind)
+			if err != nil {
+				return err
+			}
+
+			if ev != nil {
+				if err := stream.SendMsg(ev); err != nil {
+					return err
+				}
+			}
+
+			cursor = msg.ID
+		}
+
+		if len(msgs) <= watchAfterIDPageSize {
+			return nil
+		}
+	}
+}
+
+func (s *Server) getStreamWatchEvent(ctx context.Context,
+	req *rmetav1.WatchOptions, ev *rmetav1.WatchEvent, api, version, kind string) (*rmetav1.WatchEvent, error) {
+	if !s.isTypeSecret(kind) || req.SkipSecretData {
+		return ev, nil
+	}
+
+	return s.getSecretWatchEvent(ctx, ev, api, version, kind)
+}
+
 func (s *Server) doHandleStreamRequest(req *rmetav1.WatchOptions, stream grpc.ServerStream, api, version, kind string) error {
 	ctx := stream.Context()
+
+	if req.AfterID != "" && req.AfterID != watchAfterIDLast && !isValidStreamID(req.AfterID) {
+		return status.Errorf(codes.InvalidArgument, "Invalid afterID: %s", req.AfterID)
+	}
 
 	sub, err := s.eventHub.subscribe(ctx, api, version, kind)
 	if err != nil {
@@ -210,7 +278,18 @@ func (s *Server) doHandleStreamRequest(req *rmetav1.WatchOptions, stream grpc.Se
 	}
 	defer s.eventHub.unsubscribe(sub)
 
-	if !req.SkipInitial {
+	switch {
+	case req.AfterID == watchAfterIDLast:
+		if sub.barrierID != streamIDZero {
+			if err := stream.SendMsg(&rmetav1.WatchEvent{Id: sub.barrierID}); err != nil {
+				return err
+			}
+		}
+	case req.AfterID != "":
+		if err := s.sendEventsAfterID(ctx, sub, stream, req, api, version, kind); err != nil {
+			return err
+		}
+	case !req.SkipInitial:
 		if err := s.sendInitialState(ctx, sub, stream, api, version, kind); err != nil {
 			return err
 		}
@@ -223,14 +302,12 @@ func (s *Server) doHandleStreamRequest(req *rmetav1.WatchOptions, stream grpc.Se
 		case <-sub.Done():
 			return errWatchSubscriberClosed
 		case ev := <-sub.ch:
-			if s.isTypeSecret(kind) {
-				ev, err = s.getSecretWatchEvent(ctx, ev, api, version, kind)
-				if err != nil {
-					return err
-				}
-				if ev == nil {
-					continue
-				}
+			ev, err = s.getStreamWatchEvent(ctx, req, ev, api, version, kind)
+			if err != nil {
+				return err
+			}
+			if ev == nil {
+				continue
 			}
 
 			if err := stream.SendMsg(ev); err != nil {

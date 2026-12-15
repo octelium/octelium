@@ -43,6 +43,7 @@ import (
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
+	"github.com/octelium/octelium/pkg/common/pbutils"
 	"google.golang.org/grpc/metadata"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/structpb"
@@ -767,4 +768,300 @@ func TestWatchInitialErrors(t *testing.T) {
 	defer srv.eventHub.unsubscribe(sub)
 	srv.opts.PostList = func(context.Context, *ObjectList, string, string, string) error { return io.ErrUnexpectedEOF }
 	assert.ErrorIs(t, srv.sendInitialState(ctx, sub, newFakeStream(ctx), "core", "v1", ucorev1.KindUser), io.ErrUnexpectedEOF)
+}
+
+func waitForMsgs(stream *fakeStream, count int, d time.Duration) []*rmetav1.WatchEvent {
+	deadline := time.Now().Add(d)
+	for {
+		msgs := stream.getMsgs()
+		if len(msgs) >= count || !time.Now().Before(deadline) {
+			return msgs
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+}
+
+func TestWatchAfterID(t *testing.T) {
+	srv := newTestServer(t, nil)
+	ctx := t.Context()
+	require.Nil(t, srv.eventHub.Start(ctx))
+	api, version, kind := "core", "v1", newTestKind()
+	streamKey := getRscStreamKey(api, version, kind)
+	t.Cleanup(func() {
+		srv.redisC.Del(context.Background(), streamKey)
+	})
+
+	var expected []string
+	for i := range watchAfterIDPageSize*2 + 10 {
+		name := fmt.Sprintf("pre-%04d", i)
+		require.Nil(t, srv.publishMessage(ctx, api, version, kind, newTestWatchEvent(api, version, kind, name)))
+		if i > 4 {
+			expected = append(expected, name)
+		}
+	}
+
+	entries, err := srv.redisC.XRange(ctx, streamKey, "-", "+").Result()
+	require.Nil(t, err)
+	require.Len(t, entries, watchAfterIDPageSize*2+10)
+
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stream := newFakeStream(streamCtx)
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- srv.doHandleStreamRequest(&rmetav1.WatchOptions{AfterID: entries[4].ID}, stream, api, version, kind)
+	}()
+
+	for i := range 50 {
+		name := fmt.Sprintf("live-%04d", i)
+		require.Nil(t, srv.publishMessage(ctx, api, version, kind, newTestWatchEvent(api, version, kind, name)))
+		expected = append(expected, name)
+	}
+
+	msgs := waitForMsgs(stream, len(expected), 30*time.Second)
+	require.Len(t, msgs, len(expected))
+
+	var actual []string
+	lastID := entries[4].ID
+	for i, ev := range msgs {
+		actual = append(actual, getEventName(ev))
+		assert.True(t, isValidStreamID(ev.Id), ev.Id)
+		assert.Equal(t, 1, compareStreamIDs(ev.Id, lastID))
+		if i+5 < len(entries) {
+			assert.Equal(t, entries[i+5].ID, ev.Id)
+		}
+		lastID = ev.Id
+	}
+	assert.Equal(t, expected, actual)
+
+	time.Sleep(500 * time.Millisecond)
+	assert.Len(t, stream.getMsgs(), len(expected))
+
+	cancel()
+	select {
+	case err := <-errCh:
+		assert.Nil(t, err)
+	case <-time.After(10 * time.Second):
+		assert.True(t, false)
+	}
+}
+
+func TestWatchAfterIDLastEntry(t *testing.T) {
+	srv := newTestServer(t, nil)
+	ctx := t.Context()
+	require.Nil(t, srv.eventHub.Start(ctx))
+	api, version, kind := "core", "v1", newTestKind()
+	streamKey := getRscStreamKey(api, version, kind)
+	t.Cleanup(func() {
+		srv.redisC.Del(context.Background(), streamKey)
+	})
+
+	for i := range 3 {
+		require.Nil(t, srv.publishMessage(ctx, api, version, kind, newTestWatchEvent(api, version, kind, fmt.Sprintf("pre-%d", i))))
+	}
+	lastID, err := srv.eventHub.getLastID(ctx, streamKey)
+	require.Nil(t, err)
+
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	stream := newFakeStream(streamCtx)
+	go srv.doHandleStreamRequest(&rmetav1.WatchOptions{AfterID: lastID}, stream, api, version, kind)
+
+	time.Sleep(time.Second)
+	assert.Empty(t, stream.getMsgs())
+
+	require.Nil(t, srv.publishMessage(ctx, api, version, kind, newTestWatchEvent(api, version, kind, "live")))
+	msgs := waitForMsgs(stream, 1, 30*time.Second)
+	require.Len(t, msgs, 1)
+	assert.Equal(t, "live", getEventName(msgs[0]))
+	assert.Equal(t, 1, compareStreamIDs(msgs[0].Id, lastID))
+}
+
+func TestWatchAfterIDErrors(t *testing.T) {
+	srv := newTestServer(t, nil)
+	ctx := t.Context()
+	require.Nil(t, srv.eventHub.Start(ctx))
+	api, version, kind := "core", "v1", newTestKind()
+	streamKey := getRscStreamKey(api, version, kind)
+	t.Cleanup(func() {
+		srv.redisC.Del(context.Background(), streamKey)
+	})
+
+	doWatch := func(afterID string) error {
+		streamCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		return srv.doHandleStreamRequest(&rmetav1.WatchOptions{AfterID: afterID}, newFakeStream(streamCtx), api, version, kind)
+	}
+
+	for _, afterID := range []string{"abc", "123", "-", "1-", "-1", "1-a", "1.5-1"} {
+		assert.Equal(t, codes.InvalidArgument, status.Code(doWatch(afterID)), afterID)
+	}
+
+	assert.Equal(t, codes.OutOfRange, status.Code(doWatch("1-1")))
+
+	for i := range 6 {
+		require.Nil(t, srv.publishMessage(ctx, api, version, kind, newTestWatchEvent(api, version, kind, fmt.Sprintf("pre-%d", i))))
+	}
+	entries, err := srv.redisC.XRange(ctx, streamKey, "-", "+").Result()
+	require.Nil(t, err)
+	require.Len(t, entries, 6)
+
+	ms, _, err := parseStreamID(entries[5].ID)
+	require.Nil(t, err)
+	assert.Equal(t, codes.OutOfRange, status.Code(doWatch("1-1")))
+	assert.Equal(t, codes.OutOfRange, status.Code(doWatch(fmt.Sprintf("%d-0", ms+1000))))
+	assert.Nil(t, doWatch(entries[0].ID))
+
+	require.Nil(t, srv.redisC.XTrimMinID(ctx, streamKey, entries[3].ID).Err())
+	assert.Equal(t, codes.OutOfRange, status.Code(doWatch(entries[0].ID)))
+	assert.Equal(t, codes.OutOfRange, status.Code(doWatch(entries[2].ID)))
+	assert.Nil(t, doWatch(entries[3].ID))
+
+	require.Nil(t, srv.redisC.Del(ctx, streamKey).Err())
+	require.Nil(t, srv.publishMessage(ctx, api, version, kind, newTestWatchEvent(api, version, kind, "reset")))
+	assert.Equal(t, codes.OutOfRange, status.Code(doWatch(entries[3].ID)))
+}
+
+func TestWatchSkipSecretData(t *testing.T) {
+	srv := newTestServer(t, nil)
+	ctx := t.Context()
+	require.Nil(t, srv.eventHub.Start(ctx))
+	api, version, kind := "core", "v1", ucorev1.KindSecret
+	newSecretMsg := func() proto.Message {
+		return &corev1.Secret{}
+	}
+	createSecret := func(name string) umetav1.ResourceObjectI {
+		ret, err := srv.doCreate(ctx, &corev1.Secret{
+			Metadata: &metav1.Metadata{Name: name},
+			Spec:     &corev1.Secret_Spec{},
+			Status:   &corev1.Secret_Status{},
+			Data:     &corev1.Secret_Data{Type: &corev1.Secret_Data_Value{Value: "private"}},
+		}, api, version, kind)
+		require.Nil(t, err)
+		return ret
+	}
+
+	createSecret(utilrand.GetRandomStringLowercase(8))
+	anchorID, err := srv.eventHub.getLastID(ctx, getRscStreamKey(api, version, kind))
+	require.Nil(t, err)
+
+	deleted := createSecret(utilrand.GetRandomStringLowercase(8))
+	_, err = srv.doDelete(ctx, &rmetav1.DeleteOptions{Uid: deleted.GetMetadata().Uid}, api, version, kind)
+	require.Nil(t, err)
+	kept := createSecret(utilrand.GetRandomStringLowercase(8))
+
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	{
+		stream := newFakeStream(streamCtx)
+		go srv.doHandleStreamRequest(&rmetav1.WatchOptions{AfterID: anchorID, SkipSecretData: true}, stream, api, version, kind)
+
+		for _, ev := range []*rmetav1.WatchEvent{
+			stream.waitFor(eventTypeCreate, deleted.GetMetadata().Uid, newSecretMsg, 30*time.Second),
+			stream.waitFor(eventTypeDelete, deleted.GetMetadata().Uid, newSecretMsg, 30*time.Second),
+			stream.waitFor(eventTypeCreate, kept.GetMetadata().Uid, newSecretMsg, 30*time.Second),
+		} {
+			require.NotNil(t, ev)
+			assert.True(t, isValidStreamID(ev.Id))
+			item := &corev1.Secret{}
+			if ev.GetEvent().GetCreate() != nil {
+				require.Nil(t, ev.GetEvent().GetCreate().GetItem().UnmarshalTo(item))
+			} else {
+				require.Nil(t, ev.GetEvent().GetDelete().GetItem().UnmarshalTo(item))
+			}
+			assert.Nil(t, item.Data)
+		}
+	}
+
+	{
+		stream := newFakeStream(streamCtx)
+		go srv.doHandleStreamRequest(&rmetav1.WatchOptions{AfterID: anchorID}, stream, api, version, kind)
+
+		ev := stream.waitFor(eventTypeCreate, kept.GetMetadata().Uid, newSecretMsg, 30*time.Second)
+		require.NotNil(t, ev)
+		item := &corev1.Secret{}
+		require.Nil(t, ev.GetEvent().GetCreate().GetItem().UnmarshalTo(item))
+		assert.Equal(t, "private", item.Data.GetValue())
+		assert.NotNil(t, stream.find(eventTypeDelete, deleted.GetMetadata().Uid, newSecretMsg))
+		assert.Nil(t, stream.find(eventTypeCreate, deleted.GetMetadata().Uid, newSecretMsg))
+	}
+
+	live := createSecret(utilrand.GetRandomStringLowercase(8))
+	{
+		stream := newFakeStream(streamCtx)
+		go srv.doHandleStreamRequest(&rmetav1.WatchOptions{SkipInitial: true, SkipSecretData: true}, stream, api, version, kind)
+		time.Sleep(time.Second)
+		updated := pbutils.Clone(live).(*corev1.Secret)
+		updated.Metadata.Labels = map[string]string{"key": "val"}
+		_, _, err := srv.doUpdate(ctx, updated, api, version, kind)
+		require.Nil(t, err)
+		ev := stream.waitFor(eventTypeUpdate, live.GetMetadata().Uid, newSecretMsg, 30*time.Second)
+		require.NotNil(t, ev)
+		assert.True(t, isValidStreamID(ev.Id))
+		item := &corev1.Secret{}
+		require.Nil(t, ev.GetEvent().GetUpdate().GetNewItem().UnmarshalTo(item))
+		assert.Nil(t, item.Data)
+		assert.Equal(t, "val", item.Metadata.Labels["key"])
+	}
+}
+
+func TestIsValidStreamID(t *testing.T) {
+	for _, arg := range []string{"0-0", "1-1", "1700000000000-7", "18446744073709551615-18446744073709551615"} {
+		assert.True(t, isValidStreamID(arg), arg)
+	}
+	for _, arg := range []string{"", "1", "1-", "-1", "a-1", "1-a", "1-1-1", "18446744073709551616-1", " 1-1"} {
+		assert.False(t, isValidStreamID(arg), arg)
+	}
+}
+
+func TestWatchAfterIDLast(t *testing.T) {
+	srv := newTestServer(t, nil)
+	ctx := t.Context()
+	require.Nil(t, srv.eventHub.Start(ctx))
+	api, version, kind := "core", "v1", newTestKind()
+	streamKey := getRscStreamKey(api, version, kind)
+	t.Cleanup(func() {
+		srv.redisC.Del(context.Background(), streamKey)
+	})
+
+	streamCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	{
+		stream := newFakeStream(streamCtx)
+		go srv.doHandleStreamRequest(&rmetav1.WatchOptions{AfterID: "$"}, stream, api, version, kind)
+		time.Sleep(time.Second)
+		assert.Empty(t, stream.getMsgs())
+		require.Nil(t, srv.publishMessage(ctx, api, version, kind, newTestWatchEvent(api, version, kind, "first")))
+		msgs := waitForMsgs(stream, 1, 30*time.Second)
+		require.Len(t, msgs, 1)
+		assert.Equal(t, "first", getEventName(msgs[0]))
+	}
+
+	for i := range 3 {
+		require.Nil(t, srv.publishMessage(ctx, api, version, kind, newTestWatchEvent(api, version, kind, fmt.Sprintf("pre-%d", i))))
+	}
+	lastID, err := srv.eventHub.getLastID(ctx, streamKey)
+	require.Nil(t, err)
+
+	stream := newFakeStream(streamCtx)
+	go srv.doHandleStreamRequest(&rmetav1.WatchOptions{AfterID: "$", SkipInitial: true}, stream, api, version, kind)
+
+	msgs := waitForMsgs(stream, 1, 30*time.Second)
+	require.Len(t, msgs, 1)
+	assert.Equal(t, lastID, msgs[0].Id)
+	assert.Nil(t, msgs[0].Event)
+
+	require.Nil(t, srv.publishMessage(ctx, api, version, kind, newTestWatchEvent(api, version, kind, "live")))
+	msgs = waitForMsgs(stream, 2, 30*time.Second)
+	require.Len(t, msgs, 2)
+	assert.Equal(t, "live", getEventName(msgs[1]))
+	assert.Equal(t, 1, compareStreamIDs(msgs[1].Id, lastID))
+
+	resumed := newFakeStream(streamCtx)
+	go srv.doHandleStreamRequest(&rmetav1.WatchOptions{AfterID: msgs[0].Id}, resumed, api, version, kind)
+	resumedMsgs := waitForMsgs(resumed, 1, 30*time.Second)
+	require.Len(t, resumedMsgs, 1)
+	assert.Equal(t, msgs[1].Id, resumedMsgs[0].Id)
 }

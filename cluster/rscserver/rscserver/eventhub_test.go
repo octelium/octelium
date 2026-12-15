@@ -698,7 +698,10 @@ func TestEventHubMessageValidation(t *testing.T) {
 	valid := newTestWatchEvent("core", "v1", kind, "valid")
 	require.Nil(t, h.handleMessage(key, "core", "v1", kind, redis.XMessage{ID: "1-0", Values: map[string]any{rscStreamFieldData: marshal(valid)}}))
 	require.Len(t, sub.ch, 1)
-	assert.True(t, proto.Equal(valid, <-sub.ch))
+	received := <-sub.ch
+	assert.Equal(t, "1-0", received.Id)
+	valid.Id = "1-0"
+	assert.True(t, proto.Equal(valid, received))
 	cancel()
 	assert.True(t, sub.enqueue(valid))
 	assert.Empty(t, sub.ch)
