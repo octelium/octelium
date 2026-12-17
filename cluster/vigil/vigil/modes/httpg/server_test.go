@@ -3403,12 +3403,12 @@ func TestHTTPSUpstream(t *testing.T) {
 	time.Sleep(1 * time.Second)
 
 	resp, err := resty.New().SetDebug(true).R().
-		Get(fmt.Sprintf("http://localhost:%d/octelium/octelium/refs/heads/main/unsorted/latest_release", ucorev1.ToService(svcV).RealPort()))
+		Get(fmt.Sprintf("http://localhost:%d/octelium/octelium/refs/heads/main/LICENSE-APACHE", ucorev1.ToService(svcV).RealPort()))
 	assert.Nil(t, err, "%+v", err)
 	assert.True(t, resp.IsSuccess())
 
 	resp2, err := resty.New().SetDebug(true).R().
-		Get("https://raw.githubusercontent.com/octelium/octelium/refs/heads/main/unsorted/latest_release")
+		Get("https://raw.githubusercontent.com/octelium/octelium/refs/heads/main/LICENSE-APACHE")
 	assert.Nil(t, err)
 
 	assert.Equal(t, resp.Body(), resp2.Body())

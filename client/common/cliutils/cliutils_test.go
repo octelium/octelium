@@ -234,6 +234,18 @@ func TestAgeAndExpiration(t *testing.T) {
 	assert.Equal(t, "125m", PrintExpiresAt(pbutils.Timestamp(time.Now().Add(2*time.Hour+5*time.Minute+30*time.Second))))
 }
 
+func TestNormalizeVersionTag(t *testing.T) {
+	for _, itm := range []struct {
+		arg  string
+		want string
+	}{
+		{"v1.2.3", "1.2.3"}, {"1.2.3", "1.2.3"}, {" \tv1.2.3\n", "1.2.3"},
+		{"v1.2.3-rc.1+build", "1.2.3-rc.1+build"}, {"", ""},
+	} {
+		assert.Equal(t, itm.want, normalizeVersionTag(itm.arg))
+	}
+}
+
 func TestVersionAndGenesisImage(t *testing.T) {
 	ret := GetOcteliumCommonVersion()
 	assert.Equal(t, runtime.Version(), ret.GoVersion)

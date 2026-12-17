@@ -19,7 +19,6 @@ import (
 	"os"
 	"time"
 
-	"github.com/go-resty/resty/v2"
 	"github.com/hashicorp/go-version"
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
@@ -27,7 +26,6 @@ import (
 	"github.com/octelium/octelium/client/common/cliutils"
 	"github.com/octelium/octelium/client/octops/commands/initcmd"
 	"github.com/octelium/octelium/client/octops/commands/install"
-	"github.com/octelium/octelium/pkg/utils/ldflags"
 	"github.com/pkg/errors"
 	"github.com/spf13/cobra"
 	"go.uber.org/zap"
@@ -138,7 +136,7 @@ func doCheck(ctx context.Context, domain string) error {
 
 	c := corev1.NewMainServiceClient(conn)
 
-	latestVersion, err := getLatestVersion(ctx)
+	latestVersion, err := cliutils.GetLatestVersion(ctx)
 	if err != nil {
 		return err
 	}
@@ -164,22 +162,6 @@ func doCheck(ctx context.Context, domain string) error {
 	cliutils.LineNotify("Latest Cluster Version: %s\n", latestVersion.String())
 
 	return nil
-}
-
-func getLatestVersion(ctx context.Context) (*version.Version, error) {
-	resp, err := resty.New().SetDebug(ldflags.IsDev()).
-		R().
-		SetContext(ctx).
-		Get("https://raw.githubusercontent.com/octelium/octelium/refs/heads/main/unsorted/latest_release")
-	if err != nil {
-		return nil, err
-	}
-
-	if !resp.IsSuccess() {
-		return nil, errors.Errorf("Could not get latest Octelium version release")
-	}
-
-	return version.NewSemver(string(resp.Body()))
 }
 
 func getCurrentClusterVersion(ctx context.Context, c corev1.MainServiceClient) (*version.Version, error) {

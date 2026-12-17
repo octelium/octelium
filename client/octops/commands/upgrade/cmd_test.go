@@ -75,7 +75,7 @@ func TestMain(m *testing.M) {
 	if err != nil {
 		panic(err)
 	}
-	template := &x509.Certificate{SerialNumber: big.NewInt(1), DNSNames: []string{"raw.githubusercontent.com"},
+	template := &x509.Certificate{SerialNumber: big.NewInt(1), DNSNames: []string{"api.github.com"},
 		NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour),
 		KeyUsage: x509.KeyUsageCertSign | x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}, IsCA: true, BasicConstraintsValid: true}
 	der, err := x509.CreateCertificate(rand.Reader, template, template, publicKey, privateKey)
@@ -83,9 +83,9 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: privateKey}
-	releaseResponse.Store(releaseHTTPResponse{http.StatusOK, "v1.2.3"})
+	releaseResponse.Store(releaseHTTPResponse{http.StatusOK, `{"tag_name":"v1.2.3"}`})
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodConnect || r.Host != "raw.githubusercontent.com:443" {
+		if r.Method != http.MethodConnect || r.Host != "api.github.com:443" {
 			http.Error(w, "unexpected target", http.StatusBadGateway)
 			return
 		}
@@ -107,7 +107,7 @@ func TestMain(m *testing.M) {
 		defer req.Body.Close()
 		releaseRequests <- req
 		response := releaseResponse.Load().(releaseHTTPResponse)
-		fmt.Fprintf(tlsConn, "HTTP/1.1 %d %s\r\nContent-Type: text/plain\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", response.code, http.StatusText(response.code), len(response.body), response.body)
+		fmt.Fprintf(tlsConn, "HTTP/1.1 %d %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\nConnection: close\r\n\r\n%s", response.code, http.StatusText(response.code), len(response.body), response.body)
 	}))
 	if err := os.Setenv("GODEBUG", os.Getenv("GODEBUG")+",x509usefallbackroots=1"); err != nil {
 		panic(err)
@@ -168,20 +168,23 @@ func TestClusterVersion(t *testing.T) {
 }
 
 func TestLatestVersion(t *testing.T) {
-	t.Setenv("OCTELIUM_PRODUCTION", "true")
-	t.Setenv("OCTELIUM_DEV", "false")
 	for _, tc := range []struct {
 		code       int
 		body, want string
 	}{
-		{200, "v1.2.3", "1.2.3"}, {200, "1.2.3-rc.1+build", "1.2.3-rc.1+build"},
-		{200, "not a version", ""}, {200, "", ""}, {404, "v1.2.3", ""}, {503, "v1.2.3", ""},
+		{200, `{"tag_name":" v1.2.3 "}`, "1.2.3"},
+		{200, `{"tag_name":"1.2.3-rc.1+build"}`, "1.2.3-rc.1+build"},
+		{200, `{"tag_name":"not a version"}`, ""},
+		{200, `{}`, ""},
+		{200, "v1.2.3", ""},
+		{404, `{"message":"Not Found"}`, ""},
+		{503, `{"tag_name":"v1.2.3"}`, ""},
 	} {
 		t.Run(fmt.Sprintf("%d/%s", tc.code, tc.body), func(t *testing.T) {
 			releaseResponse.Store(releaseHTTPResponse{tc.code, tc.body})
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			version, err := getLatestVersion(ctx)
+			version, err := cliutils.GetLatestVersion(ctx)
 			if tc.want == "" {
 				assert.Error(t, err)
 			} else {
@@ -191,8 +194,10 @@ func TestLatestVersion(t *testing.T) {
 			select {
 			case req := <-releaseRequests:
 				assert.Equal(t, http.MethodGet, req.Method)
-				assert.Equal(t, "/octelium/octelium/refs/heads/main/unsorted/latest_release", req.URL.Path)
-				assert.Equal(t, "raw.githubusercontent.com", req.Host)
+				assert.Equal(t, "/repos/octelium/octelium/releases/latest", req.URL.Path)
+				assert.Equal(t, "api.github.com", req.Host)
+				assert.Equal(t, "application/vnd.github+json", req.Header.Get("Accept"))
+				assert.Equal(t, "2026-03-10", req.Header.Get("X-GitHub-Api-Version"))
 			case <-ctx.Done():
 				t.Fatal(ctx.Err())
 			}
@@ -200,7 +205,7 @@ func TestLatestVersion(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, err := getLatestVersion(ctx)
+	_, err := cliutils.GetLatestVersion(ctx)
 	assert.ErrorIs(t, err, context.Canceled)
 }
 
@@ -254,7 +259,7 @@ func TestCheckUpgradeE2E(t *testing.T) {
 		t.Run(tc.current+"/"+tc.latest+fmt.Sprint(tc.code), func(t *testing.T) {
 			cmdArgs = args{}
 			current.Store(tc.current)
-			releaseResponse.Store(releaseHTTPResponse{tc.code, tc.latest})
+			releaseResponse.Store(releaseHTTPResponse{tc.code, fmt.Sprintf(`{"tag_name":%q}`, tc.latest)})
 			f, err := os.Create(filepath.Join(t.TempDir(), "output"))
 			require.NoError(t, err)
 			previousOutput, previousNoColor := color.Output, color.NoColor
@@ -280,6 +285,7 @@ func TestCheckUpgradeE2E(t *testing.T) {
 				require.NoError(t, err)
 				assert.Contains(t, string(out), tc.want)
 				assert.Contains(t, string(out), "Current Cluster Version: "+tc.current)
+				assert.Contains(t, string(out), "Latest Cluster Version: "+strings.TrimPrefix(tc.latest, "v"))
 			}
 			select {
 			case <-releaseRequests:

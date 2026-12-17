@@ -110,18 +110,6 @@ func TestMain(m *testing.M) {
 	os.Exit(code)
 }
 
-func TestNormalizeVersionTag(t *testing.T) {
-	for _, itm := range []struct {
-		arg  string
-		want string
-	}{
-		{"v1.2.3", "1.2.3"}, {"1.2.3", "1.2.3"}, {" \tv1.2.3\n", "1.2.3"},
-		{"v1.2.3-rc.1+build", "1.2.3-rc.1+build"}, {"", ""},
-	} {
-		assert.Equal(t, itm.want, normalizeVersionTag(itm.arg))
-	}
-}
-
 func TestVersionOutput(t *testing.T) {
 	previousArgs := cmdArgs
 	t.Cleanup(func() { cmdArgs = previousArgs })
@@ -156,7 +144,7 @@ func TestVersionOutput(t *testing.T) {
 func TestVersionCheckCanceled(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	ret, err := getLatestVersion(ctx)
+	ret, err := cliutils.GetLatestVersion(ctx)
 	assert.Nil(t, ret)
 	assert.ErrorIs(t, err, context.Canceled)
 	assert.ErrorIs(t, doCheckClient(ctx), context.Canceled)
@@ -187,7 +175,7 @@ func TestLatestReleaseHTTP(t *testing.T) {
 			releaseResponse.Store(releaseHTTPResponse{code: itm.code, body: itm.body})
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
-			ret, err := getLatestVersion(ctx)
+			ret, err := cliutils.GetLatestVersion(ctx)
 			if itm.err != "" {
 				assert.ErrorContains(t, err, itm.err)
 				assert.Nil(t, ret)
