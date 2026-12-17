@@ -43,7 +43,7 @@ func GetClientTLSCfg(ctx context.Context,
 	var err error
 
 	if ucorev1.ToService(svc).IsKubernetes() {
-		return getMTLSCfgK8s(ctx, svc, svcCfg, secretMan)
+		return getMTLSCfgK8s(ctx, svcCfg, secretMan, upstream)
 	}
 
 	if svcCfg != nil && svcCfg.ClientCertificate != nil && svcCfg.ClientCertificate.GetFromSecret() != "" {
@@ -109,9 +109,6 @@ func getClientTLSCfgWithDeprecatedClientCert(ctx context.Context, svc *corev1.Se
 	if svcCfg == nil {
 		svcCfg = svc.Spec.Config
 	}
-	if ucorev1.ToService(svc).IsKubernetes() {
-		return getMTLSCfgK8s(ctx, svc, svcCfg, secretMan)
-	}
 
 	if svcCfg == nil ||
 		svcCfg.ClientCertificate == nil ||
@@ -160,7 +157,7 @@ func getClientTLSCfgWithDeprecatedClientCert(ctx context.Context, svc *corev1.Se
 	return ret, nil
 }
 
-func getMTLSCfgK8s(ctx context.Context, svc *corev1.Service, svcCfg *corev1.Service_Spec_Config, secretMan *secretman.SecretManager) (*tls.Config, error) {
+func getMTLSCfgK8s(ctx context.Context, svcCfg *corev1.Service_Spec_Config, secretMan *secretman.SecretManager, upstream *loadbalancer.Upstream) (*tls.Config, error) {
 	if svcCfg == nil || svcCfg.GetKubernetes() == nil {
 		return nil, nil
 	}
@@ -170,6 +167,7 @@ func getMTLSCfgK8s(ctx context.Context, svc *corev1.Service, svcCfg *corev1.Serv
 	ret := &tls.Config{
 		MinVersion: tls.VersionTLS12,
 		MaxVersion: tls.VersionTLS13,
+		ServerName: upstream.SNIHost,
 	}
 
 	switch k8sSpec.Type.(type) {

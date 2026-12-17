@@ -1883,7 +1883,7 @@ func TestServerK8sKubeconfig(t *testing.T) {
 			CommonName: "localhost",
 		},
 
-		DNSNames: []string{"localhost"},
+		DNSNames: []string{"localhost", "kubernetes.default.svc"},
 
 		NotBefore:   time.Now(),
 		NotAfter:    time.Now().Add(24 * time.Hour),
@@ -2061,6 +2061,35 @@ contexts:
 		assert.Equal(t, http.StatusOK, resp.StatusCode(), ns)
 		assert.Equal(t, "world", resp.Result().(*tstResp).Hello, ns)
 	}
+
+	t.Run("ClientServed", func(t *testing.T) {
+		backend := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			assert.Equal(t, "kubernetes.default.svc", r.TLS.ServerName)
+			assert.Equal(t, "Bearer token-a", r.Header.Get("Authorization"))
+			w.WriteHeader(http.StatusNoContent)
+		}))
+		backend.TLS = &tls.Config{Certificates: []tls.Certificate{srvCert}}
+		backend.StartTLS()
+		defer backend.Close()
+
+		svc := vCache.GetService()
+		svc.Spec.Config.Upstream = &corev1.Service_Spec_Config_Upstream{
+			Type: &corev1.Service_Spec_Config_Upstream_Url{Url: "https://kubernetes.default.svc:443"},
+			User: usr.Usr.Metadata.Name,
+		}
+		vCache.SetService(svc)
+		session := pbutils.Clone(usr.Session).(*corev1.Session)
+		session.Status.Connection.Upstreams = []*corev1.Session_Status_Connection_Upstream{{
+			ServiceRef: &metav1.ObjectReference{Uid: svc.Metadata.Uid},
+			Port:       int32(backend.Listener.Addr().(*net.TCPAddr).Port),
+		}}
+		srv.lbManager.SetSession(session)
+
+		resp, err := resty.New().SetTimeout(5 * time.Second).R().
+			Get(fmt.Sprintf("http://localhost:%d/api/v1/namespaces/a/pods", ucorev1.ToService(svc).RealPort()))
+		require.Nil(t, err)
+		assert.Equal(t, http.StatusNoContent, resp.StatusCode())
+	})
 }
 
 func TestServerK8sPathPrefix(t *testing.T) {
