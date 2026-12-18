@@ -451,8 +451,18 @@ func TestResponseWriterSkipBody(t *testing.T) {
 		assert.Equal(t, "par", crw.body.String())
 	}
 
+	{
+		crw := newResponseWriter(httptest.NewRecorder(), streamKindK8sUpgrade)
+		crw.isBodyLogged = func() bool {
+			return true
+		}
+		_, err := crw.Write([]byte("body"))
+		assert.Nil(t, err)
+		assert.Equal(t, "body", crw.body.String())
+	}
+
 	for _, kind := range []streamKind{
-		streamKindSSE, streamKindWS, streamKindK8sExec, streamKindK8sLog, streamKindGeneric,
+		streamKindSSE, streamKindWS, streamKindK8sLog, streamKindGeneric,
 	} {
 		crw := newResponseWriter(httptest.NewRecorder(), kind)
 		crw.isBodyLogged = func() bool {

@@ -60,7 +60,7 @@ const (
 	streamKindSSE
 	// streamKindGRPC
 	streamKindWS
-	streamKindK8sExec
+	streamKindK8sUpgrade
 	streamKindK8sLog
 	streamKindGeneric
 	streamKindMCP
@@ -86,6 +86,8 @@ func (m *middleware) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		m.serveMCP(w, req, reqCtx)
 	case streamKindLLM:
 		m.serveLLM(w, req, reqCtx)
+	case streamKindK8sUpgrade:
+		m.serveKubernetesUpgrade(w, req, reqCtx)
 	default:
 		m.serveStreaming(w, req, reqCtx, kind)
 	}
@@ -93,6 +95,10 @@ func (m *middleware) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 
 func detectStreamKind(req *http.Request, reqCtx *middlewares.RequestContext) streamKind {
 	svc := reqCtx.Service
+
+	if ucorev1.ToService(svc).IsKubernetes() {
+		return getKubernetesStreamKind(req)
+	}
 
 	if isWebSocketUpgrade(req) {
 		return streamKindWS
@@ -115,22 +121,6 @@ func detectStreamKind(req *http.Request, reqCtx *middlewares.RequestContext) str
 			return streamKindGRPC
 		}
 	*/
-
-	if ucorev1.ToService(svc).IsKubernetes() {
-		path := req.URL.Path
-		q := req.URL.Query()
-
-		if strings.HasSuffix(path, "/exec") || strings.HasSuffix(path, "/attach") {
-			return streamKindK8sExec
-		}
-		if strings.HasSuffix(path, "/log") {
-			return streamKindK8sLog
-		}
-		if strings.HasSuffix(path, "/portforward") ||
-			q.Get("follow") == "true" || q.Get("follow") == "1" {
-			return streamKindGeneric
-		}
-	}
 
 	accept := req.Header.Get("Accept")
 	if strings.Contains(accept, "text/event-stream") {
@@ -380,23 +370,7 @@ func (m *middleware) getAccessLog(
 
 	switch {
 	case ucorev1.ToService(svc).IsKubernetes():
-		logE.Entry.Info.Type = &corev1.AccessLog_Entry_Info_Kubernetes_{
-			Kubernetes: &corev1.AccessLog_Entry_Info_Kubernetes{
-				Http: httpC,
-			},
-		}
-		k8sI := reqCtx.DownstreamInfo.Request.GetKubernetes()
-		if k8sI != nil {
-			k8sC := logE.Entry.Info.GetKubernetes()
-			k8sC.Verb = k8sI.Verb
-			k8sC.ApiGroup = k8sI.ApiGroup
-			k8sC.ApiPrefix = k8sI.ApiPrefix
-			k8sC.ApiVersion = k8sI.ApiVersion
-			k8sC.Namespace = k8sI.Namespace
-			k8sC.Resource = k8sI.Resource
-			k8sC.Subresource = k8sI.Subresource
-			k8sC.Name = k8sI.Name
-		}
+		setKubernetesAccessLogInfo(logE, httpC, req, reqCtx, phase)
 	case ucorev1.ToService(svc).IsMCP():
 		mcpC := &corev1.AccessLog_Entry_Info_MCP{
 			Http: httpC,
@@ -596,6 +570,7 @@ type responseWriter struct {
 	writeMu sync.Mutex
 
 	onFirstByte    func()
+	onHijack       func()
 	onSSEEvent     func([]byte)
 	onEventMessage func([]byte)
 	isBodyLogged   func() bool
@@ -614,6 +589,7 @@ type responseWriter struct {
 	maxBody       int
 	sseDiscarding bool
 	sseTruncated  bool
+	isHijacked    bool
 }
 
 func (rw *responseWriter) resolveSSEKind() {
@@ -683,7 +659,7 @@ func (rw *responseWriter) Write(b []byte) (int, error) {
 		atomic.AddInt64(&rw.bytesWritten, int64(n))
 
 		switch rw.kind {
-		case streamKindNone:
+		case streamKindNone, streamKindK8sUpgrade:
 			rw.resolveSkipBody()
 			if !rw.skipBody {
 				rw.bufferBody(b[:n])
@@ -893,7 +869,17 @@ func (rw *responseWriter) Hijack() (net.Conn, *bufio.ReadWriter, error) {
 	if !ok {
 		return nil, nil, errors.Errorf("ResponseWriter is not a Hijacker")
 	}
-	return hj.Hijack()
+
+	conn, brw, err := hj.Hijack()
+	if err == nil {
+		rw.statusCode = http.StatusSwitchingProtocols
+		rw.isHijacked = true
+		if rw.onHijack != nil {
+			rw.onHijack()
+		}
+	}
+
+	return conn, brw, err
 }
 
 func (rw *responseWriter) Flush() {
