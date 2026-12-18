@@ -517,6 +517,15 @@ func (c *dctx) getLoggedQuery(query string) (string, bool) {
 	return truncateQuery(query), len(query) > maxLoggedQueryLen
 }
 
+func (c *dctx) getLoggedStatements(query string) []*corev1.AccessLog_Entry_Info_MySQL_Statement {
+	if c.svcConfig.GetMysql().GetVisibility().GetStatementMode() ==
+		corev1.Service_Spec_Config_MySQL_Visibility_DISABLED {
+		return nil
+	}
+
+	return getSQLStatements(query)
+}
+
 func (c *dctx) setLog(packet *mysqlPacket, isAuthorized bool,
 	reason *corev1.AccessLog_Entry_Common_Reason) {
 
@@ -541,6 +550,7 @@ func (c *dctx) setLog(packet *mysqlPacket, isAuthorized bool,
 		query, isTruncated := c.getLoggedQuery(packet.toQuery().query)
 		info.Type = corev1.AccessLog_Entry_Info_MySQL_QUERY
 		info.IsTruncated = isTruncated
+		info.Statements = c.getLoggedStatements(packet.toQuery().query)
 		info.Details = &corev1.AccessLog_Entry_Info_MySQL_Query_{
 			Query: &corev1.AccessLog_Entry_Info_MySQL_Query{
 				Query: query,
@@ -571,6 +581,7 @@ func (c *dctx) setLog(packet *mysqlPacket, isAuthorized bool,
 		query, isTruncated := c.getLoggedQuery(packet.toPreparedStatement().query)
 		info.Type = corev1.AccessLog_Entry_Info_MySQL_PREPARE_STATEMENT
 		info.IsTruncated = isTruncated
+		info.Statements = c.getLoggedStatements(packet.toPreparedStatement().query)
 		info.Details = &corev1.AccessLog_Entry_Info_MySQL_PrepareStatement_{
 			PrepareStatement: &corev1.AccessLog_Entry_Info_MySQL_PrepareStatement{
 				Query: query,

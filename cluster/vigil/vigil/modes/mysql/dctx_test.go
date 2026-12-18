@@ -92,6 +92,41 @@ func TestGetLoggedQuery(t *testing.T) {
 	}
 }
 
+func TestGetLoggedStatements(t *testing.T) {
+	for _, visibility := range []*corev1.Service_Spec_Config_MySQL_Visibility{
+		nil,
+		{
+			DisableQuery: true,
+		},
+		{
+			StatementMode: corev1.Service_Spec_Config_MySQL_Visibility_ENABLED,
+		},
+	} {
+		c := newTestDctx(&corev1.Service_Spec_Config_MySQL{
+			Visibility: visibility,
+		})
+
+		stmts := c.getLoggedStatements("DELETE FROM users")
+		if assert.Len(t, stmts, 1) {
+			assert.Equal(t, corev1.AccessLog_Entry_Info_MySQL_Statement_DELETE, stmts[0].Verb)
+			assert.Equal(t, []string{"users"}, stmts[0].Tables)
+			assert.False(t, stmts[0].HasWhere)
+		}
+
+		assert.Nil(t, c.getLoggedStatements("SELEC 1"))
+	}
+
+	{
+		c := newTestDctx(&corev1.Service_Spec_Config_MySQL{
+			Visibility: &corev1.Service_Spec_Config_MySQL_Visibility{
+				StatementMode: corev1.Service_Spec_Config_MySQL_Visibility_DISABLED,
+			},
+		})
+
+		assert.Nil(t, c.getLoggedStatements("DELETE FROM users"))
+	}
+}
+
 func TestTruncateQuery(t *testing.T) {
 	for _, arg := range []struct {
 		query string

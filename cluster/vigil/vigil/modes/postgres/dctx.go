@@ -739,6 +739,15 @@ func (c *dctx) getLoggedQuery(query string) (string, bool) {
 	return truncateQuery(query), len(query) > maxLoggedQueryLen
 }
 
+func (c *dctx) getLoggedStatements(query string) []*corev1.AccessLog_Entry_Info_Postgres_Statement {
+	if c.svcConfig.GetPostgres().GetVisibility().GetStatementMode() ==
+		corev1.Service_Spec_Config_Postgres_Visibility_DISABLED {
+		return nil
+	}
+
+	return getSQLStatements(query)
+}
+
 func (c *dctx) getMessageLogInfo(msg pgproto3.FrontendMessage) *corev1.AccessLog_Entry_Info_Postgres {
 	info := &corev1.AccessLog_Entry_Info_Postgres{}
 
@@ -747,6 +756,7 @@ func (c *dctx) getMessageLogInfo(msg pgproto3.FrontendMessage) *corev1.AccessLog
 		query, isTruncated := c.getLoggedQuery(m.String)
 		info.Type = corev1.AccessLog_Entry_Info_Postgres_QUERY
 		info.IsTruncated = isTruncated
+		info.Statements = c.getLoggedStatements(m.String)
 		info.Details = &corev1.AccessLog_Entry_Info_Postgres_Query_{
 			Query: &corev1.AccessLog_Entry_Info_Postgres_Query{
 				Query: query,
@@ -756,6 +766,7 @@ func (c *dctx) getMessageLogInfo(msg pgproto3.FrontendMessage) *corev1.AccessLog
 		query, isTruncated := c.getLoggedQuery(m.Query)
 		info.Type = corev1.AccessLog_Entry_Info_Postgres_PARSE
 		info.IsTruncated = isTruncated
+		info.Statements = c.getLoggedStatements(m.Query)
 		info.Details = &corev1.AccessLog_Entry_Info_Postgres_Parse_{
 			Parse: &corev1.AccessLog_Entry_Info_Postgres_Parse{
 				Name:  m.Name,

@@ -393,6 +393,54 @@ func TestGetMessageLogInfo(t *testing.T) {
 		assert.Equal(t, "", info.GetQuery().Query)
 		assert.False(t, info.IsTruncated)
 	}
+
+	for _, pgCfg := range []*corev1.Service_Spec_Config_Postgres{
+		{},
+		{
+			Visibility: &corev1.Service_Spec_Config_Postgres_Visibility{
+				DisableQuery: true,
+			},
+		},
+		{
+			Visibility: &corev1.Service_Spec_Config_Postgres_Visibility{
+				StatementMode: corev1.Service_Spec_Config_Postgres_Visibility_ENABLED,
+			},
+		},
+	} {
+		c := newTestDctx(pgCfg, nil)
+
+		for _, msg := range []pgproto3.FrontendMessage{
+			&pgproto3.Query{String: "DELETE FROM users"},
+			&pgproto3.Parse{Name: "stmt", Query: "DELETE FROM users"},
+		} {
+			info := c.getMessageLogInfo(msg)
+			if assert.Len(t, info.Statements, 1, fmt.Sprintf("%T", msg)) {
+				assert.Equal(t, corev1.AccessLog_Entry_Info_Postgres_Statement_DELETE, info.Statements[0].Verb)
+				assert.Equal(t, []string{"users"}, info.Statements[0].Tables)
+				assert.False(t, info.Statements[0].HasWhere)
+			}
+		}
+
+		assert.Nil(t, c.getMessageLogInfo(&pgproto3.Query{String: "SELEC 1"}).Statements)
+		assert.Nil(t, c.getMessageLogInfo(&pgproto3.Bind{}).Statements)
+	}
+
+	{
+		c := newTestDctx(&corev1.Service_Spec_Config_Postgres{
+			Visibility: &corev1.Service_Spec_Config_Postgres_Visibility{
+				StatementMode: corev1.Service_Spec_Config_Postgres_Visibility_DISABLED,
+			},
+		}, nil)
+
+		for _, msg := range []pgproto3.FrontendMessage{
+			&pgproto3.Query{String: "DELETE FROM users"},
+			&pgproto3.Parse{Name: "stmt", Query: "DELETE FROM users"},
+		} {
+			info := c.getMessageLogInfo(msg)
+			assert.Nil(t, info.Statements, fmt.Sprintf("%T", msg))
+			assert.Equal(t, "DELETE FROM users", info.GetQuery().GetQuery()+info.GetParse().GetQuery())
+		}
+	}
 }
 
 func TestTruncateQuery(t *testing.T) {
