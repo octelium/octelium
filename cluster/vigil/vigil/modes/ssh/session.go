@@ -28,6 +28,7 @@ import (
 	"github.com/octelium/octelium/cluster/vigil/vigil/logentry"
 	"github.com/octelium/octelium/cluster/vigil/vigil/metricutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes"
+	"github.com/octelium/octelium/cluster/vigil/vigil/vigilutils"
 	"github.com/octelium/octelium/pkg/utils/utilrand"
 	"github.com/pkg/errors"
 	"go.uber.org/zap"
@@ -376,6 +377,7 @@ func (c *dctx) setLogSessionDownstreamReq(req *ssh.Request, sessionID string) er
 			return err
 		}
 		logE.Entry.Info.GetSsh().Type = corev1.AccessLog_Entry_Info_SSH_SESSION_REQUEST_EXEC
+		logE.Entry.Info.GetSsh().Program = vigilutils.GetCommandProgram(msg.Command)
 		logE.Entry.Info.GetSsh().Details = &corev1.AccessLog_Entry_Info_SSH_SessionRequestExec_{
 			SessionRequestExec: &corev1.AccessLog_Entry_Info_SSH_SessionRequestExec{
 				Command: msg.Command,

@@ -24,6 +24,7 @@ import (
 	"github.com/octelium/octelium/cluster/common/otelutils"
 	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares"
+	"github.com/octelium/octelium/cluster/vigil/vigil/vigilutils"
 	"golang.org/x/net/http/httpguts"
 )
 
@@ -114,7 +115,7 @@ func setKubernetesAccessLogInfo(logE *corev1.AccessLog,
 	case "exec":
 		qry := req.URL.Query()
 		k8sC.Container = qry.Get("container")
-		k8sC.Program = getKubernetesExecProgram(qry["command"])
+		k8sC.Program = vigilutils.GetCommandProgram(qry["command"]...)
 	case "attach", "log":
 		k8sC.Container = req.URL.Query().Get("container")
 	}
@@ -129,23 +130,4 @@ func getKubernetesLogType(phase logPhase) corev1.AccessLog_Entry_Info_Kubernetes
 	default:
 		return corev1.AccessLog_Entry_Info_Kubernetes_COMPLETE
 	}
-}
-
-func getKubernetesExecProgram(command []string) string {
-	for _, arg := range command {
-		for word := range strings.FieldsSeq(arg) {
-			if strings.Contains(word, "=") {
-				continue
-			}
-
-			word = strings.TrimRight(word, `/\`)
-			if idx := strings.LastIndexAny(word, `/\`); idx >= 0 {
-				word = word[idx+1:]
-			}
-
-			return word
-		}
-	}
-
-	return ""
 }

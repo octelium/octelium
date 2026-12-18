@@ -26,7 +26,6 @@ import (
 	"net/http/httptest"
 	"net/http/httputil"
 	"net/url"
-	"strings"
 	"testing"
 	"time"
 
@@ -133,31 +132,6 @@ func TestGetKubernetesStreamKind(t *testing.T) {
 	}
 }
 
-func TestGetKubernetesExecProgram(t *testing.T) {
-	for _, tc := range []struct {
-		command []string
-		program string
-	}{
-		{nil, ""},
-		{[]string{}, ""},
-		{[]string{"sh"}, "sh"},
-		{[]string{"/bin/sh", "-c", "curl -H 'Authorization: Bearer s3cr3t' https://example.com"}, "sh"},
-		{[]string{"/usr/bin/curl -H 'Authorization: Bearer s3cr3t' https://example.com/path"}, "curl"},
-		{[]string{"TOKEN=s3cr3t", "curl", "https://example.com"}, "curl"},
-		{[]string{"TOKEN=s3cr3t OTHER=s3cr3t /usr/bin/env"}, "env"},
-		{[]string{"--token=s3cr3t"}, ""},
-		{[]string{"TOKEN=s3cr3t"}, ""},
-		{[]string{"", " \t", "ls", "-la"}, "ls"},
-		{[]string{`C:\Windows\System32\cmd.exe`, "/c", "dir"}, "cmd.exe"},
-		{[]string{"./run.sh"}, "run.sh"},
-		{[]string{"/"}, ""},
-	} {
-		t.Run(strings.Join(tc.command, "|"), func(t *testing.T) {
-			assert.Equal(t, tc.program, getKubernetesExecProgram(tc.command))
-		})
-	}
-}
-
 func TestKubernetesAccessLogInfo(t *testing.T) {
 	for _, tc := range []struct {
 		name        string
@@ -170,6 +144,9 @@ func TestKubernetesAccessLogInfo(t *testing.T) {
 		{"Exec", http.MethodPost, tstK8sExecPath, "exec", "coredns", "sh"},
 		{"ExecNoContainer", http.MethodPost,
 			"/api/v1/namespaces/team/pods/app/exec?command=ls&command=-la", "exec", "", "ls"},
+		{"ExecAssignment", http.MethodPost,
+			"/api/v1/namespaces/team/pods/app/exec?container=app&command=TOKEN%3D%22my+s3cr3t%22+%2Fusr%2Fbin%2Fcurl",
+			"exec", "app", "curl"},
 		{"Attach", http.MethodPost,
 			"/api/v1/namespaces/team/pods/app/attach?container=app&command=ls", "attach", "app", ""},
 		{"Log", http.MethodGet, "/api/v1/namespaces/team/pods/app/log?container=app", "log", "app", ""},

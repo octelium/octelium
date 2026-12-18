@@ -95,33 +95,12 @@ func (c *dctx) handleDirectTCPIP(_ context.Context, nch ssh.NewChannel) {
 	if err != nil {
 		zap.L().Debug("Could not connect to remote addr",
 			zap.String("id", c.id), zap.String("addr", remoteAddr), zap.Error(err))
+		c.setLogDirectTCPIPStart(startTime, tcpIPReq, true)
 		return
 	}
 	defer conn.Close()
 
-	{
-		logE := logentry.InitializeLogEntry(&logentry.InitializeLogEntryOpts{
-			StartTime:       startTime,
-			IsAuthenticated: true,
-			IsAuthorized:    true,
-			ReqCtx:          c.i,
-			ConnectionID:    c.id,
-			Reason:          c.reasonInit,
-			Network:         c.network,
-		})
-		logE.Entry.Info.Type = &corev1.AccessLog_Entry_Info_Ssh{
-			Ssh: &corev1.AccessLog_Entry_Info_SSH{
-				Type: corev1.AccessLog_Entry_Info_SSH_DIRECT_TCPIP_START,
-				Details: &corev1.AccessLog_Entry_Info_SSH_DirectTCPIPStart_{
-					DirectTCPIPStart: &corev1.AccessLog_Entry_Info_SSH_DirectTCPIPStart{
-						Host: tcpIPReq.Host,
-						Port: int32(tcpIPReq.Port),
-					},
-				},
-			},
-		}
-		otelutils.EmitAccessLog(logE)
-	}
+	c.setLogDirectTCPIPStart(startTime, tcpIPReq, false)
 
 	errCh := make(chan error, 2)
 
@@ -187,4 +166,29 @@ func (c *dctx) handleDirectTCPIP(_ context.Context, nch ssh.NewChannel) {
 	}
 
 	zap.L().Debug("handleDirectTCPIP ended", zap.String("id", c.id))
+}
+
+func (c *dctx) setLogDirectTCPIPStart(startTime time.Time, tcpIPReq *reqDirectTCPIP, isFailed bool) {
+	logE := logentry.InitializeLogEntry(&logentry.InitializeLogEntryOpts{
+		StartTime:       startTime,
+		IsAuthenticated: true,
+		IsAuthorized:    true,
+		ReqCtx:          c.i,
+		ConnectionID:    c.id,
+		Reason:          c.reasonInit,
+		Network:         c.network,
+	})
+	logE.Entry.Info.Type = &corev1.AccessLog_Entry_Info_Ssh{
+		Ssh: &corev1.AccessLog_Entry_Info_SSH{
+			Type: corev1.AccessLog_Entry_Info_SSH_DIRECT_TCPIP_START,
+			Details: &corev1.AccessLog_Entry_Info_SSH_DirectTCPIPStart_{
+				DirectTCPIPStart: &corev1.AccessLog_Entry_Info_SSH_DirectTCPIPStart{
+					Host:     tcpIPReq.Host,
+					Port:     int32(tcpIPReq.Port),
+					IsFailed: isFailed,
+				},
+			},
+		},
+	}
+	otelutils.EmitAccessLog(logE)
 }
