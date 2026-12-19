@@ -468,9 +468,20 @@ func TestExpiredRefreshTokenIsNotUsed(t *testing.T) {
 }
 
 func TestNormalizeDomain(t *testing.T) {
-	client := newTestClient(t, WithDomain(" Example.COM. "), WithAccessToken("access"))
-	if client.Domain() != "example.com" {
-		t.Fatalf("expected example.com, got %q", client.Domain())
+	for _, tt := range []struct {
+		domain string
+		want   string
+	}{
+		{domain: " Example.COM. ", want: "example.com"},
+		{domain: " BÜCHER.Example. ", want: "xn--bcher-kva.example"},
+		{domain: "例え.テスト", want: "xn--r8jz45g.xn--zckzah"},
+	} {
+		t.Run(tt.domain, func(t *testing.T) {
+			client := newTestClient(t, WithDomain(tt.domain), WithAccessToken("access"))
+			if client.Domain() != tt.want {
+				t.Fatalf("expected %q, got %q", tt.want, client.Domain())
+			}
+		})
 	}
 }
 

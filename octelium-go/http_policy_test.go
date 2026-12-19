@@ -28,8 +28,12 @@ func TestAuthorizeHTTPRequest(t *testing.T) {
 	}{
 		{url: "https://example.com", allowed: true},
 		{url: "https://svc.example.com/path", allowed: true},
+		{url: "https://bücher.example.com", allowed: true},
+		{url: "https://xn--bcher-kva.example.com", allowed: true},
+		{url: "https://example。com", allowed: true},
 		{url: "https://notexample.com", allowed: false},
 		{url: "https://example.com.attacker.test", allowed: false},
+		{url: "https://example.com。attacker.test", allowed: false},
 		{url: "http://svc.example.com", allowed: false},
 	}
 
