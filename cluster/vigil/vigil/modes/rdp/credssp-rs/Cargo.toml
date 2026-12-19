@@ -14,7 +14,7 @@ name = "webrdp_credssp"
 crate-type = ["staticlib", "cdylib"]
 
 [dependencies]
-sspi = "0.21"
+sspi = "0.24"
 
 [profile.release]
 opt-level = 2

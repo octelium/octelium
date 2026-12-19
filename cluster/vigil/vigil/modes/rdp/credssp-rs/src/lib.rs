@@ -12,7 +12,7 @@ use std::slice;
 
 use sspi::credssp::{ClientMode, ClientState, CredSspClient, CredSspMode, TsRequest};
 use sspi::ntlm::NtlmConfig;
-use sspi::{AuthIdentity, Credentials, Secret, Username};
+use sspi::{AuthIdentity, Credentials, Username};
 
 const WEBRDP_OK: i32 = 0;
 const WEBRDP_ERR_INVALID_ARGUMENT: i32 = 1;
@@ -121,7 +121,7 @@ unsafe fn new_impl(
 
     let identity = AuthIdentity {
         username: uname,
-        password: Secret::from(password),
+        password: password.into(),
     };
 
     let client = CredSspClient::new(
@@ -210,7 +210,9 @@ unsafe fn step_impl(
         ClientState::FinalMessage(req) => (req, CREDSSP_STATE_FINAL),
     };
 
-    let mut buf = Vec::with_capacity(req.buffer_len() as usize);
+    let len = req.buffer_len()
+        .map_err(|e| (WEBRDP_ERR_CREDSSP, format!("encode TSRequest: {e}")))?;
+    let mut buf = Vec::with_capacity(len as usize);
     req.encode_ts_request(&mut buf)
         .map_err(|e| (WEBRDP_ERR_CREDSSP, format!("encode TSRequest: {e}")))?;
 
@@ -273,4 +275,75 @@ fn leak_bytes(v: Vec<u8>) -> (*mut u8, usize) {
     let len = boxed.len();
     let p = Box::into_raw(boxed) as *mut u8;
     (p, len)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io;
+    use sspi::credssp::{CredSspServer, CredentialsProxy, ServerMode, ServerState};
+
+    struct TestCredentials(AuthIdentity);
+
+    impl CredentialsProxy for TestCredentials {
+        type AuthenticationData = AuthIdentity;
+
+        fn auth_data_by_user(&mut self, username: &Username) -> io::Result<AuthIdentity> {
+            assert_eq!(username, &self.0.username);
+            Ok(self.0.clone())
+        }
+
+        fn auth_data(&mut self) -> io::Result<Vec<AuthIdentity>> {
+            Ok(vec![self.0.clone()])
+        }
+    }
+
+    #[test]
+    fn ntlm_credssp_handshake() {
+        let public_key = b"server public key";
+        let domain = b"DOMAIN";
+        let username = b"testuser";
+        let password = b"testpassword";
+        let target = b"TERMSRV/server";
+        let mut client = unsafe {
+            new_impl(
+                public_key.as_ptr(), public_key.len(),
+                domain.as_ptr(), domain.len(),
+                username.as_ptr(), username.len(),
+                password.as_ptr(), password.len(),
+                target.as_ptr(), target.len(),
+            ).unwrap()
+        };
+        let identity = AuthIdentity {
+            username: Username::new("testuser", Some("DOMAIN")).unwrap(),
+            password: String::from("testpassword").into(),
+        };
+        let mut server = CredSspServer::new(
+            public_key.to_vec(),
+            TestCredentials(identity.clone()),
+            ServerMode::Ntlm(NtlmConfig::default()),
+        ).unwrap();
+        let mut incoming = Vec::new();
+
+        for _ in 0..8 {
+            let (outgoing, state) = unsafe {
+                step_impl(&mut client, incoming.as_ptr(), incoming.len()).unwrap()
+            };
+            let request = TsRequest::from_buffer(&outgoing).unwrap();
+            match server.process(request).resolve_to_result().unwrap() {
+                ServerState::ReplyNeeded(reply) => {
+                    assert_eq!(state, CREDSSP_STATE_REPLY_NEEDED);
+                    incoming.clear();
+                    reply.encode_ts_request(&mut incoming).unwrap();
+                }
+                ServerState::Finished(received) => {
+                    assert_eq!(state, CREDSSP_STATE_FINAL);
+                    assert_eq!(received.username, identity.username);
+                    return;
+                }
+            }
+        }
+
+        panic!("CredSSP did not complete within eight round trips");
+    }
 }
