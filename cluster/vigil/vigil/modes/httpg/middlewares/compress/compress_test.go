@@ -25,6 +25,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/httputils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares"
@@ -41,24 +42,41 @@ func TestCompressionNegotiation(t *testing.T) {
 	require.Nil(t, err)
 	for _, tc := range []struct {
 		encoding string
-		want     bool
-	}{{"gzip", true}, {"", false}, {"identity", false}, {"gzip;q=0", false}} {
+		want     string
+	}{
+		{"gzip", "gzip"},
+		{"zstd", "zstd"},
+		{"", ""},
+		{"identity", ""},
+		{"gzip;q=0", ""},
+		{"zstd;q=0", ""},
+		{"gzip;q=1,zstd;q=0.5", "gzip"},
+		{"gzip;q=0.5,zstd;q=1", "zstd"},
+		{"gzip;q=0,zstd;q=1", "zstd"},
+		{"gzip;q=1,zstd;q=0", "gzip"},
+		{"gzip;q=0,zstd;q=0", ""},
+	} {
 		t.Run(tc.encoding, func(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, "/", nil)
 			req = req.WithContext(context.WithValue(t.Context(), middlewares.CtxRequestContext, &middlewares.RequestContext{}))
 			req.Header.Set("Accept-Encoding", tc.encoding)
 			rw := httptest.NewRecorder()
 			h.ServeHTTP(rw, req)
+			assert.Equal(t, tc.want, rw.Header().Get("Content-Encoding"))
 			got := rw.Body.Bytes()
-			if tc.want {
-				assert.Equal(t, "gzip", rw.Header().Get("Content-Encoding"))
+			switch tc.want {
+			case "gzip":
 				reader, err := gzip.NewReader(rw.Body)
 				require.Nil(t, err)
 				defer reader.Close()
 				got, err = io.ReadAll(reader)
 				require.Nil(t, err)
-			} else {
-				assert.Empty(t, rw.Header().Get("Content-Encoding"))
+			case "zstd":
+				reader, err := zstd.NewReader(nil)
+				require.Nil(t, err)
+				defer reader.Close()
+				got, err = reader.DecodeAll(got, nil)
+				require.Nil(t, err)
 			}
 			assert.Equal(t, body, string(got))
 		})
