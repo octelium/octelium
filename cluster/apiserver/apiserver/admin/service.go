@@ -315,6 +315,10 @@ func (s *Server) validateService(ctx context.Context,
 		return grpcutils.InvalidArg("Invalid Service mode: %d", svc.Spec.Mode)
 	}
 
+	if _, ok := corev1.Service_Spec_Criticality_name[int32(spec.Criticality)]; !ok {
+		return grpcutils.InvalidArg("Invalid Service criticality: %d", spec.Criticality)
+	}
+
 	if spec.Port != 0 {
 		if err := apivalidation.ValidatePort(int(spec.Port)); err != nil {
 			return err

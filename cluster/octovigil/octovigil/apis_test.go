@@ -2407,6 +2407,33 @@ func TestUnchangedIdentityStillReevaluatesAuthorization(t *testing.T) {
 	}
 }
 
+func TestAuthorizationServiceCriticality(t *testing.T) {
+	srv, coreC := newAuthorizationService(t)
+	di, err := srv.s.GetDownstreamInfo(t.Context(), "100.64.0.2")
+	assert.Nil(t, err)
+
+	additional := &coctovigilv1.Authorization{InlinePolicies: []*corev1.InlinePolicy{{
+		Name: "deny-critical", Spec: &corev1.Policy_Spec{Rules: []*corev1.Policy_Spec_Rule{{
+			Name: "deny-critical", Effect: corev1.Policy_Spec_Rule_DENY,
+			Condition: &corev1.Condition{Type: &corev1.Condition_Match{
+				Match: `has(ctx.service.spec.criticality) && ctx.service.spec.criticality in ["HIGH", "CRITICAL"]`,
+			}},
+		}}},
+	}}}
+
+	for _, criticality := range []corev1.Service_Spec_Criticality{
+		corev1.Service_Spec_CRITICALITY_UNSET, corev1.Service_Spec_LOW,
+		corev1.Service_Spec_HIGH, corev1.Service_Spec_CRITICAL, corev1.Service_Spec_MEDIUM,
+	} {
+		svc := pbutils.Clone(coreC.service).(*corev1.Service)
+		svc.Spec.Criticality = criticality
+		assert.Nil(t, srv.s.cache.SetService(svc))
+		resp, err := srv.s.DoAuthorize(t.Context(), srv.s.getReqCtx(di, nil, svc), additional)
+		assert.Nil(t, err)
+		assert.Equal(t, criticality < corev1.Service_Spec_HIGH, resp.IsAuthorized)
+	}
+}
+
 func TestAuthorizationRisk(t *testing.T) {
 	srv, coreC := newAuthorizationService(t)
 	di, err := srv.s.GetDownstreamInfo(t.Context(), "100.64.0.2")

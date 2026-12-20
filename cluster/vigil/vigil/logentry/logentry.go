@@ -63,9 +63,10 @@ func InitializeLogEntry(opts *InitializeLogEntryOpts) *corev1.AccessLog {
 					return corev1.AccessLog_Entry_Common_DENIED
 				}
 			}(),
-			Mode:        i.Service.Spec.Mode,
-			IsPublic:    i.Service.Spec.IsPublic,
-			IsAnonymous: i.Service.Spec.IsAnonymous,
+			Mode:               i.Service.Spec.Mode,
+			ServiceCriticality: i.Service.Spec.Criticality,
+			IsPublic:           i.Service.Spec.IsPublic,
+			IsAnonymous:        i.Service.Spec.IsAnonymous,
 
 			Reason: opts.Reason,
 

@@ -3525,6 +3525,36 @@ func TestServiceEmptyDirLifecycle(t *testing.T) {
 	}
 }
 
+func TestServiceCriticalityValidation(t *testing.T) {
+	s := &Server{}
+	for _, criticality := range []corev1.Service_Spec_Criticality{
+		corev1.Service_Spec_CRITICALITY_UNSET,
+		corev1.Service_Spec_LOW,
+		corev1.Service_Spec_MEDIUM,
+		corev1.Service_Spec_HIGH,
+		corev1.Service_Spec_CRITICAL,
+		-1, 5, math.MinInt32, math.MaxInt32,
+	} {
+		t.Run(criticality.String(), func(t *testing.T) {
+			svc := &corev1.Service{
+				Metadata: &metav1.Metadata{Name: "service.default"},
+				Spec: &corev1.Service_Spec{
+					Mode:        corev1.Service_Spec_TCP,
+					Criticality: criticality,
+					Config:      &corev1.Service_Spec_Config{},
+				},
+				Status: &corev1.Service_Status{},
+			}
+			err := s.validateService(t.Context(), svc)
+			if criticality >= corev1.Service_Spec_CRITICALITY_UNSET && criticality <= corev1.Service_Spec_CRITICAL {
+				assert.Nil(t, err)
+			} else {
+				assert.Equal(t, codes.InvalidArgument, status.Code(err))
+			}
+		})
+	}
+}
+
 func TestServiceModeValidation(t *testing.T) {
 	s := &Server{}
 	for _, mode := range []corev1.Service_Spec_Mode{

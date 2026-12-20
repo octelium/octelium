@@ -121,6 +121,31 @@ func TestNetworkUnavailableUpstream(t *testing.T) {
 	assert.Same(t, network, WithUpstream(network, conn))
 }
 
+func TestInitializeLogEntryServiceCriticality(t *testing.T) {
+	svc := &corev1.Service{
+		Metadata: &metav1.Metadata{Name: "service", Uid: "service"},
+		Spec:     &corev1.Service_Spec{Mode: corev1.Service_Spec_TCP},
+		Status:   &corev1.Service_Status{},
+	}
+	opts := &InitializeLogEntryOpts{
+		StartTime: time.Now(),
+		ReqCtx:    &corev1.RequestContext{Service: svc},
+	}
+	unclassified := InitializeLogEntry(opts)
+	svc.Spec.Criticality = corev1.Service_Spec_HIGH
+	denied := InitializeLogEntry(opts)
+	svc.Spec.Criticality = corev1.Service_Spec_CRITICAL
+	opts.IsAuthorized = true
+	allowed := InitializeLogEntry(opts)
+
+	assert.Equal(t, corev1.Service_Spec_CRITICALITY_UNSET, unclassified.Entry.Common.ServiceCriticality)
+	assert.Equal(t, corev1.Service_Spec_HIGH, denied.Entry.Common.ServiceCriticality)
+	assert.Equal(t, corev1.Service_Spec_CRITICAL, allowed.Entry.Common.ServiceCriticality)
+	data, err := pbutils.MarshalJSON(allowed, false)
+	require.Nil(t, err)
+	assert.Contains(t, string(data), `"serviceCriticality":"CRITICAL"`)
+}
+
 func TestInitializeLogEntryNetwork(t *testing.T) {
 	for _, allowed := range []bool{false, true} {
 		network := GetNetwork(&net.TCPAddr{IP: net.ParseIP("100.64.0.1"), Port: 54321})
