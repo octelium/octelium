@@ -29,6 +29,7 @@ import (
 
 	"github.com/octelium/octelium/apis/main/authv1"
 	"github.com/octelium/octelium/apis/main/corev1"
+	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/admin"
 	"github.com/octelium/octelium/cluster/common/tests"
@@ -243,6 +244,102 @@ func TestHandleLogin(t *testing.T) {
 		}
 	}
 
+}
+
+func TestLoginDefaultService(t *testing.T) {
+	ctx := t.Context()
+	srv, _, adminSrv := newWebAuthnTestEnv(t)
+	require.Nil(t, srv.ccCtl.Run(ctx))
+	usrT, err := tstuser.NewUserWeb(srv.octeliumC, adminSrv, nil, nil)
+	require.Nil(t, err)
+
+	setDefaultService := func(name string) {
+		t.Helper()
+		cc := srv.ccCtl.Get()
+		cc.Status = nil
+		cc.Spec.Authentication = &corev1.ClusterConfig_Spec_Authentication{
+			Login: &corev1.ClusterConfig_Spec_Authentication_Login{DefaultService: name},
+		}
+		_, err := adminSrv.UpdateClusterConfig(ctx, cc)
+		require.Nil(t, err)
+		require.Eventually(t, func() bool {
+			return srv.ccCtl.Get().Spec.GetAuthentication().GetLogin().GetDefaultService() == name
+		}, 5*time.Second, 10*time.Millisecond)
+	}
+
+	redirect := func(handler http.HandlerFunc, path string) string {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.AddCookie(&http.Cookie{Name: "octelium_rt", Value: string(usrT.GetAccessToken().RefreshToken)})
+		w := httptest.NewRecorder()
+		handler(w, req)
+		require.Equal(t, http.StatusSeeOther, w.Code)
+		return w.Header().Get("Location")
+	}
+
+	svc := tests.GenService("default")
+	svc.Spec.Mode = corev1.Service_Spec_WEB
+	svc.Spec.IsPublic = true
+	svc, err = adminSrv.CreateService(ctx, svc)
+	require.Nil(t, err)
+	name := strings.TrimSuffix(svc.Metadata.Name, ".default")
+	setDefaultService(name)
+	want := "https://" + name + "." + srv.domain
+	assert.Equal(t, want, redirect(srv.handleLogin, "/login"))
+	assert.Equal(t, want, redirect(srv.handleAuthSuccess, "/callback/success"))
+	assert.Equal(t, want, redirect(srv.handleAuthSuccess, "/callback/success?redirect=https://outside.test"))
+
+	target := "https://app." + srv.domain + "/items/a%2Fb?q=one%2Ftwo"
+	query := "?redirect=" + url.QueryEscape(target)
+	assert.Equal(t, target, redirect(srv.handleLogin, "/login"+query))
+	assert.Equal(t, target, redirect(srv.handleAuthSuccess, "/callback/success"+query))
+
+	for _, state := range []*loginState{nil, {}, {CallbackURL: target}} {
+		req := httptest.NewRequest(http.MethodGet, "/callback", nil)
+		w := httptest.NewRecorder()
+		require.Nil(t, srv.setAuthCallbackResponse(req, w, state, usrT.Session))
+		location, err := url.Parse(w.Header().Get("Location"))
+		require.Nil(t, err)
+		require.Equal(t, "/callback/success", location.Path)
+		if state != nil && state.CallbackURL != "" {
+			assert.Equal(t, target, location.Query().Get("redirect"))
+		} else {
+			assert.Equal(t, want, location.Query().Get("redirect"))
+		}
+	}
+
+	usrT.Session.Status.Authentication.Info = &corev1.Session_Status_Authentication_Info{
+		Type: corev1.Session_Status_Authentication_Info_AUTHENTICATOR,
+		Details: &corev1.Session_Status_Authentication_Info_Authenticator_{
+			Authenticator: &corev1.Session_Status_Authentication_Info_Authenticator{},
+		},
+	}
+	usrT.Session, err = srv.octeliumC.CoreC().UpdateSession(ctx, usrT.Session)
+	require.Nil(t, err)
+	require.Nil(t, srv.saveAuthenticatorCallbackState(ctx, usrT.Session, &loginState{}))
+	callback := redirect(srv.handleAuthSuccess, "/callback/success")
+	assert.Equal(t, want, redirect(srv.handleAuthSuccess, callback))
+
+	setDefaultService("")
+	assert.Equal(t, srv.getPortalURL(), redirect(srv.handleLogin, "/login"))
+
+	ns, err := adminSrv.CreateNamespace(ctx, tests.GenNamespace())
+	require.Nil(t, err)
+	svc = tests.GenService(ns.Metadata.Name)
+	svc.Spec.Mode = corev1.Service_Spec_HTTP
+	svc.Spec.IsPublic = true
+	svc, err = adminSrv.CreateService(ctx, svc)
+	require.Nil(t, err)
+	setDefaultService(svc.Metadata.Name)
+	assert.Equal(t, "https://"+svc.Metadata.Name+"."+srv.domain, redirect(srv.handleLogin, "/login"))
+
+	svc.Spec.IsPublic = false
+	_, err = adminSrv.UpdateService(ctx, svc)
+	require.Nil(t, err)
+	assert.Equal(t, srv.getPortalURL(), redirect(srv.handleLogin, "/login"))
+	_, err = adminSrv.DeleteService(ctx, &metav1.DeleteOptions{Name: svc.Metadata.Name})
+	require.Nil(t, err)
+	assert.Equal(t, srv.getPortalURL(), redirect(srv.handleAuthSuccess, "/callback/success"))
 }
 
 func TestHandleLoginPreservesEscapedRedirectTargets(t *testing.T) {

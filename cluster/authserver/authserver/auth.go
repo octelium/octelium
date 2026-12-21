@@ -383,7 +383,7 @@ func (s *server) setAuthCallbackResponse(r *http.Request, w http.ResponseWriter,
 
 	if state == nil {
 		s.setLoginCookies(w, accessToken, refreshToken, sess)
-		s.redirectToCallbackSuccess(w, r, s.getPortalURL())
+		s.redirectToCallbackSuccess(w, r, s.getDefaultServiceURL(ctx))
 		return nil
 	}
 
@@ -404,7 +404,7 @@ func (s *server) setAuthCallbackResponse(r *http.Request, w http.ResponseWriter,
 	if state.CallbackURL != "" {
 		s.redirectToCallbackSuccess(w, r, state.CallbackURL)
 	} else {
-		s.redirectToCallbackSuccess(w, r, s.getPortalURL())
+		s.redirectToCallbackSuccess(w, r, s.getDefaultServiceURL(ctx))
 	}
 
 	return nil
@@ -835,7 +835,7 @@ func (s *server) handleAuthSuccess(w http.ResponseWriter, r *http.Request) {
 				if state.CallbackURL != "" {
 					s.redirectToCallbackSuccess(w, r, state.CallbackURL)
 				} else {
-					s.redirectToCallbackSuccess(w, r, s.getPortalURL())
+					s.redirectToCallbackSuccess(w, r, s.getDefaultServiceURL(ctx))
 				}
 				return
 			}
@@ -845,7 +845,7 @@ func (s *server) handleAuthSuccess(w http.ResponseWriter, r *http.Request) {
 				CodeChallenge: state.CodeChallenge,
 			}); err != nil {
 				zap.L().Warn("Could not savePendingClientAuth", zap.Error(err))
-				s.redirectToPortal(w, r)
+				s.redirectToDefaultService(w, r)
 				return
 			}
 		} else {
@@ -858,13 +858,8 @@ func (s *server) handleAuthSuccess(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if redirectURL == "" {
-		s.redirectToPortal(w, r)
-		return
-	}
-
 	if !s.isURLSameClusterOrigin(redirectURL) {
-		s.redirectToPortal(w, r)
+		s.redirectToDefaultService(w, r)
 		return
 	}
 
@@ -903,7 +898,7 @@ func (s *server) handleClientApproval(w http.ResponseWriter, r *http.Request) {
 
 	if _, err := s.loadPendingClientAuth(ctx, sess); err != nil {
 		zap.L().Debug("Could not loadPendingClientAuth", zap.Error(err))
-		s.redirectToPortal(w, r)
+		s.redirectToDefaultService(w, r)
 		return
 	}
 
@@ -959,8 +954,7 @@ func (s *server) handleClientApprovalDecision(w http.ResponseWriter, r *http.Req
 		return
 	}
 
-	redirectURL := s.getPortalURL()
-
+	var redirectURL string
 	if req.IsApproved {
 		u, err := s.generateClientCallbackURL(ctx, sess, state.CallbackURL, state.CodeChallenge)
 		if err != nil {
@@ -970,6 +964,8 @@ func (s *server) handleClientApprovalDecision(w http.ResponseWriter, r *http.Req
 		}
 
 		redirectURL = u.String()
+	} else {
+		redirectURL = s.getDefaultServiceURL(ctx)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -1021,7 +1017,7 @@ func (s *server) handleAuthenticatorAuthenticate(w http.ResponseWriter, r *http.
 	}
 
 	if !ucorev1.ToSession(sess).ShouldRefresh() {
-		s.redirectToPortal(w, r)
+		s.redirectToDefaultService(w, r)
 		return
 	}
 
@@ -1031,7 +1027,6 @@ func (s *server) handleAuthenticatorAuthenticate(w http.ResponseWriter, r *http.
 	case corev1.Session_Status_REGISTRATION_REQUIRED:
 		s.redirectToAuthenticatorRegister(w, r)
 	default:
-		// s.redirectToPortal(w, r)
 		s.renderLoggedIn(w)
 	}
 }

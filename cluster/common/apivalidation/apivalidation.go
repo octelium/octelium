@@ -28,13 +28,17 @@ import (
 
 	"github.com/asaskevich/govalidator"
 	ua "github.com/mileusna/useragent"
+	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
+	"github.com/octelium/octelium/apis/rsc/rcorev1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/serr"
 	"github.com/octelium/octelium/cluster/common/grpcutils"
+	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/octelium/octelium/pkg/common/rgx"
+	"github.com/octelium/octelium/pkg/grpcerr"
 	"github.com/pkg/errors"
 	"k8s.io/apimachinery/pkg/util/validation"
 )
@@ -712,6 +716,41 @@ func ValidateEnvVarKey(key string) error {
 	}
 
 	return nil
+}
+
+func GetLoginDefaultService(ctx context.Context, c rcorev1.ResourceServiceClient, name string) (*corev1.Service, error) {
+	if err := ValidateName(name, 0, 1); err != nil {
+		return nil, grpcutils.InvalidArgWithErr(err)
+	}
+
+	fullName := vutils.GetServiceFullNameFromName(name)
+	if fullName == "default.default" {
+		return nil, grpcutils.InvalidArg("The login defaultService cannot be the authentication Service")
+	}
+
+	svc, err := c.GetService(ctx, &rmetav1.GetOptions{Name: fullName})
+	if err != nil {
+		if grpcerr.IsNotFound(err) {
+			return nil, grpcutils.InvalidArg("This Service does not exist: %s", name)
+		}
+		return nil, grpcutils.InternalWithErr(err)
+	}
+
+	_, namespace, _ := strings.Cut(fullName, ".")
+	if svc.GetMetadata().GetName() != fullName || svc.GetStatus().GetNamespaceRef().GetName() != namespace {
+		return nil, grpcutils.InvalidArg("Invalid login defaultService: %s", name)
+	}
+
+	if !svc.GetSpec().GetIsPublic() {
+		return nil, grpcutils.InvalidArg("The login defaultService must be public: %s", name)
+	}
+	switch svc.Spec.Mode {
+	case corev1.Service_Spec_WEB, corev1.Service_Spec_HTTP, corev1.Service_Spec_RDP_WEB:
+	default:
+		return nil, grpcutils.InvalidArg("The login defaultService must use WEB, HTTP or RDP_WEB mode: %s", name)
+	}
+
+	return svc, nil
 }
 
 func ValidateBrowserUserAgent(arg string) error {

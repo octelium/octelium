@@ -640,7 +640,17 @@ func (s *Server) validateAuthentication(ctx context.Context, c *corev1.ClusterCo
 
 func (s *Server) validateLogin(ctx context.Context,
 	login *corev1.ClusterConfig_Spec_Authentication_Login) error {
-	if login == nil || login.Icon == nil {
+	if login == nil {
+		return nil
+	}
+
+	if login.DefaultService != "" {
+		if _, err := apivalidation.GetLoginDefaultService(ctx, s.octeliumC.CoreC(), login.DefaultService); err != nil {
+			return err
+		}
+	}
+
+	if login.Icon == nil {
 		return nil
 	}
 

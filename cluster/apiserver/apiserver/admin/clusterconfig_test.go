@@ -1259,6 +1259,58 @@ func TestValidateClusterConfig(t *testing.T) {
 		}
 	})
 
+	t.Run("login-default-service", func(t *testing.T) {
+		svc := tests.GenService("default")
+		svc.Spec.Mode = corev1.Service_Spec_WEB
+		svc.Spec.IsPublic = true
+		_, err := srv.CreateService(ctx, svc)
+		assert.Nil(t, err)
+
+		private := tests.GenService("default")
+		private.Spec.Mode = corev1.Service_Spec_WEB
+		_, err = srv.CreateService(ctx, private)
+		assert.Nil(t, err)
+
+		auth := tests.GenService("default")
+		auth.Metadata.Name = "default.default"
+		auth.Spec.Mode = corev1.Service_Spec_WEB
+		auth.Spec.IsPublic = true
+		_, err = srv.DoCreateService(ctx, auth, true)
+		assert.Nil(t, err)
+
+		rdp := tests.GenService("default")
+		rdp.Spec.Mode = corev1.Service_Spec_RDP_WEB
+		rdp.Spec.IsPublic = true
+		rdp.Spec.Config.Upstream.Type = &corev1.Service_Spec_Config_Upstream_Url{Url: "rdp://localhost"}
+		_, err = srv.CreateService(ctx, rdp)
+		assert.Nil(t, err)
+
+		for _, tc := range []struct {
+			name  string
+			valid bool
+		}{
+			{name: "", valid: true},
+			{name: svc.Metadata.Name, valid: true},
+			{name: strings.TrimSuffix(svc.Metadata.Name, ".default"), valid: true},
+			{name: rdp.Metadata.Name, valid: true},
+			{name: private.Metadata.Name},
+			{name: "api.octelium"},
+			{name: "default"},
+			{name: "default.default"},
+			{name: "missing.default"},
+			{name: "https://outside.test"},
+			{name: "app.default/path"},
+			{name: "app.default.example.com"},
+		} {
+			cc := getTestClusterConfig(ctx, t, srv)
+			cc.Spec.Authentication = &corev1.ClusterConfig_Spec_Authentication{
+				Login: &corev1.ClusterConfig_Spec_Authentication_Login{DefaultService: tc.name},
+			}
+			err := srv.validateClusterConfig(ctx, cc)
+			assert.Equal(t, tc.valid, err == nil, "%s: %+v", tc.name, err)
+		}
+	})
+
 	t.Run("login", func(t *testing.T) {
 		svg := `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><circle cx="5" cy="5" r="4"/></svg>`
 		pngIcon := getTestLoginIconPNG(t)
