@@ -17,7 +17,9 @@
 package saml
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/xml"
 	"fmt"
 	"net/http"
@@ -36,6 +38,8 @@ import (
 	"github.com/pkg/errors"
 	"go.uber.org/zap"
 )
+
+const maxResponseComments = 32
 
 type Connector struct {
 	c         *corev1.IdentityProvider
@@ -99,6 +103,8 @@ func NewConnector(ctx context.Context, opts *utils.ProviderOpts) (*Connector, er
 		},
 	}
 
+	ret.sp.ValidateAudienceRestriction = ret.validateAudienceRestriction
+
 	return ret, nil
 }
 
@@ -143,6 +149,11 @@ func (c *Connector) HandleCallback(r *http.Request, login *utils.GetLoginRespons
 
 	conf := c.c.Spec.GetSaml()
 	reqID := login.ReqID
+
+	if err := checkResponse(r); err != nil {
+		return nil, err
+	}
+
 	assertion, err := c.sp.ParseResponse(r, []string{reqID})
 	if err != nil {
 		if merr, ok := err.(*saml.InvalidResponseError); ok {
@@ -156,6 +167,8 @@ func (c *Connector) HandleCallback(r *http.Request, login *utils.GetLoginRespons
 	if assertion == nil {
 		return nil, errors.Errorf("Nil assertion")
 	}
+
+	assertion.Signature = nil
 
 	var assertionStr string
 	if assertionBytes, err := xml.Marshal(assertion); err == nil {
@@ -194,6 +207,36 @@ func (c *Connector) HandleCallback(r *http.Request, login *utils.GetLoginRespons
 
 	return ret, nil
 
+}
+
+func checkResponse(r *http.Request) error {
+	responseBytes, err := base64.StdEncoding.DecodeString(r.PostFormValue("SAMLResponse"))
+	if err != nil {
+		return errors.Errorf("Could not decode the SAML response: %+v", err)
+	}
+
+	if bytes.Count(responseBytes, []byte("<!--")) > maxResponseComments {
+		return errors.Errorf("Too many comments in the SAML response")
+	}
+
+	return nil
+}
+
+func (c *Connector) validateAudienceRestriction(assertion *saml.Assertion) error {
+	restrictions := assertion.Conditions.AudienceRestrictions
+	if len(restrictions) == 0 {
+		return nil
+	}
+
+	for i := range restrictions {
+		for _, audience := range restrictions[i].AllAudiences() {
+			if audience.Value == c.sp.EntityID {
+				return nil
+			}
+		}
+	}
+
+	return errors.Errorf("The assertion audience does not include %s", c.sp.EntityID)
 }
 
 func getValStr(assertion *saml.Assertion, name string) string {
