@@ -26,6 +26,7 @@ import (
 	"github.com/octelium/octelium/apis/main/authv1"
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
+	"github.com/octelium/octelium/apis/rsc/rcorev1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/admin"
 	"github.com/octelium/octelium/cluster/authserver/authserver/authenticators"
@@ -39,6 +40,7 @@ import (
 	"github.com/pquerna/otp"
 	"github.com/pquerna/otp/totp"
 	"github.com/stretchr/testify/assert"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -371,6 +373,192 @@ func TestAuthenticatorRegistration(t *testing.T) {
 			assert.NotNil(t, err, "%+v", err)
 		}
 	}
+}
+
+type registrationTestCoreClient struct {
+	rcorev1.ResourceServiceClient
+	updateAuthenticatorErr error
+	updateSessionErr       error
+	preUpdateAuthenticator func(req *corev1.Authenticator)
+	updates                []string
+}
+
+func (c *registrationTestCoreClient) UpdateAuthenticator(ctx context.Context,
+	req *corev1.Authenticator, opts ...grpc.CallOption) (*corev1.Authenticator, error) {
+	c.updates = append(c.updates, "Authenticator")
+	if c.updateAuthenticatorErr != nil {
+		return nil, c.updateAuthenticatorErr
+	}
+	if c.preUpdateAuthenticator != nil {
+		c.preUpdateAuthenticator(req)
+	}
+	return c.ResourceServiceClient.UpdateAuthenticator(ctx, req, opts...)
+}
+
+func (c *registrationTestCoreClient) UpdateSession(ctx context.Context,
+	req *corev1.Session, opts ...grpc.CallOption) (*corev1.Session, error) {
+	c.updates = append(c.updates, "Session")
+	if c.updateSessionErr != nil {
+		return nil, c.updateSessionErr
+	}
+	return c.ResourceServiceClient.UpdateSession(ctx, req, opts...)
+}
+
+func TestAuthenticatorRegistrationAction(t *testing.T) {
+	ctx := context.Background()
+
+	tst, err := tests.Initialize(nil)
+	assert.Nil(t, err, "%+v", err)
+	t.Cleanup(func() {
+		tst.Destroy()
+	})
+	baseC := tst.C.OcteliumC
+	clusterCfg, err := baseC.CoreV1Utils().GetClusterConfig(ctx)
+	assert.Nil(t, err)
+
+	coreC := &registrationTestCoreClient{ResourceServiceClient: baseC.CoreC()}
+
+	srv, err := initServer(ctx, &passkeyTestClient{ClientInterface: baseC, coreC: coreC}, clusterCfg)
+	assert.Nil(t, err, "%+v", err)
+
+	adminSrv := admin.NewServer(&admin.Opts{
+		OcteliumC:  baseC,
+		IsEmbedded: true,
+	})
+
+	beginRegistration := func(t *testing.T, usrT *tstuser.User) *authv1.RegisterAuthenticatorFinishRequest {
+		t.Helper()
+
+		coreC.updateAuthenticatorErr = nil
+		coreC.updateSessionErr = nil
+		coreC.preUpdateAuthenticator = nil
+
+		authn, err := srv.doCreateAuthenticator(getCtxRT(usrT), &authv1.CreateAuthenticatorRequest{
+			Type: authv1.Authenticator_Status_TOTP,
+		})
+		assert.Nil(t, err, "%+v", err)
+
+		resp, err := srv.doRegisterAuthenticatorBegin(getCtxRT(usrT), &authv1.RegisterAuthenticatorBeginRequest{
+			AuthenticatorRef: umetav1.GetObjectReference(authn),
+		})
+		assert.Nil(t, err, "%+v", err)
+
+		k, err := otp.NewKeyFromURL(resp.ChallengeRequest.GetTotp().Url)
+		assert.Nil(t, err)
+
+		passcode, err := totp.GenerateCode(k.Secret(), time.Now())
+		assert.Nil(t, err)
+
+		coreC.updates = nil
+
+		return &authv1.RegisterAuthenticatorFinishRequest{
+			AuthenticatorRef: umetav1.GetObjectReference(authn),
+			ChallengeResponse: &authv1.ChallengeResponse{
+				Type: &authv1.ChallengeResponse_Totp{
+					Totp: &authv1.ChallengeResponse_TOTP{
+						Response: passcode,
+					},
+				},
+			},
+		}
+	}
+
+	newRegistration := func(t *testing.T,
+		action corev1.Session_Status_AuthenticatorAction) (*tstuser.User, *authv1.RegisterAuthenticatorFinishRequest) {
+		t.Helper()
+
+		usrT, err := tstuser.NewUserWeb(baseC, adminSrv, nil, nil)
+		assert.Nil(t, err, "%+v", err)
+
+		usrT.Session.Status.AuthenticatorAction = action
+		usrT.Session, err = baseC.CoreC().UpdateSession(ctx, usrT.Session)
+		assert.Nil(t, err)
+
+		return usrT, beginRegistration(t, usrT)
+	}
+
+	check := func(t *testing.T, usrT *tstuser.User, req *authv1.RegisterAuthenticatorFinishRequest,
+		isRegistered bool, action corev1.Session_Status_AuthenticatorAction) {
+		t.Helper()
+
+		authn, err := baseC.CoreC().GetAuthenticator(ctx, &rmetav1.GetOptions{Uid: req.AuthenticatorRef.Uid})
+		assert.Nil(t, err)
+		assert.Equal(t, isRegistered, authn.Status.IsRegistered)
+
+		sess, err := baseC.CoreC().GetSession(ctx, &rmetav1.GetOptions{Uid: usrT.Session.Metadata.Uid})
+		assert.Nil(t, err)
+		assert.Equal(t, action, sess.Status.AuthenticatorAction)
+	}
+
+	for _, action := range []corev1.Session_Status_AuthenticatorAction{
+		corev1.Session_Status_REGISTRATION_REQUIRED,
+		corev1.Session_Status_REGISTRATION_RECOMMENDED,
+	} {
+		t.Run(action.String(), func(t *testing.T) {
+			t.Run("Success", func(t *testing.T) {
+				usrT, req := newRegistration(t, action)
+
+				_, err := srv.doRegisterAuthenticatorFinish(getCtxRT(usrT), req)
+				assert.Nil(t, err, "%+v", err)
+				assert.Equal(t, []string{"Authenticator", "Session"}, coreC.updates)
+				check(t, usrT, req, true, corev1.Session_Status_AUTHENTICATOR_ACTION_UNSET)
+			})
+
+			t.Run("UpdateAuthenticatorError", func(t *testing.T) {
+				usrT, req := newRegistration(t, action)
+				coreC.updateAuthenticatorErr = status.Error(codes.Internal, "internal")
+
+				_, err := srv.doRegisterAuthenticatorFinish(getCtxRT(usrT), req)
+				assert.True(t, grpcerr.IsInternal(err), "%+v", err)
+				check(t, usrT, req, false, action)
+
+				coreC.updateAuthenticatorErr = nil
+
+				_, err = srv.doRegisterAuthenticatorFinish(getCtxRT(usrT), req)
+				assert.Nil(t, err, "%+v", err)
+				check(t, usrT, req, true, corev1.Session_Status_AUTHENTICATOR_ACTION_UNSET)
+			})
+
+			t.Run("UpdateAuthenticatorConflict", func(t *testing.T) {
+				usrT, req := newRegistration(t, action)
+				coreC.preUpdateAuthenticator = func(req *corev1.Authenticator) {
+					authn, err := baseC.CoreC().GetAuthenticator(ctx, &rmetav1.GetOptions{Uid: req.Metadata.Uid})
+					assert.Nil(t, err)
+					authn.Spec.DisplayName = "changed"
+					_, err = baseC.CoreC().UpdateAuthenticator(ctx, authn)
+					assert.Nil(t, err)
+				}
+
+				_, err := srv.doRegisterAuthenticatorFinish(getCtxRT(usrT), req)
+				assert.NotNil(t, err)
+				check(t, usrT, req, false, action)
+			})
+
+			t.Run("UpdateSessionError", func(t *testing.T) {
+				usrT, req := newRegistration(t, action)
+				coreC.updateSessionErr = status.Error(codes.Internal, "internal")
+
+				_, err := srv.doRegisterAuthenticatorFinish(getCtxRT(usrT), req)
+				assert.True(t, grpcerr.IsInternal(err), "%+v", err)
+				check(t, usrT, req, true, action)
+
+				req = beginRegistration(t, usrT)
+
+				_, err = srv.doRegisterAuthenticatorFinish(getCtxRT(usrT), req)
+				assert.Nil(t, err, "%+v", err)
+				check(t, usrT, req, true, corev1.Session_Status_AUTHENTICATOR_ACTION_UNSET)
+			})
+		})
+	}
+
+	t.Run("ActionUnset", func(t *testing.T) {
+		usrT, req := newRegistration(t, corev1.Session_Status_AUTHENTICATOR_ACTION_UNSET)
+
+		_, err := srv.doRegisterAuthenticatorFinish(getCtxRT(usrT), req)
+		assert.Nil(t, err, "%+v", err)
+		assert.Equal(t, []string{"Authenticator"}, coreC.updates)
+		check(t, usrT, req, true, corev1.Session_Status_AUTHENTICATOR_ACTION_UNSET)
+	})
 }
 
 func TestIsAuthenticationAttemptTimeoutExceeded(t *testing.T) {

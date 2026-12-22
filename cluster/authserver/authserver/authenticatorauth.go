@@ -796,6 +796,11 @@ func (s *server) doRegisterAuthenticatorFinish(ctx context.Context,
 		authn.Status.DeviceRef = sess.Status.DeviceRef
 	}
 
+	_, err = s.octeliumC.CoreC().UpdateAuthenticator(ctx, authn)
+	if err != nil {
+		return nil, s.errInternalErr(err)
+	}
+
 	switch sess.Status.AuthenticatorAction {
 	case corev1.Session_Status_REGISTRATION_RECOMMENDED,
 		corev1.Session_Status_REGISTRATION_REQUIRED:
@@ -809,11 +814,6 @@ func (s *server) doRegisterAuthenticatorFinish(ctx context.Context,
 		if err != nil {
 			return nil, s.errInternalErr(err)
 		}
-	}
-
-	authn, err = s.octeliumC.CoreC().UpdateAuthenticator(ctx, authn)
-	if err != nil {
-		return nil, s.errInternalErr(err)
 	}
 
 	return &authv1.RegisterAuthenticatorFinishResponse{}, nil
