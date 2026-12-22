@@ -1022,6 +1022,10 @@ func (s *server) handleAuthenticatorAuthenticate(w http.ResponseWriter, r *http.
 		s.renderLoggedIn(w)
 		return
 	case corev1.Session_Status_REGISTRATION_REQUIRED:
+		if s.mustAuthenticateBeforeRegistration(r.Context(), sess) {
+			s.renderLoggedIn(w)
+			return
+		}
 		s.redirectToAuthenticatorRegister(w, r)
 		return
 	}
@@ -1061,14 +1065,22 @@ func (s *server) handleAuthenticatorRegister(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	switch sess.Status.AuthenticatorAction {
-	case corev1.Session_Status_REGISTRATION_REQUIRED:
-		s.renderLoggedIn(w)
-	case corev1.Session_Status_AUTHENTICATION_REQUIRED:
+	if sess.Status.AuthenticatorAction == corev1.Session_Status_AUTHENTICATION_REQUIRED {
 		s.redirectToAuthenticatorAuthenticate(w, r)
-	default:
-		s.renderLoggedIn(w)
+		return
 	}
+
+	if !s.mustAuthenticateBeforeRegistration(r.Context(), sess) {
+		s.renderLoggedIn(w)
+		return
+	}
+
+	if sess.Status.AuthenticatorAction == corev1.Session_Status_REGISTRATION_REQUIRED {
+		s.redirectToAuthenticatorAuthenticate(w, r)
+		return
+	}
+
+	s.redirectToAuthenticateBeforeRegistration(w, r)
 }
 
 func (s *server) doAuthenticatorEnforcementRule(ctx context.Context,

@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 	"time"
 
@@ -28,9 +29,11 @@ import (
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
+	"github.com/octelium/octelium/cluster/common/sessionc"
 	"github.com/octelium/octelium/cluster/common/tests/tstuser"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	"github.com/octelium/octelium/pkg/common/pbutils"
+	"github.com/octelium/octelium/pkg/grpcerr"
 	"github.com/octelium/octelium/pkg/utils/utilrand"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -236,4 +239,238 @@ func TestAuthenticatorRequirementTPM(t *testing.T) {
 	}
 
 	assert.NotNil(t, tk.authenticate(t, c, authn))
+}
+
+func setTstLastAuthenticator(t *testing.T, srv *server, uid string,
+	typ corev1.Authenticator_Status_Type, age time.Duration) {
+	t.Helper()
+
+	ctx := context.Background()
+	sess, err := srv.octeliumC.CoreC().GetSession(ctx, &rmetav1.GetOptions{Uid: uid})
+	require.Nil(t, err)
+
+	sess.Status.LastAuthentications = []*corev1.Session_Status_Authentication{
+		{
+			SetAt: pbutils.Timestamp(time.Now().Add(-age)),
+			Info: &corev1.Session_Status_Authentication_Info{
+				Type: corev1.Session_Status_Authentication_Info_AUTHENTICATOR,
+				Details: &corev1.Session_Status_Authentication_Info_Authenticator_{
+					Authenticator: &corev1.Session_Status_Authentication_Info_Authenticator{
+						Type: typ,
+					},
+				},
+			},
+		},
+	}
+
+	_, err = srv.octeliumC.CoreC().UpdateSession(ctx, sess)
+	require.Nil(t, err)
+}
+
+func TestAuthenticatorChange(t *testing.T) {
+	ctx := context.Background()
+	srv, _, adminSrv := newWebAuthnTestEnv(t)
+
+	create := func(c *tstDeviceSession, typ authv1.Authenticator_Status_Type) error {
+		_, err := srv.doCreateAuthenticator(c.ctx(), &authv1.CreateAuthenticatorRequest{Type: typ})
+		return err
+	}
+	begin := func(c *tstDeviceSession, authn *corev1.Authenticator) error {
+		_, err := srv.doRegisterAuthenticatorBegin(c.ctx(), &authv1.RegisterAuthenticatorBeginRequest{
+			AuthenticatorRef: umetav1.GetObjectReference(authn),
+		})
+		return err
+	}
+	del := func(c *tstDeviceSession, authn *corev1.Authenticator) error {
+		_, err := srv.doDeleteAuthenticator(c.ctx(), &metav1.DeleteOptions{Uid: authn.Metadata.Uid})
+		return err
+	}
+	setUnregistered := func(authn *corev1.Authenticator) {
+		authn.Status.IsRegistered = false
+	}
+	newBrowser := func(t *testing.T, usrT *tstuser.User) *tstDeviceSession {
+		return newTstDeviceSession(t, srv, usrT, &sessionc.CreateSessionOpts{
+			SessType:  corev1.Session_Status_CLIENTLESS,
+			IsBrowser: true,
+		})
+	}
+	checkDenied := func(t *testing.T, err error) {
+		t.Helper()
+		assert.True(t, grpcerr.IsPermissionDenied(err), "%+v", err)
+		assert.Contains(t, fmt.Sprintf("%v", err), "Authenticate with one of your FIDO or TOTP Authenticators first")
+	}
+
+	fidoType := corev1.Authenticator_Status_FIDO
+	totpType := corev1.Authenticator_Status_TOTP
+	tpmType := corev1.Authenticator_Status_TPM
+
+	for _, tc := range []struct {
+		name    string
+		newSess func(t *testing.T, usrT *tstuser.User) *tstDeviceSession
+	}{
+		{"browser", newBrowser},
+		{"client", func(t *testing.T, usrT *tstuser.User) *tstDeviceSession {
+			return newTstDeviceSession(t, srv, usrT, nil)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			usrT := newTstHumanClient(t, srv, adminSrv)
+			c := tc.newSess(t, usrT)
+			key := createTstDeviceAuthenticator(t, srv, usrT, fidoType, nil, nil)
+			pending := createTstDeviceAuthenticator(t, srv, usrT, totpType, nil, setUnregistered)
+
+			checkUnproved := func(t *testing.T) {
+				t.Helper()
+				checkDenied(t, create(c, authv1.Authenticator_Status_TOTP))
+				checkDenied(t, begin(c, pending))
+				checkDenied(t, del(c, key))
+			}
+
+			checkUnproved(t)
+			setTstLastAuthenticator(t, srv, c.uid, tpmType, 0)
+			checkUnproved(t)
+			setTstLastAuthenticator(t, srv, c.uid, totpType, maxAuthenticatorChangeAge+time.Minute)
+			checkUnproved(t)
+
+			setTstLastAuthenticator(t, srv, c.uid, fidoType, maxAuthenticatorChangeAge-time.Minute)
+			assert.Nil(t, create(c, authv1.Authenticator_Status_TOTP))
+			assert.Nil(t, begin(c, pending))
+			assert.Nil(t, del(c, key))
+
+			other := tc.newSess(t, usrT)
+			assert.Nil(t, create(other, authv1.Authenticator_Status_TOTP))
+			assert.Nil(t, begin(other, pending))
+			assert.Nil(t, del(other, pending))
+		})
+	}
+
+	t.Run("browser FIDO", func(t *testing.T) {
+		usrT := newTstHumanClient(t, srv, adminSrv)
+		createTstDeviceAuthenticator(t, srv, usrT, totpType, nil, nil)
+		c := newBrowser(t, usrT)
+		checkDenied(t, create(c, authv1.Authenticator_Status_FIDO))
+		setTstLastAuthenticator(t, srv, c.uid, totpType, 0)
+		assert.Nil(t, create(c, authv1.Authenticator_Status_FIDO))
+	})
+
+	t.Run("unusable Authenticators", func(t *testing.T) {
+		usrT := newTstHumanClient(t, srv, adminSrv)
+		createTstDeviceAuthenticator(t, srv, usrT, tpmType, nil, nil)
+		createTstDeviceAuthenticator(t, srv, usrT, totpType, nil, setUnregistered)
+		for _, state := range []corev1.Authenticator_Spec_State{
+			corev1.Authenticator_Spec_PENDING, corev1.Authenticator_Spec_REJECTED,
+		} {
+			createTstDeviceAuthenticator(t, srv, usrT, fidoType, nil, func(authn *corev1.Authenticator) {
+				authn.Spec.State = state
+			})
+		}
+
+		assert.Nil(t, create(newBrowser(t, usrT), authv1.Authenticator_Status_FIDO))
+	})
+
+	t.Run("TPM", func(t *testing.T) {
+		usrT := newTstHumanClient(t, srv, adminSrv)
+		createTstDeviceAuthenticator(t, srv, usrT, fidoType, nil, nil)
+		c := newTstDeviceSession(t, srv, usrT, nil)
+		c.registerDevice(t, newTstDeviceInfo())
+
+		authnT, err := srv.doCreateAuthenticator(c.ctx(), &authv1.CreateAuthenticatorRequest{
+			Type: authv1.Authenticator_Status_TPM,
+		})
+		require.Nil(t, err, "%+v", err)
+		authn, err := srv.octeliumC.CoreC().GetAuthenticator(ctx, &rmetav1.GetOptions{Uid: authnT.Metadata.Uid})
+		require.Nil(t, err)
+		tk := newTstVirtualTPM(t)
+		tk.register(t, c, authn)
+		assert.Nil(t, tk.authenticate(t, c, authn))
+
+		checkDenied(t, create(c, authv1.Authenticator_Status_TOTP))
+		assert.Nil(t, del(c, authn))
+	})
+
+	t.Run("client TOTP", func(t *testing.T) {
+		usrT := newTstHumanClient(t, srv, adminSrv)
+		c := newTstDeviceSession(t, srv, usrT, nil)
+		authnT, err := srv.doCreateAuthenticator(c.ctx(), &authv1.CreateAuthenticatorRequest{
+			Type: authv1.Authenticator_Status_TOTP,
+		})
+		require.Nil(t, err, "%+v", err)
+		authn, err := srv.octeliumC.CoreC().GetAuthenticator(ctx, &rmetav1.GetOptions{Uid: authnT.Metadata.Uid})
+		require.Nil(t, err)
+		secret := registerTstTOTP(t, c, authn)
+
+		checkDenied(t, create(c, authv1.Authenticator_Status_TOTP))
+		checkDenied(t, del(c, authn))
+		assert.Nil(t, authenticateTstTOTP(t, c, authn, secret))
+		assert.Nil(t, create(c, authv1.Authenticator_Status_TOTP))
+		assert.Nil(t, del(c, authn))
+	})
+}
+
+func TestHandleAuthenticatorRegister(t *testing.T) {
+	srv, _, adminSrv := newWebAuthnTestEnv(t)
+
+	usrT, err := tstuser.NewUserWeb(srv.octeliumC, adminSrv, nil, nil)
+	require.Nil(t, err)
+
+	const query = "?redirect=https%3A%2F%2Fapp.example.com"
+	authenticateURL := fmt.Sprintf("%s/authenticators/authenticate", srv.rootURL)
+	stepUpURL := fmt.Sprintf("%s?octelium_step_up=FIDO%%2CTOTP&redirect=%s",
+		authenticateURL, url.QueryEscape(srv.rootURL+"/authenticators/register"))
+
+	unset := corev1.Session_Status_AUTHENTICATOR_ACTION_UNSET
+	required := corev1.Session_Status_REGISTRATION_REQUIRED
+	recommended := corev1.Session_Status_REGISTRATION_RECOMMENDED
+
+	do := func(t *testing.T, fn http.HandlerFunc, location string) {
+		t.Helper()
+
+		req := httptest.NewRequest("GET", "http://localhost/authenticators"+query, nil)
+		req.AddCookie(&http.Cookie{
+			Name:  "octelium_rt",
+			Value: usrT.GetAccessToken().RefreshToken,
+			Path:  "/",
+		})
+		w := httptest.NewRecorder()
+		fn(w, req)
+
+		if location == "" {
+			assert.Equal(t, http.StatusOK, w.Code)
+		} else {
+			assert.Equal(t, http.StatusSeeOther, w.Code)
+		}
+		assert.Equal(t, location, w.Header().Get("Location"))
+	}
+
+	for _, action := range []corev1.Session_Status_AuthenticatorAction{unset, recommended, required} {
+		setTstAuthenticatorAction(t, srv, usrT.Session.Metadata.Uid, action, nil)
+		do(t, srv.handleAuthenticatorRegister, "")
+	}
+	do(t, srv.handleAuthenticatorAuthenticate, srv.rootURL+"/authenticators/register"+query)
+
+	createTstDeviceAuthenticator(t, srv, usrT, corev1.Authenticator_Status_TOTP, nil, nil)
+
+	for _, tc := range []struct {
+		action   corev1.Session_Status_AuthenticatorAction
+		location string
+	}{
+		{unset, stepUpURL},
+		{recommended, stepUpURL},
+		{required, authenticateURL + query},
+		{corev1.Session_Status_AUTHENTICATION_REQUIRED, authenticateURL + query},
+	} {
+		setTstAuthenticatorAction(t, srv, usrT.Session.Metadata.Uid, tc.action, nil)
+		do(t, srv.handleAuthenticatorRegister, tc.location)
+	}
+
+	setTstAuthenticatorAction(t, srv, usrT.Session.Metadata.Uid, required, nil)
+	do(t, srv.handleAuthenticatorAuthenticate, "")
+
+	setTstLastAuthenticator(t, srv, usrT.Session.Metadata.Uid, corev1.Authenticator_Status_TOTP, 0)
+	for _, action := range []corev1.Session_Status_AuthenticatorAction{unset, recommended, required} {
+		setTstAuthenticatorAction(t, srv, usrT.Session.Metadata.Uid, action, nil)
+		do(t, srv.handleAuthenticatorRegister, "")
+	}
+
+	assert.True(t, srv.isURLSameClusterOrigin(srv.rootURL+"/authenticators/register"))
 }

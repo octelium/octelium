@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/asaskevich/govalidator"
 	"github.com/octelium/octelium/apis/main/authv1"
@@ -28,13 +29,16 @@ import (
 	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/common/apivalidation"
+	"github.com/octelium/octelium/cluster/common/grpcutils"
 	"github.com/octelium/octelium/cluster/common/urscsrv"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	"github.com/octelium/octelium/pkg/grpcerr"
 	"github.com/octelium/octelium/pkg/utils/utilrand"
+	"go.uber.org/zap"
 )
 
 const maxAuthenticatorPerUser = 32
+const maxAuthenticatorChangeAge = 15 * time.Minute
 
 func (s *server) doCreateAuthenticator(ctx context.Context,
 	req *authv1.CreateAuthenticatorRequest) (*authv1.Authenticator, error) {
@@ -80,6 +84,10 @@ func (s *server) doCreateAuthenticator(ctx context.Context,
 		}
 	default:
 		return nil, s.errInvalidArg("Unknown type")
+	}
+
+	if err := s.checkAuthenticatorRegistration(ctx, sess, corev1.Authenticator_Status_Type(req.Type)); err != nil {
+		return nil, err
 	}
 
 	{
@@ -147,6 +155,84 @@ func isDeviceProof(authn *corev1.Authenticator) bool {
 		authn.Status.IsRegistered &&
 		authn.Status.DeviceRef != nil &&
 		authn.Spec.State == corev1.Authenticator_Spec_ACTIVE
+}
+
+func isUserAuthenticatorType(typ corev1.Authenticator_Status_Type) bool {
+	switch typ {
+	case corev1.Authenticator_Status_FIDO, corev1.Authenticator_Status_TOTP:
+		return true
+	default:
+		return false
+	}
+}
+
+func isActiveUserAuthenticator(authn *corev1.Authenticator) bool {
+	return isUserAuthenticatorType(authn.Status.Type) &&
+		authn.Status.IsRegistered &&
+		authn.Spec.State == corev1.Authenticator_Spec_ACTIVE
+}
+
+func hasRecentUserAuthenticator(sess *corev1.Session) bool {
+	minSetAt := time.Now().Add(-maxAuthenticatorChangeAge)
+
+	isRecent := func(itm *corev1.Session_Status_Authentication) bool {
+		return isUserAuthenticatorType(itm.GetInfo().GetAuthenticator().GetType()) &&
+			itm.SetAt.IsValid() && itm.SetAt.AsTime().After(minSetAt)
+	}
+
+	return isRecent(sess.Status.Authentication) ||
+		slices.ContainsFunc(sess.Status.LastAuthentications, isRecent)
+}
+
+func (s *server) needsUserAuthenticator(ctx context.Context, sess *corev1.Session) (bool, error) {
+	if hasRecentUserAuthenticator(sess) {
+		return false, nil
+	}
+
+	itmList, err := s.octeliumC.CoreC().ListAuthenticator(ctx, &rmetav1.ListOptions{
+		Filters: []*rmetav1.ListOptions_Filter{
+			urscsrv.FilterStatusUserUID(sess.Status.UserRef.Uid),
+			urscsrv.FilterFieldBooleanTrue("status.isRegistered"),
+		},
+	})
+	if err != nil {
+		return false, err
+	}
+
+	return slices.ContainsFunc(itmList.Items, isActiveUserAuthenticator), nil
+}
+
+func (s *server) mustAuthenticateBeforeRegistration(ctx context.Context, sess *corev1.Session) bool {
+	ret, err := s.needsUserAuthenticator(ctx, sess)
+	if err != nil {
+		zap.L().Warn("Could not check whether the Session needs an Authenticator authentication",
+			zap.String("sess", sess.Metadata.Name), zap.Error(err))
+		return false
+	}
+
+	return ret
+}
+
+func (s *server) checkAuthenticatorRegistration(ctx context.Context,
+	sess *corev1.Session, typ corev1.Authenticator_Status_Type) error {
+	if !isUserAuthenticatorType(typ) {
+		return nil
+	}
+
+	needsAuthenticator, err := s.needsUserAuthenticator(ctx, sess)
+	if err != nil {
+		return s.errInternalErr(err)
+	}
+	if needsAuthenticator {
+		return errUserAuthenticatorRequired()
+	}
+
+	return nil
+}
+
+func errUserAuthenticatorRequired() error {
+	return grpcutils.PermissionDenied(
+		"Authenticate with one of your FIDO or TOTP Authenticators first. Use the browser if this Session cannot use them")
 }
 
 func (s *server) toAuthenticator(i *corev1.Authenticator) *authv1.Authenticator {
@@ -243,6 +329,10 @@ func (s *server) doDeleteAuthenticator(ctx context.Context,
 	if isDeviceProof(authn) &&
 		(sess.Status.DeviceRef == nil || sess.Status.DeviceRef.Uid != authn.Status.DeviceRef.Uid) {
 		return nil, s.errPermissionDenied("This Authenticator can only be deleted from its Device")
+	}
+
+	if isActiveUserAuthenticator(authn) && !hasRecentUserAuthenticator(sess) {
+		return nil, errUserAuthenticatorRequired()
 	}
 
 	_, err = s.octeliumC.CoreC().DeleteAuthenticator(ctx, apivalidation.ObjectToRDeleteOptions(authn))

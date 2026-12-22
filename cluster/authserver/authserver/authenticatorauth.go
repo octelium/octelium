@@ -542,6 +542,10 @@ func (s *server) doRegisterAuthenticatorBegin(ctx context.Context,
 		return nil, s.errInvalidArg("Authenticator already registered")
 	}
 
+	if err := s.checkAuthenticatorRegistration(ctx, sess, authn.Status.Type); err != nil {
+		return nil, err
+	}
+
 	authn.Status.AuthenticationAttempt = nil
 	authn.Status.LastAuthenticationAttempts = nil
 

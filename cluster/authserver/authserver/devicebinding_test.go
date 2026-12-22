@@ -744,7 +744,9 @@ func TestDeleteDeviceAuthenticator(t *testing.T) {
 			createTstDeviceAuthenticator(t, srv, e.usrT, corev1.Authenticator_Status_TOTP, e.deviceRef, nil),
 			createTstDeviceAuthenticator(t, srv, e.usrT, corev1.Authenticator_Status_FIDO, e.deviceRef, nil),
 		} {
-			assert.Nil(t, del(newTstDeviceSession(t, srv, e.usrT, nil), authn))
+			c := newTstDeviceSession(t, srv, e.usrT, nil)
+			setTstLastAuthenticator(t, srv, c.uid, corev1.Authenticator_Status_TOTP, 0)
+			assert.Nil(t, del(c, authn))
 			assertExists(t, authn, false)
 		}
 	})

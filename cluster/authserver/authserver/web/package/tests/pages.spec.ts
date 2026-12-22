@@ -188,6 +188,24 @@ test("reports a failed delete", async ({ page }) => {
     .toHaveText("Could not delete the Authenticator. Please try again.");
 });
 
+test("asks to authenticate before deleting an Authenticator", async ({ page }) => {
+  await page.route("**/octelium.api.main.auth.v1.MainService/**", (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "application/grpc-web+proto",
+      headers: { "grpc-status": "7", "grpc-message": "Authenticate%20first" },
+    }),
+  );
+  await load(page, "/authenticators");
+  await button(page, "Delete").first().click();
+  const request = page.waitForRequest(/\/authenticators\/authenticate\?/);
+  await page.getByRole("dialog").getByRole("button", { name: "Delete" }).click();
+  const query = new URL((await request).url()).searchParams;
+  expect(query.get("octelium_step_up")).toBe("FIDO,TOTP");
+  expect(query.get("redirect")).toBe(`${new URL(page.url()).origin}/authenticators`);
+  await expect(heading(page, "Verify your identity")).toBeVisible();
+});
+
 test("offers to register the first Authenticator", async ({ page }) => {
   await load(page, "/authenticators", { items: [] });
   await expect(heading(page, "No Authenticators yet")).toBeVisible();
@@ -203,9 +221,10 @@ test("labels the main Authenticator of the Session", async ({ page }) => {
 
 test("lists only the Authenticators accepted by the step-up", async ({ page }) => {
   await load(page, "/authenticators/authenticate?octelium_step_up=FIDO,TPM&redirect=https%3A%2F%2Fapp.example.com");
-  await expect(heading(page, "Your Authenticators")).toBeVisible();
+  await expect(heading(page, "Verify your identity")).toBeVisible();
   await expect(page.getByText("My FIDO Key", { exact: true })).toBeVisible();
   await expect(page.getByText("Google Authenticator", { exact: true })).toHaveCount(0);
+  await expect(page.getByRole("link", { name: "Register an Authenticator" })).toHaveCount(0);
   await expect(page).toHaveURL(/\/authenticators\/authenticate$/);
 });
 

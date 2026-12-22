@@ -542,6 +542,13 @@ func TestAuthenticatorRegistrationAction(t *testing.T) {
 				assert.True(t, grpcerr.IsInternal(err), "%+v", err)
 				check(t, usrT, req, true, action)
 
+				coreC.updateSessionErr = nil
+				_, err = srv.doCreateAuthenticator(getCtxRT(usrT), &authv1.CreateAuthenticatorRequest{
+					Type: authv1.Authenticator_Status_TOTP,
+				})
+				assert.True(t, grpcerr.IsPermissionDenied(err), "%+v", err)
+
+				setTstLastAuthenticator(t, srv, usrT.Session.Metadata.Uid, corev1.Authenticator_Status_TOTP, 0)
 				req = beginRegistration(t, usrT)
 
 				_, err = srv.doRegisterAuthenticatorFinish(getCtxRT(usrT), req)

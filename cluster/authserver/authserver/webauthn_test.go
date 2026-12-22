@@ -692,6 +692,7 @@ func TestFIDOAttestationConveyancePreference(t *testing.T) {
 
 	usrT, err := tstuser.NewUserWeb(tst.C.OcteliumC, adminSrv, nil, nil)
 	assert.Nil(t, err, "%+v", err)
+	setTstLastAuthenticator(t, srv, usrT.Session.Metadata.Uid, corev1.Authenticator_Status_FIDO, 0)
 
 	setPreference := func(t *testing.T,
 		arg corev1.ClusterConfig_Spec_Authenticator_FIDO_AttestationConveyancePreference) {

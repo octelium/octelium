@@ -1,6 +1,5 @@
 import { Loader } from "@mantine/core";
 import type { IconType } from "react-icons";
-import { Link } from "react-router-dom";
 import { twMerge } from "tailwind-merge";
 
 const ActionButton = (props: {
@@ -12,7 +11,6 @@ const ActionButton = (props: {
   pending?: boolean;
   disabled?: boolean;
   href?: string;
-  to?: string;
   onClick?: () => void;
 }) => {
   const className = twMerge(
@@ -46,14 +44,6 @@ const ActionButton = (props: {
       )}
     </>
   );
-
-  if (props.to) {
-    return (
-      <Link to={props.to} className={className}>
-        {content}
-      </Link>
-    );
-  }
 
   if (props.href) {
     return (

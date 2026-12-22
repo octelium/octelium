@@ -110,6 +110,25 @@ func registerTOTPAuthenticator(t *testing.T,
 	return authn, secret
 }
 
+func authenticateTOTP(t *testing.T,
+	sess *harness.AuthSession, authn *authv1.Authenticator, code string) (*authv1.SessionToken, error) {
+	t.Helper()
+
+	begin, err := sess.C().AuthenticateAuthenticatorBegin(sess.Ctx(t.Context()),
+		&authv1.AuthenticateAuthenticatorBeginRequest{
+			AuthenticatorRef: authenticatorRef(authn),
+		})
+	require.Nil(t, err, "could not begin the TOTP authentication")
+	require.NotNil(t, begin.ChallengeRequest)
+	require.NotNil(t, begin.ChallengeRequest.GetTotp())
+
+	return sess.C().AuthenticateWithAuthenticator(sess.Ctx(t.Context()),
+		&authv1.AuthenticateWithAuthenticatorRequest{
+			AuthenticatorRef:  authenticatorRef(authn),
+			ChallengeResponse: totpResponse(code),
+		})
+}
+
 func newHumanSession(t *testing.T, h *harness.H) *harness.AuthSession {
 	t.Helper()
 
@@ -212,27 +231,9 @@ func testAuthenticatorAuthentication(t *testing.T, h *harness.H) {
 	before := sess.Session(t)
 	require.NotNil(t, before.Status)
 
-	authenticate := func(t *testing.T, code string) (*authv1.SessionToken, error) {
-		t.Helper()
-
-		begin, err := sess.C().AuthenticateAuthenticatorBegin(sess.Ctx(t.Context()),
-			&authv1.AuthenticateAuthenticatorBeginRequest{
-				AuthenticatorRef: authenticatorRef(authn),
-			})
-		require.Nil(t, err, "could not begin the TOTP authentication")
-		require.NotNil(t, begin.ChallengeRequest)
-		require.NotNil(t, begin.ChallengeRequest.GetTotp())
-
-		return sess.C().AuthenticateWithAuthenticator(sess.Ctx(t.Context()),
-			&authv1.AuthenticateWithAuthenticatorRequest{
-				AuthenticatorRef:  authenticatorRef(authn),
-				ChallengeResponse: totpResponse(code),
-			})
-	}
-
 	code := harness.TOTPCode(t, secret, harness.TOTPStep(time.Now())+1)
 
-	tkn, err := authenticate(t, code)
+	tkn, err := authenticateTOTP(t, sess, authn, code)
 	require.Nil(t, err, "could not authenticate with the registered TOTP Authenticator")
 	require.NotEmpty(t, tkn.AccessToken)
 	require.NotEmpty(t, tkn.RefreshToken)
@@ -251,14 +252,14 @@ func testAuthenticatorAuthentication(t *testing.T, h *harness.H) {
 	assert.Equal(t, before.Status.TotalAuthentications+1, after.Status.TotalAuthentications)
 
 	t.Run("ReplayRejected", func(t *testing.T) {
-		_, err := authenticate(t, code)
+		_, err := authenticateTOTP(t, sess, authn, code)
 		require.NotNil(t, err, "a TOTP code must not be accepted a second time")
 		assert.True(t, grpcerr.IsPermissionDenied(err),
 			"a replayed TOTP code returned an unexpected error: %+v", err)
 	})
 
 	t.Run("InvalidCodeRejected", func(t *testing.T) {
-		_, err := authenticate(t, wrongTOTPCode(code))
+		_, err := authenticateTOTP(t, sess, authn, wrongTOTPCode(code))
 		require.NotNil(t, err, "an invalid TOTP code must not authenticate")
 		assert.True(t, grpcerr.IsPermissionDenied(err),
 			"an invalid TOTP code returned an unexpected error: %+v", err)
@@ -280,7 +281,7 @@ func testAuthenticatorAuthentication(t *testing.T, h *harness.H) {
 
 func testAuthenticatorAccess(t *testing.T, h *harness.H) {
 	sess := newHumanSession(t, h)
-	authn, _ := registerTOTPAuthenticator(t, sess, "e2e owned")
+	authn, secret := registerTOTPAuthenticator(t, sess, "e2e owned")
 
 	t.Run("UnauthenticatedRejected", func(t *testing.T) {
 		c := sess.C()
@@ -362,6 +363,25 @@ func testAuthenticatorAccess(t *testing.T, h *harness.H) {
 		})
 		require.Nil(t, err)
 		assert.Equal(t, "e2e renamed", updated.Spec.DisplayName)
+
+		_, err = sess.C().CreateAuthenticator(sess.Ctx(t.Context()),
+			&authv1.CreateAuthenticatorRequest{
+				Type: authv1.Authenticator_Status_TOTP,
+			})
+		require.NotNil(t, err, "adding an Authenticator must require an existing one")
+		assert.True(t, grpcerr.IsPermissionDenied(err),
+			"adding an Authenticator returned an unexpected error: %+v", err)
+
+		_, err = sess.C().DeleteAuthenticator(sess.Ctx(t.Context()),
+			&metav1.DeleteOptions{Uid: authn.Metadata.Uid})
+		require.NotNil(t, err, "deleting an Authenticator must require a recent authentication")
+		assert.True(t, grpcerr.IsPermissionDenied(err),
+			"deleting an Authenticator returned an unexpected error: %+v", err)
+
+		tkn, err := authenticateTOTP(t, sess, authn,
+			harness.TOTPCode(t, secret, harness.TOTPStep(time.Now())+1))
+		require.Nil(t, err, "could not authenticate with the TOTP Authenticator")
+		sess.SetToken(tkn)
 
 		_, err = sess.C().DeleteAuthenticator(sess.Ctx(t.Context()),
 			&metav1.DeleteOptions{Uid: authn.Metadata.Uid})

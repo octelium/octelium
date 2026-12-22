@@ -67,6 +67,18 @@ const isUserCancellation = (err: unknown) =>
   err instanceof DOMException &&
   (err.name === "NotAllowedError" || err.name === "AbortError");
 
+const isPermissionDenied = (err: unknown) =>
+  err instanceof Error &&
+  (err as Error & { code?: unknown }).code === "PERMISSION_DENIED";
+
+const authenticateBeforeDelete = () => {
+  const query = new URLSearchParams({
+    octelium_step_up: "FIDO,TOTP",
+    redirect: `${window.location.origin}/authenticators`,
+  });
+  window.location.href = `/authenticators/authenticate?${query}`;
+};
+
 const TOTP = (props: {
   authn: Auth.Authenticator;
   query: URLSearchParams | null;
@@ -298,7 +310,11 @@ export const Authenticator = (props: {
         queryKey: ["getAvailableAuthenticator"],
       });
     },
-    onError: () => {
+    onError: (err) => {
+      if (isPermissionDenied(err)) {
+        authenticateBeforeDelete();
+        return;
+      }
       notifications.show({
         color: "red",
         message: "Could not delete the Authenticator. Please try again.",
@@ -583,14 +599,13 @@ export const ListAvailableAuthenticators = (props: {
   query: URLSearchParams | null;
 }) => {
   const { resp, query } = props;
+  const isStepUp = !!getStepUpTypes(query);
 
   if (resp.availableAuthenticators.length < 1) {
     return (
       <AuthPage
         title={
-          getStepUpTypes(query)
-            ? "No accepted Authenticators yet"
-            : "No Authenticators yet"
+          isStepUp ? "No accepted Authenticators yet" : "No Authenticators yet"
         }
         description="Register an Authenticator to verify your identity."
       >
@@ -598,7 +613,7 @@ export const ListAvailableAuthenticators = (props: {
           label="Register an Authenticator"
           Icon={LuPlus}
           primary
-          to="/authenticators/register"
+          href="/authenticators/register"
         />
         <ReturnToPortal />
       </AuthPage>
@@ -609,8 +624,12 @@ export const ListAvailableAuthenticators = (props: {
     <AuthPage
       compact
       wide
-      title="Your Authenticators"
-      description="Authenticate with one of your Authenticators or register a new one."
+      title={isStepUp ? "Verify your identity" : "Your Authenticators"}
+      description={
+        isStepUp
+          ? "Authenticate with one of your Authenticators to continue."
+          : "Authenticate with one of your Authenticators or register a new one."
+      }
     >
       {resp.mainAuthenticator && (
         <section className="mb-7">
@@ -637,12 +656,14 @@ export const ListAvailableAuthenticators = (props: {
             />
           ))}
 
-          <ActionButton
-            label="Register an Authenticator"
-            Icon={LuPlus}
-            quiet
-            to="/authenticators/register"
-          />
+          {!isStepUp && (
+            <ActionButton
+              label="Register an Authenticator"
+              Icon={LuPlus}
+              quiet
+              href="/authenticators/register"
+            />
+          )}
         </div>
       </section>
 

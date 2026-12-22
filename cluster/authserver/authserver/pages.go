@@ -186,6 +186,15 @@ func (s *server) redirectToAuthenticatorRegister(w http.ResponseWriter, r *http.
 	http.Redirect(w, r, murl.String(), http.StatusSeeOther)
 }
 
+func (s *server) redirectToAuthenticateBeforeRegistration(w http.ResponseWriter, r *http.Request) {
+	murl, _ := url.Parse(fmt.Sprintf("%s/authenticators/authenticate", s.rootURL))
+	q := murl.Query()
+	q.Set("octelium_step_up", "FIDO,TOTP")
+	q.Set("redirect", fmt.Sprintf("%s/authenticators/register", s.rootURL))
+	murl.RawQuery = q.Encode()
+	http.Redirect(w, r, murl.String(), http.StatusSeeOther)
+}
+
 func (s *server) redirectToAuthenticatorAction(w http.ResponseWriter, r *http.Request, sess *corev1.Session) {
 	switch sess.Status.AuthenticatorAction {
 	case corev1.Session_Status_REGISTRATION_REQUIRED:
