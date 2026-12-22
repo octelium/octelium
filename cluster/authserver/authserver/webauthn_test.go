@@ -1135,6 +1135,180 @@ func TestPasskeyLoginPostAuthenticationRules(t *testing.T) {
 	assert.Nil(t, err, "%+v", err)
 }
 
+func TestPasskeyLoginPostAuthenticationRulesSession(t *testing.T) {
+
+	ctx := context.Background()
+
+	newMatch := func(arg string) *corev1.Condition {
+		return &corev1.Condition{
+			Type: &corev1.Condition_Match{
+				Match: arg,
+			},
+		}
+	}
+
+	newNot := func(arg string) *corev1.Condition {
+		return &corev1.Condition{
+			Type: &corev1.Condition_Not{
+				Not: arg,
+			},
+		}
+	}
+
+	newRule := func(effect corev1.ClusterConfig_Spec_Authenticator_Rule_Effect,
+		of ...*corev1.Condition) *corev1.ClusterConfig_Spec_Authenticator_Rule {
+		return &corev1.ClusterConfig_Spec_Authenticator_Rule{
+			Condition: &corev1.Condition{
+				Type: &corev1.Condition_All_{
+					All: &corev1.Condition_All{
+						Of: of,
+					},
+				},
+			},
+			Effect: effect,
+		}
+	}
+
+	hardwareRule := newRule(corev1.ClusterConfig_Spec_Authenticator_Rule_DENY,
+		newMatch(`ctx.session.status.isBrowser`),
+		newNot(`ctx.authenticator.status.info.fido.isHardware`))
+
+	attestationRule := newRule(corev1.ClusterConfig_Spec_Authenticator_Rule_DENY,
+		newMatch(`ctx.user.spec.groups.hasAny(["dev", "ops"])`),
+		newMatch(`ctx.session.status.isBrowser`),
+		newNot(`ctx.authenticator.status.info.fido.isAttestationVerified`))
+
+	tests := []struct {
+		name                  string
+		rules                 []*corev1.ClusterConfig_Spec_Authenticator_Rule
+		groups                []string
+		isHardware            bool
+		isAttestationVerified bool
+		allowed               bool
+	}{
+		{
+			name:  "SoftwareKey",
+			rules: []*corev1.ClusterConfig_Spec_Authenticator_Rule{hardwareRule},
+		},
+		{
+			name:       "HardwareKey",
+			rules:      []*corev1.ClusterConfig_Spec_Authenticator_Rule{hardwareRule},
+			isHardware: true,
+			allowed:    true,
+		},
+		{
+			name:   "UnverifiedAttestation",
+			rules:  []*corev1.ClusterConfig_Spec_Authenticator_Rule{attestationRule},
+			groups: []string{"dev"},
+		},
+		{
+			name:                  "VerifiedAttestation",
+			rules:                 []*corev1.ClusterConfig_Spec_Authenticator_Rule{attestationRule},
+			groups:                []string{"dev"},
+			isAttestationVerified: true,
+			allowed:               true,
+		},
+		{
+			name:    "UnverifiedAttestationOtherGroup",
+			rules:   []*corev1.ClusterConfig_Spec_Authenticator_Rule{attestationRule},
+			groups:  []string{"friends"},
+			allowed: true,
+		},
+		{
+			name: "SessionFields",
+			rules: []*corev1.ClusterConfig_Spec_Authenticator_Rule{
+				newRule(corev1.ClusterConfig_Spec_Authenticator_Rule_DENY,
+					newMatch(`ctx.session.spec.state == "ACTIVE"`),
+					newMatch(`ctx.session.status.type == "CLIENTLESS"`),
+					newMatch(`ctx.session.status.userRef.uid == ctx.user.metadata.uid`),
+					newMatch(`ctx.session.status.requiredAuthenticatorRef.uid == ctx.authenticator.metadata.uid`),
+					newMatch(`ctx.session.status.authentication.info.authenticator.mode == "PASSKEY"`)),
+			},
+		},
+		{
+			name: "AllowBeforeDeny",
+			rules: []*corev1.ClusterConfig_Spec_Authenticator_Rule{
+				newRule(corev1.ClusterConfig_Spec_Authenticator_Rule_ALLOW,
+					newMatch(`ctx.session.status.isBrowser`)),
+				newRule(corev1.ClusterConfig_Spec_Authenticator_Rule_DENY, newMatch(`true`)),
+			},
+			allowed: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv, _, usrT, d := newPasskeyEnv(t, tt.rules)
+
+			usr, err := srv.octeliumC.CoreC().GetUser(ctx, &rmetav1.GetOptions{Uid: usrT.Usr.Metadata.Uid})
+			assert.Nil(t, err)
+			usr.Spec.Groups = tt.groups
+			_, err = srv.octeliumC.CoreC().UpdateUser(ctx, usr)
+			assert.Nil(t, err)
+
+			items, err := srv.octeliumC.CoreC().ListAuthenticator(ctx, &rmetav1.ListOptions{})
+			assert.Nil(t, err)
+			assert.Equal(t, 1, len(items.Items))
+			authn := items.Items[0]
+			authn.Status.Info.GetFido().IsHardware = tt.isHardware
+			authn.Status.Info.GetFido().IsAttestationVerified = tt.isAttestationVerified
+			_, err = srv.octeliumC.CoreC().UpdateAuthenticator(ctx, authn)
+			assert.Nil(t, err)
+
+			before, err := srv.octeliumC.CoreC().ListSession(ctx, &rmetav1.ListOptions{})
+			assert.Nil(t, err)
+
+			d.cred.Counter = 2
+
+			res, err := passkeyLogin(t, srv, d)
+			after, listErr := srv.octeliumC.CoreC().ListSession(ctx, &rmetav1.ListOptions{})
+			assert.Nil(t, listErr)
+
+			if tt.allowed {
+				assert.Nil(t, err, "%+v", err)
+				assert.NotNil(t, res)
+				assert.Equal(t, len(before.Items)+1, len(after.Items))
+			} else {
+				assert.Nil(t, res)
+				assert.NotNil(t, err)
+				assert.True(t, grpcerr.IsPermissionDenied(err), "%+v", err)
+				assert.Equal(t, len(before.Items), len(after.Items))
+			}
+		})
+	}
+}
+
+func TestPasskeyLoginMaxSessionsPerUser(t *testing.T) {
+
+	ctx := context.Background()
+
+	srv, _, usrT, d := newPasskeyEnv(t, nil)
+
+	usr, err := srv.octeliumC.CoreC().GetUser(ctx, &rmetav1.GetOptions{Uid: usrT.Usr.Metadata.Uid})
+	assert.Nil(t, err)
+
+	usr.Spec.Session = &corev1.User_Spec_Session{
+		MaxPerUser: 2,
+	}
+	_, err = srv.octeliumC.CoreC().UpdateUser(ctx, usr)
+	assert.Nil(t, err)
+
+	d.cred.Counter = 2
+
+	_, err = passkeyLogin(t, srv, d)
+	assert.Nil(t, err, "%+v", err)
+
+	d.cred.Counter = d.cred.Counter + 1
+
+	_, err = passkeyLogin(t, srv, d)
+	assert.NotNil(t, err)
+	assert.True(t, grpcerr.IsPermissionDenied(err), "%+v", err)
+
+	sessList, err := srv.octeliumC.CoreC().ListSession(ctx, &rmetav1.ListOptions{})
+	assert.Nil(t, err)
+	assert.Equal(t, 2, len(sessList.Items))
+}
+
 func TestPasskeyLoginRequiresClusterConfig(t *testing.T) {
 
 	srv, tst, adminSrv := newWebAuthnTestEnv(t)

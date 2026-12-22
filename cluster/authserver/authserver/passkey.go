@@ -91,7 +91,15 @@ func (s *server) doAuthenticateWithPasskey(ctx context.Context,
 		},
 	}
 
-	if err := s.doPostAuthenticatorAuthenticationRules(ctx, cc, authn, nil, usr, authInfo); err != nil {
+	sess, err := s.newWebSession(ctx,
+		usr, authInfo, cc,
+		grpcutils.GetHeaderValueMust(ctx, "user-agent"),
+		grpcutils.GetHeaderValueMust(ctx, vutils.GetDownstreamIPHeaderCanonical()))
+	if err != nil {
+		return nil, s.errInternalErr(err)
+	}
+
+	if err := s.doPostAuthenticatorAuthenticationRules(ctx, cc, authn, sess, usr, authInfo); err != nil {
 		return nil, s.errPermissionDeniedErr(err)
 	}
 
@@ -99,10 +107,7 @@ func (s *server) doAuthenticateWithPasskey(ctx context.Context,
 		return nil, err
 	}
 
-	sess, err := s.createWebSession(ctx,
-		usr, authInfo, cc, nil,
-		grpcutils.GetHeaderValueMust(ctx, "user-agent"),
-		grpcutils.GetHeaderValueMust(ctx, vutils.GetDownstreamIPHeaderCanonical()))
+	sess, err = s.saveNewWebSession(ctx, sess, usr, cc, nil)
 	if err != nil {
 		return nil, s.errInternalErr(err)
 	}

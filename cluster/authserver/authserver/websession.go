@@ -105,12 +105,23 @@ func (s *server) createWebSession(ctx context.Context, usr *corev1.User,
 	authRespInfo *corev1.Session_Status_Authentication_Info,
 	cc *corev1.ClusterConfig, idp *corev1.IdentityProvider, userAgent string, xff string) (*corev1.Session, error) {
 
-	var err error
 	if err := s.checkMaxSessionsPerUser(ctx, usr, cc); err != nil {
 		return nil, err
 	}
 
-	opts := &sessionc.CreateSessionOpts{
+	sess, err := s.newWebSession(ctx, usr, authRespInfo, cc, userAgent, xff)
+	if err != nil {
+		return nil, err
+	}
+
+	return s.saveNewWebSession(ctx, sess, usr, cc, idp)
+}
+
+func (s *server) newWebSession(ctx context.Context, usr *corev1.User,
+	authRespInfo *corev1.Session_Status_Authentication_Info,
+	cc *corev1.ClusterConfig, userAgent string, xff string) (*corev1.Session, error) {
+
+	return sessionc.NewSession(ctx, &sessionc.CreateSessionOpts{
 		OcteliumC:          s.octeliumC,
 		ClusterConfig:      cc,
 		Usr:                usr,
@@ -131,21 +142,20 @@ func (s *server) createWebSession(ctx context.Context, usr *corev1.User,
 
 			return nil
 		}(),
-	}
+	})
+}
 
-	initSess, err := sessionc.NewSession(ctx, opts)
+func (s *server) saveNewWebSession(ctx context.Context, sess *corev1.Session, usr *corev1.User,
+	cc *corev1.ClusterConfig, idp *corev1.IdentityProvider) (*corev1.Session, error) {
+
+	authenticatorAction, err := s.getAuthenticatorAction(ctx, cc, idp, usr, sess)
 	if err != nil {
 		return nil, err
 	}
 
-	authenticatorAction, err := s.getAuthenticatorAction(ctx, cc, idp, usr, initSess)
-	if err != nil {
-		return nil, err
-	}
+	sess.Status.AuthenticatorAction = authenticatorAction
 
-	initSess.Status.AuthenticatorAction = authenticatorAction
-
-	sess, err := s.octeliumC.CoreC().CreateSession(ctx, initSess)
+	sess, err = s.octeliumC.CoreC().CreateSession(ctx, sess)
 	if err != nil {
 		return nil, s.errInternalErr(err)
 	}
