@@ -649,6 +649,53 @@ func TestAuthenticatorRedirect(t *testing.T) {
 	}
 }
 
+func TestAuthenticatorHeader(t *testing.T) {
+	newReason := func(typ corev1.AccessLog_Entry_Common_Reason_Type) *corev1.AccessLog_Entry_Common_Reason {
+		return &corev1.AccessLog_Entry_Common_Reason{Type: typ}
+	}
+	authenticationRequired := newReason(corev1.AccessLog_Entry_Common_Reason_AUTHENTICATOR_AUTHENTICATION_REQUIRED)
+
+	for _, tc := range []struct {
+		name            string
+		reason          *corev1.AccessLog_Entry_Common_Reason
+		unauthenticated bool
+		nonBrowser      bool
+		private         bool
+		header          string
+	}{
+		{name: "Authentication", reason: authenticationRequired, header: "/authenticators/authenticate"},
+		{name: "Registration", reason: newReason(corev1.AccessLog_Entry_Common_Reason_AUTHENTICATOR_REGISTRATION_REQUIRED),
+			header: "/authenticators/register"},
+		{name: "StepUp", reason: newStepUpReason(corev1.Authenticator_Status_FIDO, corev1.Authenticator_Status_TOTP),
+			header: "/authenticators/authenticate?octelium_step_up=FIDO%2CTOTP"},
+		{name: "PrivateService", reason: authenticationRequired, private: true, header: "/authenticators/authenticate"},
+		{name: "PolicyMatch", reason: newReason(corev1.AccessLog_Entry_Common_Reason_POLICY_MATCH)},
+		{name: "NoReason"},
+		{name: "NonBrowserSession", reason: authenticationRequired, nonBrowser: true},
+		{name: "Unauthenticated", reason: authenticationRequired, unauthenticated: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, mode := range []corev1.Service_Spec_Mode{
+				corev1.Service_Spec_HTTP,
+				corev1.Service_Spec_GRPC,
+				corev1.Service_Spec_LLM,
+			} {
+				m := &middleware{domain: "example.com"}
+				rw := httptest.NewRecorder()
+				m.handleUnauthorized(rw, httptest.NewRequest(http.MethodPost, "/", nil), &middlewares.RequestContext{
+					Service:         &corev1.Service{Spec: &corev1.Service_Spec{Mode: mode, IsPublic: !tc.private}},
+					IsAuthenticated: !tc.unauthenticated,
+					DecisionReason:  tc.reason,
+					DownstreamInfo: &corev1.RequestContext{
+						Session: &corev1.Session{Status: &corev1.Session_Status{IsBrowser: !tc.nonBrowser}},
+					},
+				})
+				assert.Equal(t, tc.header, rw.Header().Get("X-Octelium-Authenticate"), mode.String())
+			}
+		})
+	}
+}
+
 func TestAuthenticatorMessages(t *testing.T) {
 	const authentication = "Octelium: Authenticator authentication is required"
 

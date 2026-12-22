@@ -1,3 +1,4 @@
+import AuthenticateDialog from "@/components/AuthenticateDialog";
 import Footer from "@/components/Footer";
 import PortalShell from "@/components/Sidebar/Shell";
 import TopBar from "@/components/TopBar";
@@ -70,6 +71,8 @@ const Root = () => {
         </React.Suspense>
         <Footer />
       </PortalShell>
+
+      <AuthenticateDialog />
     </div>
   );
 };

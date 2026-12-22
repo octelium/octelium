@@ -163,6 +163,7 @@ func TestGetVirtualHostAPICORS(t *testing.T) {
 	assert.Contains(t, policy.AllowHeaders, "grpc-timeout")
 	assert.Contains(t, policy.ExposeHeaders, "grpc-status")
 	assert.Contains(t, policy.ExposeHeaders, "grpc-message")
+	assert.Contains(t, policy.ExposeHeaders, "x-octelium-authenticate")
 	var origins []string
 	for _, matcher := range policy.AllowOriginStringMatch {
 		origins = append(origins, matcher.GetExact())

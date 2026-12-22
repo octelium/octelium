@@ -105,7 +105,7 @@ func getVirtualHostAPI(_ context.Context, r *GetListenersReq) (*routev3.VirtualH
 			AllowMethods:           "GET, PUT, DELETE, POST, OPTIONS",
 			AllowHeaders:           "cookie,keep-alive,user-agent,cache-control,content-type,content-transfer-encoding,x-grpc-web,grpc-timeout",
 			MaxAge:                 "86400",
-			ExposeHeaders:          "set-cookie,grpc-status,grpc-message",
+			ExposeHeaders:          "set-cookie,grpc-status,grpc-message,x-octelium-authenticate",
 			AllowCredentials:       wrapperspb.Bool(true),
 		}
 		pbFilter, err := anypb.New(filter)

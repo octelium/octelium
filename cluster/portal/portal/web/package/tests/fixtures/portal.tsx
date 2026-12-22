@@ -16,6 +16,7 @@ type FixtureOptions = {
   cordium?: boolean;
   empty?: boolean;
   failServices?: number;
+  authenticate?: string;
   slowServices?: boolean;
 };
 
@@ -198,6 +199,7 @@ user.listService = async (request: ListServiceOptions) => {
     failures -= 1;
     throw Object.assign(new Error("permission denied"), {
       code: "PERMISSION_DENIED",
+      meta: { "x-octelium-authenticate": options.authenticate },
     });
   }
   const items = options.empty

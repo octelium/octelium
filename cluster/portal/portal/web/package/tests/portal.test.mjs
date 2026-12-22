@@ -969,6 +969,58 @@ for (const [name, browserType] of Object.entries({ chromium, firefox })) {
       assert.equal((await lastRequest("listService")).common.itemsPerPage, 20);
     });
 
+    it("asks for an Authenticator and reloads the denied requests afterwards", async () => {
+      const path = "/authenticators/authenticate?octelium_step_up=FIDO";
+      await context.route("**/authenticators/**", (route) =>
+        route.fulfill({ contentType: "text/html", body: "Authenticate" }),
+      );
+      await load("/services", { failServices: 1, authenticate: path });
+      const dialog = page.getByRole("dialog", {
+        name: "Verify your identity",
+        exact: true,
+      });
+      await dialog.waitFor();
+      await page
+        .getByText(
+          "You need to use one of your Authenticators. Reload the page to continue.",
+          { exact: true },
+        )
+        .waitFor();
+      await dialog.getByRole("button", { name: "Cancel", exact: true }).click();
+      await dialog.waitFor({ state: "detached" });
+      await page.reload();
+      await dialog.waitFor();
+      const [popup] = await Promise.all([
+        context.waitForEvent("page"),
+        dialog.getByRole("button", { name: "Continue", exact: true }).click(),
+      ]);
+      await popup.waitForURL(`**${path}`);
+      await dialog.waitFor({ state: "detached" });
+      assert.equal((await requests("listService")).length, 1);
+      await popup.close();
+      await page.evaluate(() =>
+        window.dispatchEvent(new Event("visibilitychange")),
+      );
+      await waitForRows(10);
+    });
+
+    for (const authenticate of [
+      "https://attacker.example.com/authenticators/authenticate",
+      "//attacker.example.com",
+      "/services",
+      "",
+    ]) {
+      it(`ignores the Authenticator path "${authenticate}"`, async () => {
+        await load("/services", { failServices: 1, authenticate });
+        await page
+          .getByText("You do not have permission to view this information.", {
+            exact: true,
+          })
+          .waitFor();
+        assert.equal(await page.getByRole("dialog").count(), 0);
+      });
+    }
+
     it("recovers from a failed request", async () => {
       await load("/services", { failServices: 1 });
       await page

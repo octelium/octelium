@@ -1,3 +1,5 @@
+import { getAuthenticatePath } from "./authenticate";
+
 const messages: Record<string, string> = {
   UNIMPLEMENTED: "This feature is not available on this cluster.",
   PERMISSION_DENIED: "You do not have permission to view this information.",
@@ -32,9 +34,10 @@ export const describeRpcError = (error: unknown) => {
   const code = rpcErrorCode(error);
 
   return {
-    message:
-      messages[code ?? ""] ??
-      "This information could not be loaded. Try again.",
+    message: getAuthenticatePath(error)
+      ? "You need to use one of your Authenticators. Reload the page to continue."
+      : (messages[code ?? ""] ??
+        "This information could not be loaded. Try again."),
     detail: rpcErrorDetail(error),
     isRpcError: Boolean(code),
   };

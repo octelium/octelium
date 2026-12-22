@@ -1,5 +1,6 @@
 import { Metadata } from "@octelium/apis/main/metav1";
-import { QueryClient } from "@tanstack/react-query";
+import { MutationCache, QueryCache, QueryClient } from "@tanstack/react-query";
+import { onMutationDenied, onQueryDenied } from "./authenticate";
 import { queryRetryDelay, retryQuery } from "./queryPolicy";
 
 const isDevVal = import.meta.env.MODE === "development";
@@ -9,6 +10,8 @@ export function isDev(): boolean {
 }
 
 export const queryClient = new QueryClient({
+  queryCache: new QueryCache({ onError: onQueryDenied }),
+  mutationCache: new MutationCache({ onError: onMutationDenied }),
   defaultOptions: {
     queries: {
       staleTime: 30000,

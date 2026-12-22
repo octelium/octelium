@@ -39,6 +39,9 @@ import (
 
 func (m *middleware) handleUnauthorized(w http.ResponseWriter, req *http.Request, reqCtx *middlewares.RequestContext) {
 	w.Header().Set("X-Octelium-Unauthorized", "true")
+	if authenticatorURL := getAuthenticatorURL(reqCtx); authenticatorURL != nil {
+		w.Header().Set("X-Octelium-Authenticate", authenticatorURL.String())
+	}
 	svc := reqCtx.Service
 
 	isAnonymousAuthorizationMode := svc.Spec.IsAnonymous &&
@@ -195,43 +198,49 @@ func (m *middleware) getRequestURL(req *http.Request, svc *corev1.Service) strin
 }
 
 func (m *middleware) getDeniedURL(req *http.Request, reqCtx *middlewares.RequestContext) string {
-	deniedURL := &url.URL{
-		Scheme: "https",
-		Host:   m.domain,
-		Path:   "/denied",
+	deniedURL := getAuthenticatorURL(reqCtx)
+	if deniedURL == nil || !reqCtx.Service.Spec.IsPublic {
+		return fmt.Sprintf("https://%s/denied", m.domain)
 	}
 
-	if !reqCtx.Service.Spec.IsPublic ||
-		!reqCtx.DownstreamInfo.Session.GetStatus().GetIsBrowser() {
-		return deniedURL.String()
-	}
+	deniedURL.Scheme = "https"
+	deniedURL.Host = m.domain
 
 	q := deniedURL.Query()
-
-	switch reqCtx.DecisionReason.GetType() {
-	case corev1.AccessLog_Entry_Common_Reason_AUTHENTICATOR_AUTHENTICATION_REQUIRED:
-		deniedURL.Path = "/authenticators/authenticate"
-	case corev1.AccessLog_Entry_Common_Reason_AUTHENTICATOR_REGISTRATION_REQUIRED:
-		deniedURL.Path = "/authenticators/register"
-	default:
-		stepUp := getStepUp(reqCtx)
-		if stepUp == nil {
-			return deniedURL.String()
-		}
-
-		var types []string
-		for _, typ := range stepUp.Types {
-			types = append(types, typ.String())
-		}
-
-		deniedURL.Path = "/authenticators/authenticate"
-		q.Set("octelium_step_up", strings.Join(types, ","))
-	}
-
 	q.Set("redirect", m.getRequestURL(req, reqCtx.Service))
 	deniedURL.RawQuery = q.Encode()
 
 	return deniedURL.String()
+}
+
+func getAuthenticatorURL(reqCtx *middlewares.RequestContext) *url.URL {
+	if !reqCtx.IsAuthenticated || !reqCtx.DownstreamInfo.GetSession().GetStatus().GetIsBrowser() {
+		return nil
+	}
+
+	switch reqCtx.DecisionReason.GetType() {
+	case corev1.AccessLog_Entry_Common_Reason_AUTHENTICATOR_AUTHENTICATION_REQUIRED:
+		return &url.URL{Path: "/authenticators/authenticate"}
+	case corev1.AccessLog_Entry_Common_Reason_AUTHENTICATOR_REGISTRATION_REQUIRED:
+		return &url.URL{Path: "/authenticators/register"}
+	}
+
+	stepUp := getStepUp(reqCtx)
+	if stepUp == nil {
+		return nil
+	}
+
+	var types []string
+	for _, typ := range stepUp.Types {
+		types = append(types, typ.String())
+	}
+
+	return &url.URL{
+		Path: "/authenticators/authenticate",
+		RawQuery: url.Values{
+			"octelium_step_up": []string{strings.Join(types, ",")},
+		}.Encode(),
+	}
 }
 
 func getStepUp(reqCtx *middlewares.RequestContext) *corev1.Policy_Spec_Rule_Action_StepUp {
