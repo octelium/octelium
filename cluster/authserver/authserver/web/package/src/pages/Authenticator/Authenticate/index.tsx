@@ -41,6 +41,28 @@ const buildSuccessURL = (query: URLSearchParams | null) => {
   return qs.length > 0 ? `/callback/success?${qs}` : "/callback/success";
 };
 
+const getStepUpTypes = (query: URLSearchParams | null) =>
+  query?.get("octelium_step_up")?.split(",");
+
+const filterStepUpAuthenticators = (
+  resp: Auth.GetAvailableAuthenticatorResponse,
+  query: URLSearchParams | null,
+) => {
+  const types = getStepUpTypes(query);
+  if (!types) {
+    return resp;
+  }
+
+  return Auth.GetAvailableAuthenticatorResponse.create({
+    mainAuthenticator: resp.mainAuthenticator,
+    availableAuthenticators: resp.availableAuthenticators.filter(
+      (x) =>
+        !!x.status &&
+        types.includes(Auth.Authenticator_Status_Type[x.status.type]),
+    ),
+  });
+};
+
 const isUserCancellation = (err: unknown) =>
   err instanceof DOMException &&
   (err.name === "NotAllowedError" || err.name === "AbortError");
@@ -565,7 +587,11 @@ export const ListAvailableAuthenticators = (props: {
   if (resp.availableAuthenticators.length < 1) {
     return (
       <AuthPage
-        title="No Authenticators yet"
+        title={
+          getStepUpTypes(query)
+            ? "No accepted Authenticators yet"
+            : "No Authenticators yet"
+        }
         description="Register an Authenticator to verify your identity."
       >
         <ActionButton
@@ -653,7 +679,10 @@ const Page = () => {
               <ReturnToPortal />
             </AuthPage>
           ) : (
-            <ListAvailableAuthenticators resp={data} query={query} />
+            <ListAvailableAuthenticators
+              resp={filterStepUpAuthenticators(data, query)}
+              query={query}
+            />
           )
         }
       </WithAuthenticators>

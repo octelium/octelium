@@ -540,6 +540,160 @@ func TestLoginRedirectEligibility(t *testing.T) {
 	}
 }
 
+func newStepUpReason(types ...corev1.Authenticator_Status_Type) *corev1.AccessLog_Entry_Common_Reason {
+	return &corev1.AccessLog_Entry_Common_Reason{
+		Type: corev1.AccessLog_Entry_Common_Reason_POLICY_MATCH,
+		Details: &corev1.AccessLog_Entry_Common_Reason_Details{
+			Type: &corev1.AccessLog_Entry_Common_Reason_Details_PolicyMatch_{
+				PolicyMatch: &corev1.AccessLog_Entry_Common_Reason_Details_PolicyMatch{
+					StepUp: &corev1.Policy_Spec_Rule_Action_StepUp{Types: types},
+				},
+			},
+		},
+	}
+}
+
+func TestAuthenticatorRedirect(t *testing.T) {
+	authenticationRequired := &corev1.AccessLog_Entry_Common_Reason{
+		Type: corev1.AccessLog_Entry_Common_Reason_AUTHENTICATOR_AUTHENTICATION_REQUIRED,
+	}
+
+	for _, tc := range []struct {
+		name          string
+		reason        *corev1.AccessLog_Entry_Common_Reason
+		private       bool
+		nonBrowser    bool
+		workload      bool
+		accept        string
+		forwardedHost string
+		status        int
+		location      string
+		stepUp        string
+		host          string
+	}{
+		{name: "Authentication", reason: authenticationRequired,
+			status: http.StatusSeeOther, location: "/authenticators/authenticate"},
+		{name: "Registration", reason: &corev1.AccessLog_Entry_Common_Reason{
+			Type: corev1.AccessLog_Entry_Common_Reason_AUTHENTICATOR_REGISTRATION_REQUIRED,
+		}, status: http.StatusSeeOther, location: "/authenticators/register"},
+		{name: "StepUp", reason: newStepUpReason(corev1.Authenticator_Status_FIDO, corev1.Authenticator_Status_TOTP),
+			status: http.StatusSeeOther, location: "/authenticators/authenticate", stepUp: "FIDO,TOTP"},
+		{name: "ForwardedHost", reason: authenticationRequired, forwardedHost: "custom.example.com",
+			status: http.StatusSeeOther, location: "/authenticators/authenticate", host: "custom.example.com"},
+		{name: "OtherForwardedHost", reason: authenticationRequired, forwardedHost: "attacker.test",
+			status: http.StatusSeeOther, location: "/authenticators/authenticate"},
+		{name: "PolicyMatch", reason: &corev1.AccessLog_Entry_Common_Reason{
+			Type: corev1.AccessLog_Entry_Common_Reason_POLICY_MATCH,
+		}, status: http.StatusSeeOther, location: "/denied"},
+		{name: "NoReason", status: http.StatusSeeOther, location: "/denied"},
+		{name: "PrivateService", reason: authenticationRequired, private: true,
+			status: http.StatusSeeOther, location: "/denied"},
+		{name: "NonBrowserSession", reason: authenticationRequired, nonBrowser: true,
+			status: http.StatusSeeOther, location: "/denied"},
+		{name: "Workload", reason: authenticationRequired, workload: true, status: http.StatusForbidden},
+		{name: "NonHTML", reason: authenticationRequired, accept: "application/json", status: http.StatusForbidden},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := &middleware{domain: "example.com"}
+			svc := newLoginRedirectTestService()
+			svc.Spec.IsPublic = !tc.private
+			req := newLoginRedirectTestRequest(t, "https://app.example.com/items/a%3Fb%23c?q=value")
+			if tc.accept != "" {
+				req.Header.Set("Accept", tc.accept)
+			}
+			if tc.forwardedHost != "" {
+				svc.Status.ManagedService = &corev1.Service_Status_ManagedService{ForwardHost: true}
+				req.Header.Set("X-Forwarded-Host", tc.forwardedHost)
+			}
+			usrType := corev1.User_Spec_HUMAN
+			if tc.workload {
+				usrType = corev1.User_Spec_WORKLOAD
+			}
+			rw := httptest.NewRecorder()
+			m.handleUnauthorized(rw, req, &middlewares.RequestContext{
+				Service:         svc,
+				IsAuthenticated: true,
+				DecisionReason:  tc.reason,
+				DownstreamInfo: &corev1.RequestContext{
+					User: &corev1.User{Spec: &corev1.User_Spec{Type: usrType}},
+					Session: &corev1.Session{Status: &corev1.Session_Status{
+						Type:      corev1.Session_Status_CLIENTLESS,
+						IsBrowser: !tc.nonBrowser,
+					}},
+				},
+			})
+			assert.Equal(t, tc.status, rw.Code)
+			assert.Equal(t, "true", rw.Header().Get("X-Octelium-Unauthorized"))
+			if tc.location == "" {
+				assert.Empty(t, rw.Header().Get("Location"))
+				return
+			}
+
+			location, err := url.Parse(rw.Header().Get("Location"))
+			require.Nil(t, err)
+			assert.Equal(t, "https", location.Scheme)
+			assert.Equal(t, m.domain, location.Host)
+			assert.Equal(t, tc.location, location.Path)
+			assert.Equal(t, tc.stepUp, location.Query().Get("octelium_step_up"))
+			if tc.location == "/denied" {
+				assert.Empty(t, location.RawQuery)
+				return
+			}
+
+			host := tc.host
+			if host == "" {
+				host = vutils.GetServicePublicFQDN(svc, m.domain)
+			}
+			assert.Equal(t, "https://"+host+"/items/a%3Fb%23c?q=value", location.Query().Get("redirect"))
+		})
+	}
+}
+
+func TestAuthenticatorMessages(t *testing.T) {
+	const authentication = "Octelium: Authenticator authentication is required"
+
+	for _, tc := range []struct {
+		name            string
+		reason          *corev1.AccessLog_Entry_Common_Reason
+		unauthenticated bool
+		message         string
+	}{
+		{name: "Authentication", reason: &corev1.AccessLog_Entry_Common_Reason{
+			Type: corev1.AccessLog_Entry_Common_Reason_AUTHENTICATOR_AUTHENTICATION_REQUIRED,
+		}, message: authentication},
+		{name: "Registration", reason: &corev1.AccessLog_Entry_Common_Reason{
+			Type: corev1.AccessLog_Entry_Common_Reason_AUTHENTICATOR_REGISTRATION_REQUIRED,
+		}, message: "Octelium: Authenticator registration is required"},
+		{name: "StepUp", reason: newStepUpReason(corev1.Authenticator_Status_TOTP), message: authentication},
+		{name: "Unauthenticated", reason: newStepUpReason(corev1.Authenticator_Status_TOTP), unauthenticated: true},
+		{name: "NoReason"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, mode := range []corev1.Service_Spec_Mode{
+				corev1.Service_Spec_GRPC,
+				corev1.Service_Spec_KUBERNETES,
+				corev1.Service_Spec_MCP,
+				corev1.Service_Spec_LLM,
+			} {
+				m := &middleware{domain: "example.com"}
+				rw := httptest.NewRecorder()
+				m.handleUnauthorized(rw, httptest.NewRequest(http.MethodGet, "/", nil), &middlewares.RequestContext{
+					Service:         &corev1.Service{Spec: &corev1.Service_Spec{Mode: mode}},
+					IsAuthenticated: !tc.unauthenticated,
+					DecisionReason:  tc.reason,
+				})
+
+				message := rw.Header().Get("Grpc-Message") + rw.Body.String()
+				if tc.message == "" {
+					assert.NotContains(t, message, "Authenticator", "%s", mode)
+				} else {
+					assert.Contains(t, message, tc.message, "%s", mode)
+				}
+			}
+		})
+	}
+}
+
 func FuzzLoginRedirectRequestTarget(f *testing.F) {
 	f.Add("a/b?c#d", "one+two&next=outside", false)
 	f.Add("a%2Fb%3Fc%23d", "%252F", true)

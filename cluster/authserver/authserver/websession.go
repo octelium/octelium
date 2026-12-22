@@ -86,12 +86,14 @@ func (s *server) createOrUpdateSessWeb(r *http.Request,
 		sess.Metadata.PicURL = authResp.GetIdentityProvider().PicURL
 	}
 
-	authenticatorAction, err := s.getAuthenticatorAction(ctx, cc, idp, usr, sess)
-	if err != nil {
-		return nil, err
-	}
+	if !hasPendingAuthenticatorRequirement(sess) {
+		authenticatorAction, err := s.getAuthenticatorAction(ctx, cc, idp, usr, sess)
+		if err != nil {
+			return nil, err
+		}
 
-	sess.Status.AuthenticatorAction = authenticatorAction
+		sess.Status.AuthenticatorAction = authenticatorAction
+	}
 
 	sess, err = s.octeliumC.CoreC().UpdateSession(ctx, sess)
 	if err != nil {

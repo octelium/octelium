@@ -107,6 +107,54 @@ func TestSessionNoEvents(t *testing.T) {
 	assert.Empty(t, ctl.messages)
 }
 
+func TestSessionReauthenticateEvents(t *testing.T) {
+	const required = corev1.Session_Status_AUTHENTICATION_REQUIRED
+
+	for _, tc := range []struct {
+		name   string
+		mutate func(new, old *corev1.Session)
+		isSent bool
+	}{
+		{"required", func(new, old *corev1.Session) {}, true},
+		{"already required", func(new, old *corev1.Session) {
+			old.Status.AuthenticatorAction = required
+		}, false},
+		{"previously recommended", func(new, old *corev1.Session) {
+			old.Status.AuthenticatorAction = corev1.Session_Status_AUTHENTICATION_RECOMMENDED
+		}, true},
+		{"registration", func(new, old *corev1.Session) {
+			new.Status.AuthenticatorAction = corev1.Session_Status_REGISTRATION_REQUIRED
+		}, false},
+		{"cleared", func(new, old *corev1.Session) {
+			old.Status.AuthenticatorAction = required
+			new.Status.AuthenticatorAction = corev1.Session_Status_AUTHENTICATOR_ACTION_UNSET
+		}, false},
+		{"not connected", func(new, old *corev1.Session) {
+			new.Status.IsConnected = false
+			old.Status.IsConnected = false
+		}, false},
+		{"clientless", func(new, old *corev1.Session) {
+			new.Status.Type = corev1.Session_Status_CLIENTLESS
+		}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctl := &tstCtl{err: fmt.Errorf("send failed")}
+			c := NewController(nil, ctl)
+			old, newSess := tstSession(), tstSession()
+			newSess.Status.AuthenticatorAction = required
+			tc.mutate(newSess, old)
+			require.Nil(t, c.OnUpdate(t.Context(), newSess, old))
+			if !tc.isSent {
+				assert.Empty(t, ctl.messages)
+				return
+			}
+			require.Len(t, ctl.messages, 1)
+			assert.NotNil(t, ctl.messages[0].GetReauthenticate())
+			assert.Equal(t, []string{"session-uid"}, ctl.uids)
+		})
+	}
+}
+
 func TestSessionDisconnectEvents(t *testing.T) {
 	ctl := &tstCtl{}
 	c := NewController(nil, ctl)

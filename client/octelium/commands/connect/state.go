@@ -20,6 +20,7 @@ import (
 
 	"github.com/octelium/octelium/apis/client/cliconfigv1"
 	"github.com/octelium/octelium/apis/main/userv1"
+	"github.com/octelium/octelium/client/common/authenticator"
 	"github.com/octelium/octelium/client/common/cliutils"
 	"github.com/octelium/octelium/client/octelium/commands/connect/controller"
 	"github.com/octelium/octelium/client/octelium/commands/connect/proxy"
@@ -266,9 +267,23 @@ func (c *stateController) handleState(ctx context.Context, state *userv1.Connect
 			return err
 		}
 
+	case *userv1.ConnectResponse_Reauthenticate_:
+		go c.reauthenticate(ctx)
+
 	default:
 		zap.L().Warn("Unhandled event", zap.Any("state", state))
 	}
 
 	return nil
+}
+
+func (c *stateController) reauthenticate(ctx context.Context) {
+	if err := authenticator.Reauthenticate(ctx, c.c.GetInfo().GetCluster().GetDomain()); err != nil {
+		zap.L().Warn("Could not reauthenticate", zap.Error(err))
+		cliutils.LineWarn("Your Session requires authentication with an Authenticator. " +
+			"Use the \"octelium auth authenticator\" command to regain access\n")
+		return
+	}
+
+	zap.L().Debug("Successfully reauthenticated")
 }

@@ -66,11 +66,30 @@ func (c *Controller) OnUpdate(ctx context.Context, new, old *corev1.Session) err
 		}
 	}
 
+	if new.Status.IsConnected && isAuthenticationRequired(new) && !isAuthenticationRequired(old) {
+		if err := c.sendReauthenticate(new); err != nil {
+			zap.L().Warn("Could not sendReauthenticate", zap.Error(err))
+		}
+	}
+
 	if err := c.checkSessionHostedSvc(ctx, new, old); err != nil {
 		return err
 	}
 
 	return nil
+}
+
+func isAuthenticationRequired(sess *corev1.Session) bool {
+	return sess.Status.AuthenticatorAction == corev1.Session_Status_AUTHENTICATION_REQUIRED
+}
+
+func (c *Controller) sendReauthenticate(sess *corev1.Session) error {
+	zap.L().Debug("Sending reauthenticate msg to connected Session", zap.String("sessName", sess.Metadata.Name))
+	return c.ctlI.SendMessage(&userv1.ConnectResponse{
+		Event: &userv1.ConnectResponse_Reauthenticate_{
+			Reauthenticate: &userv1.ConnectResponse_Reauthenticate{},
+		},
+	}, sess.Metadata.Uid)
 }
 
 func (c *Controller) checkSessionHostedSvc(ctx context.Context, new, old *corev1.Session) error {

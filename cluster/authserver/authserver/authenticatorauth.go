@@ -114,6 +114,13 @@ func (s *server) doAuthenticateAuthenticator(ctx context.Context,
 		return nil, s.errPermissionDenied("No valid current authentication attempt")
 	}
 
+	if hasPendingAuthenticatorRequirement(sess) && sess.Status.AuthenticatorRequirement.CreatedAt.IsValid() &&
+		authn.Status.AuthenticationAttempt.CreatedAt.AsTime().Before(
+			sess.Status.AuthenticatorRequirement.CreatedAt.AsTime()) {
+		attempt.SetReason(authevents.ReasonExpiredCredential)
+		return nil, s.errPermissionDenied("The authentication attempt began before the Authenticator requirement")
+	}
+
 	challengeReqBytes, err := authenticators.DecryptData(ctx,
 		s.octeliumC, authn.Status.AuthenticationAttempt.EncryptedChallengeRequest)
 	if err != nil {

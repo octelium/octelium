@@ -25,6 +25,7 @@ import (
 	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/common/tests"
+	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/octelium/octelium/pkg/grpcerr"
 	"github.com/octelium/octelium/pkg/utils/utilrand"
 	"github.com/stretchr/testify/assert"
@@ -316,6 +317,80 @@ func TestValidatePolicy(t *testing.T) {
 	for _, valid := range valids {
 		_, err = srv.CreatePolicy(ctx, valid)
 		assert.Nil(t, err, "%+v", err)
+	}
+}
+
+func TestPolicyRuleAction(t *testing.T) {
+	ctx := context.Background()
+	tst, err := tests.Initialize(nil)
+	assert.Nil(t, err)
+	t.Cleanup(func() {
+		tst.Destroy()
+	})
+	srv := newFakeServer(tst.C)
+
+	const fido = corev1.Authenticator_Status_FIDO
+	const totp = corev1.Authenticator_Status_TOTP
+	const tpm = corev1.Authenticator_Status_TPM
+
+	getPolicy := func(effect corev1.Policy_Spec_Rule_Effect, action *corev1.Policy_Spec_Rule_Action) *corev1.Policy {
+		return &corev1.Policy{
+			Metadata: &metav1.Metadata{Name: utilrand.GetRandomStringCanonical(8)},
+			Spec: &corev1.Policy_Spec{
+				Rules: []*corev1.Policy_Spec_Rule{
+					{
+						Condition: genMatchAnyCondition(),
+						Effect:    effect,
+						Action:    action,
+					},
+				},
+			},
+		}
+	}
+	getStepUp := func(maxAge *metav1.Duration, types ...corev1.Authenticator_Status_Type) *corev1.Policy_Spec_Rule_Action {
+		return &corev1.Policy_Spec_Rule_Action{
+			Type: &corev1.Policy_Spec_Rule_Action_StepUp_{
+				StepUp: &corev1.Policy_Spec_Rule_Action_StepUp{
+					Types:  types,
+					MaxAge: maxAge,
+				},
+			},
+		}
+	}
+	getSeconds := func(arg uint32) *metav1.Duration {
+		return &metav1.Duration{Type: &metav1.Duration_Seconds{Seconds: arg}}
+	}
+
+	for _, invalid := range []*corev1.Policy{
+		getPolicy(corev1.Policy_Spec_Rule_DENY, &corev1.Policy_Spec_Rule_Action{}),
+		getPolicy(corev1.Policy_Spec_Rule_DENY, &corev1.Policy_Spec_Rule_Action{
+			Type: &corev1.Policy_Spec_Rule_Action_StepUp_{},
+		}),
+		getPolicy(corev1.Policy_Spec_Rule_ALLOW, getStepUp(nil, fido)),
+		getPolicy(corev1.Policy_Spec_Rule_DENY, getStepUp(nil)),
+		getPolicy(corev1.Policy_Spec_Rule_DENY, getStepUp(nil, corev1.Authenticator_Status_TYPE_UNKNOWN)),
+		getPolicy(corev1.Policy_Spec_Rule_DENY, getStepUp(nil, corev1.Authenticator_Status_Type(1000))),
+		getPolicy(corev1.Policy_Spec_Rule_DENY, getStepUp(nil, fido, totp, fido)),
+		getPolicy(corev1.Policy_Spec_Rule_DENY, getStepUp(&metav1.Duration{}, fido)),
+		getPolicy(corev1.Policy_Spec_Rule_DENY, getStepUp(getSeconds(59), fido)),
+	} {
+		_, err = srv.CreatePolicy(ctx, invalid)
+		assert.NotNil(t, err, "%+v", invalid)
+		assert.True(t, grpcerr.IsInvalidArg(err), "%+v", err)
+	}
+
+	for _, valid := range []*corev1.Policy{
+		getPolicy(corev1.Policy_Spec_Rule_DENY, nil),
+		getPolicy(corev1.Policy_Spec_Rule_DENY, getStepUp(nil, fido)),
+		getPolicy(corev1.Policy_Spec_Rule_DENY, getStepUp(getSeconds(60), fido, totp, tpm)),
+	} {
+		created, err := srv.CreatePolicy(ctx, valid)
+		assert.Nil(t, err, "%+v", err)
+		assert.True(t, pbutils.IsEqual(valid.Spec, created.Spec))
+
+		created, err = srv.GetPolicy(ctx, &metav1.GetOptions{Uid: created.Metadata.Uid})
+		assert.Nil(t, err, "%+v", err)
+		assert.True(t, pbutils.IsEqual(valid.Spec, created.Spec))
 	}
 }
 

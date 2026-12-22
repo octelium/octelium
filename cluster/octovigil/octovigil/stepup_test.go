@@ -1,0 +1,319 @@
+/*
+ * Copyright Octelium Labs, LLC. All rights reserved.
+ *
+ * This program is free software: you can redistribute it and/or modify
+ * it under the terms of the GNU Affero General Public License version 3,
+ * as published by the Free Software Foundation of the License.
+ *
+ * This program is distributed in the hope that it will be useful,
+ * but WITHOUT ANY WARRANTY; without even the implied warranty of
+ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+ * GNU Affero General Public License for more details.
+ *
+ * You should have received a copy of the GNU Affero General Public License
+ * along with this program.  If not, see <http://www.gnu.org/licenses/>.
+ */
+
+package octovigil
+
+import (
+	"testing"
+	"time"
+
+	"github.com/octelium/octelium/apis/cluster/coctovigilv1"
+	"github.com/octelium/octelium/apis/main/corev1"
+	"github.com/octelium/octelium/apis/main/metav1"
+	"github.com/octelium/octelium/pkg/common/pbutils"
+	"github.com/stretchr/testify/assert"
+)
+
+func newTstAuthentication(typ corev1.Authenticator_Status_Type, age time.Duration) *corev1.Session_Status_Authentication {
+	return &corev1.Session_Status_Authentication{
+		SetAt: pbutils.Timestamp(time.Now().Add(-age)),
+		Info: &corev1.Session_Status_Authentication_Info{
+			Type: corev1.Session_Status_Authentication_Info_AUTHENTICATOR,
+			Details: &corev1.Session_Status_Authentication_Info_Authenticator_{
+				Authenticator: &corev1.Session_Status_Authentication_Info_Authenticator{
+					Type: typ,
+				},
+			},
+		},
+	}
+}
+
+func newTstStepUpRule(name string, priority int32, maxAge *metav1.Duration,
+	types ...corev1.Authenticator_Status_Type) *corev1.Policy_Spec_Rule {
+	return &corev1.Policy_Spec_Rule{
+		Name:     name,
+		Priority: priority,
+		Effect:   corev1.Policy_Spec_Rule_DENY,
+		Condition: &corev1.Condition{
+			Type: &corev1.Condition_MatchAny{MatchAny: true},
+		},
+		Action: &corev1.Policy_Spec_Rule_Action{
+			Type: &corev1.Policy_Spec_Rule_Action_StepUp_{
+				StepUp: &corev1.Policy_Spec_Rule_Action_StepUp{
+					Types:  types,
+					MaxAge: maxAge,
+				},
+			},
+		},
+	}
+}
+
+func newTstRule(name string, priority int32, effect corev1.Policy_Spec_Rule_Effect) *corev1.Policy_Spec_Rule {
+	return &corev1.Policy_Spec_Rule{
+		Name:     name,
+		Priority: priority,
+		Effect:   effect,
+		Condition: &corev1.Condition{
+			Type: &corev1.Condition_MatchAny{MatchAny: true},
+		},
+	}
+}
+
+func TestIsStepUpSatisfied(t *testing.T) {
+	const fido = corev1.Authenticator_Status_FIDO
+	const totp = corev1.Authenticator_Status_TOTP
+	const tpm = corev1.Authenticator_Status_TPM
+
+	refresh := &corev1.Session_Status_Authentication{
+		SetAt: pbutils.Now(),
+		Info: &corev1.Session_Status_Authentication_Info{
+			Type: corev1.Session_Status_Authentication_Info_REFRESH_TOKEN,
+		},
+	}
+	minutes := func(arg uint32) *metav1.Duration {
+		return &metav1.Duration{Type: &metav1.Duration_Minutes{Minutes: arg}}
+	}
+
+	for _, tc := range []struct {
+		name        string
+		status      *corev1.Session_Status
+		types       []corev1.Authenticator_Status_Type
+		maxAge      *metav1.Duration
+		isSatisfied bool
+	}{
+		{"no status", nil, []corev1.Authenticator_Status_Type{fido}, nil, false},
+		{"no Authenticator", &corev1.Session_Status{Authentication: refresh},
+			[]corev1.Authenticator_Status_Type{fido, totp, tpm}, nil, false},
+		{"current", &corev1.Session_Status{Authentication: newTstAuthentication(fido, time.Minute)},
+			[]corev1.Authenticator_Status_Type{fido}, minutes(15), true},
+		{"future", &corev1.Session_Status{Authentication: newTstAuthentication(fido, -time.Second)},
+			[]corev1.Authenticator_Status_Type{fido}, minutes(15), true},
+		{"old", &corev1.Session_Status{Authentication: newTstAuthentication(fido, 16*time.Minute)},
+			[]corev1.Authenticator_Status_Type{fido}, minutes(15), false},
+		{"old without a maxAge", &corev1.Session_Status{Authentication: newTstAuthentication(fido, 48*time.Hour)},
+			[]corev1.Authenticator_Status_Type{fido}, nil, true},
+		{"empty maxAge", &corev1.Session_Status{Authentication: newTstAuthentication(fido, time.Second)},
+			[]corev1.Authenticator_Status_Type{fido}, &metav1.Duration{}, false},
+		{"other type", &corev1.Session_Status{Authentication: newTstAuthentication(tpm, time.Second)},
+			[]corev1.Authenticator_Status_Type{fido, totp}, nil, false},
+		{"no types", &corev1.Session_Status{Authentication: newTstAuthentication(fido, time.Second)},
+			nil, nil, false},
+		{"initial", &corev1.Session_Status{
+			Authentication:        refresh,
+			InitialAuthentication: newTstAuthentication(fido, time.Minute),
+		}, []corev1.Authenticator_Status_Type{fido}, minutes(15), true},
+		{"last", &corev1.Session_Status{
+			Authentication: refresh,
+			LastAuthentications: []*corev1.Session_Status_Authentication{
+				refresh, nil, newTstAuthentication(tpm, time.Minute), newTstAuthentication(totp, 14*time.Minute),
+			},
+		}, []corev1.Authenticator_Status_Type{totp}, minutes(15), true},
+		{"no timestamp", &corev1.Session_Status{
+			Authentication: &corev1.Session_Status_Authentication{
+				Info: newTstAuthentication(fido, 0).Info,
+			},
+		}, []corev1.Authenticator_Status_Type{fido}, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.isSatisfied, isStepUpSatisfied(&corev1.Session{Status: tc.status},
+				&corev1.Policy_Spec_Rule_Action_StepUp{
+					Types:  tc.types,
+					MaxAge: tc.maxAge,
+				}, time.Now()))
+		})
+	}
+
+	assert.False(t, isStepUpSatisfied(nil, &corev1.Policy_Spec_Rule_Action_StepUp{
+		Types: []corev1.Authenticator_Status_Type{fido},
+	}, time.Now()))
+}
+
+func TestCanStepUp(t *testing.T) {
+	const fido = corev1.Authenticator_Status_FIDO
+	const totp = corev1.Authenticator_Status_TOTP
+	const tpm = corev1.Authenticator_Status_TPM
+
+	ref := &metav1.ObjectReference{Uid: "authenticator"}
+
+	for _, tc := range []struct {
+		name   string
+		status *corev1.Session_Status
+		types  []corev1.Authenticator_Status_Type
+	}{
+		{"browser", &corev1.Session_Status{Type: corev1.Session_Status_CLIENTLESS, IsBrowser: true},
+			[]corev1.Authenticator_Status_Type{fido, totp}},
+		{"bound browser", &corev1.Session_Status{Type: corev1.Session_Status_CLIENTLESS, IsBrowser: true,
+			RequiredAuthenticatorRef: ref}, []corev1.Authenticator_Status_Type{fido}},
+		{"passkey browser", &corev1.Session_Status{Type: corev1.Session_Status_CLIENTLESS, IsBrowser: true,
+			InitialAuthentication: newTstAuthentication(fido, time.Hour)}, []corev1.Authenticator_Status_Type{fido}},
+		{"client", &corev1.Session_Status{Type: corev1.Session_Status_CLIENT},
+			[]corev1.Authenticator_Status_Type{totp, tpm}},
+		{"bound client", &corev1.Session_Status{Type: corev1.Session_Status_CLIENT,
+			RequiredAuthenticatorRef: ref}, []corev1.Authenticator_Status_Type{tpm}},
+		{"clientless", &corev1.Session_Status{Type: corev1.Session_Status_CLIENTLESS}, nil},
+		{"internal client", &corev1.Session_Status{Type: corev1.Session_Status_CLIENT,
+			InitialAuthentication: &corev1.Session_Status_Authentication{
+				Info: &corev1.Session_Status_Authentication_Info{
+					Type: corev1.Session_Status_Authentication_Info_INTERNAL,
+				},
+			}}, nil},
+		{"no status", nil, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var types []corev1.Authenticator_Status_Type
+			for _, typ := range []corev1.Authenticator_Status_Type{fido, totp, tpm} {
+				if canStepUp(&corev1.Session{Status: tc.status}, &corev1.Policy_Spec_Rule_Action_StepUp{
+					Types: []corev1.Authenticator_Status_Type{typ},
+				}) {
+					types = append(types, typ)
+				}
+			}
+			assert.Equal(t, tc.types, types)
+		})
+	}
+
+	assert.False(t, canStepUp(nil, &corev1.Policy_Spec_Rule_Action_StepUp{
+		Types: []corev1.Authenticator_Status_Type{fido, totp, tpm},
+	}))
+}
+
+func TestStepUpDecision(t *testing.T) {
+	srv, _ := newAuthorizationService(t)
+
+	const fido = corev1.Authenticator_Status_FIDO
+	const allow = corev1.Policy_Spec_Rule_ALLOW
+	const deny = corev1.Policy_Spec_Rule_DENY
+
+	maxAge := &metav1.Duration{Type: &metav1.Duration_Minutes{Minutes: 15}}
+
+	browser := func(auth *corev1.Session_Status_Authentication) *corev1.Session {
+		return &corev1.Session{Status: &corev1.Session_Status{
+			Type:           corev1.Session_Status_CLIENTLESS,
+			IsBrowser:      true,
+			Authentication: auth,
+		}}
+	}
+	pending := browser(nil)
+	satisfied := browser(newTstAuthentication(fido, time.Minute))
+	clientless := &corev1.Session{Status: &corev1.Session_Status{Type: corev1.Session_Status_CLIENTLESS}}
+
+	stepUp := newTstStepUpRule("step-up", 0, maxAge, fido)
+	noMatch := newTstStepUpRule("step-up", 0, maxAge, fido)
+	noMatch.Condition = &corev1.Condition{Type: &corev1.Condition_Match{Match: "false"}}
+	allowStepUp := newTstStepUpRule("allow", 0, maxAge, fido)
+	allowStepUp.Effect = allow
+
+	for _, tc := range []struct {
+		name     string
+		sess     *corev1.Session
+		rules    []*corev1.Policy_Spec_Rule
+		effect   corev1.Policy_Spec_Rule_Effect
+		ruleName string
+		isStepUp bool
+	}{
+		{"required", pending, []*corev1.Policy_Spec_Rule{newTstRule("allow", 0, allow), stepUp}, deny, "step-up", true},
+		{"satisfied", satisfied, []*corev1.Policy_Spec_Rule{newTstRule("allow", 0, allow), stepUp}, allow, "allow", false},
+		{"satisfied without an ALLOW", satisfied, []*corev1.Policy_Spec_Rule{stepUp}, deny, "", false},
+		{"no match", pending, []*corev1.Policy_Spec_Rule{newTstRule("allow", 0, allow), noMatch}, allow, "allow", false},
+		{"higher priority ALLOW", pending, []*corev1.Policy_Spec_Rule{newTstRule("allow", -1, allow), stepUp}, allow, "allow", false},
+		{"without an ALLOW", pending, []*corev1.Policy_Spec_Rule{stepUp}, deny, "step-up", false},
+		{"DENY of the same priority", pending, []*corev1.Policy_Spec_Rule{
+			stepUp, newTstRule("allow", 0, allow), newTstRule("deny", 0, deny)}, deny, "deny", false},
+		{"DENY of the same priority once satisfied", satisfied, []*corev1.Policy_Spec_Rule{
+			stepUp, newTstRule("allow", 0, allow), newTstRule("deny", 0, deny)}, deny, "deny", false},
+		{"DENY of a lower priority", pending, []*corev1.Policy_Spec_Rule{
+			stepUp, newTstRule("allow", 2, allow), newTstRule("deny", 1, deny)}, deny, "step-up", false},
+		{"ALLOW before a DENY of a lower priority", pending, []*corev1.Policy_Spec_Rule{
+			stepUp, newTstRule("allow", 1, allow), newTstRule("deny", 2, deny)}, deny, "step-up", true},
+		{"many", pending, []*corev1.Policy_Spec_Rule{
+			newTstRule("allow", 1, allow), newTstStepUpRule("other", 1, maxAge, corev1.Authenticator_Status_TOTP), stepUp},
+			deny, "step-up", true},
+		{"many with one satisfied", satisfied, []*corev1.Policy_Spec_Rule{
+			newTstRule("allow", 1, allow), newTstStepUpRule("other", 1, maxAge, corev1.Authenticator_Status_TOTP), stepUp},
+			deny, "other", true},
+		{"unsupported Session", clientless, []*corev1.Policy_Spec_Rule{newTstRule("allow", 0, allow), stepUp}, deny, "step-up", false},
+		{"unsupported type", pending, []*corev1.Policy_Spec_Rule{newTstRule("allow", 0, allow),
+			newTstStepUpRule("step-up", 0, maxAge, corev1.Authenticator_Status_TPM)}, deny, "step-up", false},
+		{"no Session", nil, []*corev1.Policy_Spec_Rule{newTstRule("allow", 0, allow), stepUp}, deny, "step-up", false},
+		{"unknown action", satisfied, []*corev1.Policy_Spec_Rule{newTstRule("allow", 0, allow), {
+			Name: "deny", Effect: deny, Condition: stepUp.Condition, Action: &corev1.Policy_Spec_Rule_Action{},
+		}}, deny, "deny", false},
+		{"ALLOW with a stepUp", pending, []*corev1.Policy_Spec_Rule{allowStepUp}, allow, "allow", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var rules []*policyRule
+			for _, rule := range tc.rules {
+				rules = append(rules, &policyRule{rule: rule})
+			}
+
+			resp, err := srv.s.doGetDecision(t.Context(), nil, rules, tc.sess, false)
+			assert.Nil(t, err)
+			assert.Equal(t, tc.effect, resp.effect)
+
+			policyMatch := resp.reason.GetDetails().GetPolicyMatch()
+			assert.Equal(t, tc.ruleName, policyMatch.GetRuleName())
+			assert.Equal(t, tc.isStepUp, policyMatch.GetStepUp() != nil)
+		})
+	}
+}
+
+func TestAuthorizationStepUp(t *testing.T) {
+	srv, coreC := newAuthorizationService(t)
+	di, err := srv.s.GetDownstreamInfo(t.Context(), "100.64.0.2")
+	assert.Nil(t, err)
+
+	additional := &coctovigilv1.Authorization{InlinePolicies: []*corev1.InlinePolicy{{
+		Name: "step-up", Spec: &corev1.Policy_Spec{Rules: []*corev1.Policy_Spec_Rule{
+			newTstStepUpRule("step-up", -1, &metav1.Duration{
+				Type: &metav1.Duration_Minutes{Minutes: 15},
+			}, corev1.Authenticator_Status_TOTP),
+		}},
+	}}}
+
+	authorize := func(auth *corev1.Session_Status_Authentication) *coctovigilv1.AuthorizeResponse {
+		sess := pbutils.Clone(di.Session).(*corev1.Session)
+		if auth != nil {
+			sess.Status.LastAuthentications = append(sess.Status.LastAuthentications, auth)
+		}
+		assert.Nil(t, srv.s.cache.SetSession(sess))
+
+		resp, err := srv.Authorize(t.Context(), &coctovigilv1.AuthorizeRequest{
+			ServiceUID: coreC.service.Metadata.Uid,
+			SessionUID: sess.Metadata.Uid,
+			Additional: additional,
+		})
+		assert.Nil(t, err)
+		return resp
+	}
+
+	for _, auth := range []*corev1.Session_Status_Authentication{
+		nil,
+		newTstAuthentication(corev1.Authenticator_Status_TOTP, 16*time.Minute),
+		newTstAuthentication(corev1.Authenticator_Status_TPM, time.Minute),
+	} {
+		resp := authorize(auth)
+		assert.False(t, resp.IsAuthorized)
+		assert.Equal(t, corev1.AccessLog_Entry_Common_Reason_POLICY_MATCH, resp.Reason.Type)
+		assert.Equal(t, "step-up", resp.Reason.Details.GetPolicyMatch().RuleName)
+		assert.True(t, pbutils.IsEqual(additional.InlinePolicies[0].Spec.Rules[0].Action.GetStepUp(),
+			resp.Reason.Details.GetPolicyMatch().StepUp))
+	}
+
+	resp := authorize(newTstAuthentication(corev1.Authenticator_Status_TOTP, time.Minute))
+	assert.True(t, resp.IsAuthorized)
+	assert.Equal(t, "allow", resp.Reason.Details.GetPolicyMatch().RuleName)
+	assert.Nil(t, resp.Reason.Details.GetPolicyMatch().StepUp)
+}

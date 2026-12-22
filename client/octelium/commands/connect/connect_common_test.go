@@ -15,6 +15,7 @@
 package connect
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -32,6 +33,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/fatih/color"
 	"github.com/octelium/octelium/apis/client/cliconfigv1"
 	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/apis/main/userv1"
@@ -1229,6 +1231,25 @@ func TestStateServiceEventsWithoutProxy(t *testing.T) {
 			assert.NoError(t, c.handleState(t.Context(), msg))
 		}
 	}
+}
+
+func TestStateReauthenticateEvent(t *testing.T) {
+	clearTestConnectEnv(t)
+	t.Setenv("OCTELIUM_DOMAIN", "")
+	c := newStateController(&cliconfigv1.Connection{}, nil, nil, nil)
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	assert.NoError(t, c.handleState(ctx, &userv1.ConnectResponse{
+		Event: &userv1.ConnectResponse_Reauthenticate_{Reauthenticate: &userv1.ConnectResponse_Reauthenticate{}},
+	}))
+	assert.Empty(t, c.getConnErrCh)
+
+	var out bytes.Buffer
+	previous := color.Output
+	t.Cleanup(func() { color.Output = previous })
+	color.Output = &out
+	c.reauthenticate(t.Context())
+	assert.Contains(t, out.String(), "octelium auth authenticator")
 }
 
 func newTestRunningConnector(t *testing.T, srv *testConnectAPI) (*Connector, *db.DB) {

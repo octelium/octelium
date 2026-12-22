@@ -586,9 +586,11 @@ func (s *server) doAuthenticateWithAuthenticator(ctx context.Context,
 		return nil, err
 	}
 
-	if err := s.checkReauth(sess); err != nil {
-		attempt.SetReason(authevents.ReasonLimitExceeded)
-		return nil, err
+	if req.ChallengeResponse.GetTpm() != nil && !s.hasPendingAuthenticatorAction(sess) {
+		if err := s.checkReauth(sess); err != nil {
+			attempt.SetReason(authevents.ReasonLimitExceeded)
+			return nil, err
+		}
 	}
 
 	usr, err := s.getUserFromSession(ctx, sess)
@@ -629,6 +631,7 @@ func (s *server) doAuthenticateWithAuthenticator(ctx context.Context,
 
 	s.setCurrAuthenticationGRPC(ctx, sess, cc, authInfo)
 	sess.Status.AuthenticatorAction = corev1.Session_Status_AUTHENTICATOR_ACTION_UNSET
+	sess.Status.AuthenticatorRequirement = nil
 
 	if sess.Status.RequiredAuthenticatorRef == nil {
 		switch authn.Status.Type {

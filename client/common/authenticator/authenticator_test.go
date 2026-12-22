@@ -1015,6 +1015,66 @@ func TestRefreshAccessTokenE2E(t *testing.T) {
 	}
 }
 
+func TestReauthenticate(t *testing.T) {
+	domain := "example.invalid"
+
+	newAuthenticator := func(typ authv1.Authenticator_Status_Type) *authv1.Authenticator {
+		return &authv1.Authenticator{
+			Metadata: &metav1.Metadata{Uid: "authenticator", Name: "authenticator"},
+			Status:   &authv1.Authenticator_Status{Type: typ, IsRegistered: true},
+		}
+	}
+
+	for _, tc := range []struct {
+		name     string
+		main     *authv1.Authenticator
+		beginErr codes.Code
+		begins   int32
+		isErr    bool
+	}{
+		{"no Authenticator", nil, codes.OK, 0, true},
+		{"TOTP", newAuthenticator(authv1.Authenticator_Status_TOTP), codes.OK, 0, true},
+		{"FIDO", newAuthenticator(authv1.Authenticator_Status_FIDO), codes.OK, 0, true},
+		{"TPM", newAuthenticator(authv1.Authenticator_Status_TPM), codes.PermissionDenied, 1, true},
+		{"TPM already authenticating", newAuthenticator(authv1.Authenticator_Status_TPM), codes.AlreadyExists, 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var begins atomic.Int32
+			ctx, d := newAuthenticationTestContext(t, "mem",
+				func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+					switch {
+					case strings.HasSuffix(info.FullMethod, "/GetAvailableAuthenticator"):
+						return &authv1.GetAvailableAuthenticatorResponse{MainAuthenticator: tc.main}, nil
+					case strings.HasSuffix(info.FullMethod, "/GetAuthenticator"):
+						return tc.main, nil
+					case strings.HasSuffix(info.FullMethod, "/AuthenticateAuthenticatorBegin"):
+						begins.Add(1)
+						return nil, status.Error(tc.beginErr, "begin failed")
+					default:
+						return handler(ctx, req)
+					}
+				})
+			require.NoError(t, d.SetSessionToken(domain, &authv1.SessionToken{
+				AccessToken: "access", RefreshToken: "refresh", ExpiresIn: 7200, RefreshTokenExpiresIn: 86400}))
+
+			err := Reauthenticate(ctx, domain)
+			assert.Equal(t, tc.isErr, err != nil, "%+v", err)
+			assert.Equal(t, tc.begins, begins.Load())
+
+			stored, err := d.GetSessionToken(domain)
+			require.NoError(t, err)
+			assert.Equal(t, "refresh", stored.RefreshToken)
+		})
+	}
+
+	for _, key := range []string{"OCTELIUM_ACCESS_TOKEN", "OCTELIUM_AUTH_PROXY_SOCKET"} {
+		t.Run(key, func(t *testing.T) {
+			t.Setenv(key, "value")
+			assert.ErrorContains(t, Reauthenticate(t.Context(), domain), "in this mode")
+		})
+	}
+}
+
 func TestNewAuthenticatorSelection(t *testing.T) {
 	t.Setenv("OCTELIUM_ACCESS_TOKEN", "")
 	t.Setenv("OCTELIUM_ACCESS_TOKEN_FILE", "")

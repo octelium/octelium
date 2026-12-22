@@ -1016,19 +1016,22 @@ func (s *server) handleAuthenticatorAuthenticate(w http.ResponseWriter, r *http.
 		return
 	}
 
-	if !ucorev1.ToSession(sess).ShouldRefresh() {
+	switch sess.Status.AuthenticatorAction {
+	case corev1.Session_Status_AUTHENTICATION_REQUIRED,
+		corev1.Session_Status_AUTHENTICATION_RECOMMENDED:
+		s.renderLoggedIn(w)
+		return
+	case corev1.Session_Status_REGISTRATION_REQUIRED:
+		s.redirectToAuthenticatorRegister(w, r)
+		return
+	}
+
+	if !ucorev1.ToSession(sess).ShouldRefresh() && r.URL.Query().Get("octelium_step_up") == "" {
 		s.redirectToDefaultService(w, r)
 		return
 	}
 
-	switch sess.Status.AuthenticatorAction {
-	case corev1.Session_Status_AUTHENTICATION_REQUIRED:
-		s.renderLoggedIn(w)
-	case corev1.Session_Status_REGISTRATION_REQUIRED:
-		s.redirectToAuthenticatorRegister(w, r)
-	default:
-		s.renderLoggedIn(w)
-	}
+	s.renderLoggedIn(w)
 }
 
 func (s *server) handleAuthenticatorList(w http.ResponseWriter, r *http.Request) {
@@ -1115,6 +1118,11 @@ func (s *server) checkSessionValid(sess *corev1.Session) error {
 	}
 
 	return nil
+}
+
+func hasPendingAuthenticatorRequirement(sess *corev1.Session) bool {
+	return sess.Status.AuthenticatorAction == corev1.Session_Status_AUTHENTICATION_REQUIRED &&
+		sess.Status.AuthenticatorRequirement != nil
 }
 
 func (s *server) hasPendingAuthenticatorAction(sess *corev1.Session) bool {

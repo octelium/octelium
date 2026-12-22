@@ -19,6 +19,7 @@ package octovigil
 import (
 	"context"
 	"slices"
+	"time"
 
 	"github.com/octelium/octelium/apis/cluster/coctovigilv1"
 	"github.com/octelium/octelium/apis/main/corev1"
@@ -75,7 +76,7 @@ func (s *Server) getDecision(ctx context.Context, req *getDecisionReq) (*getDeci
 		return nil, err
 	}
 
-	return s.doGetDecision(ctx, reqCtxMap, allRules, isBodyOmitted(req.i))
+	return s.doGetDecision(ctx, reqCtxMap, allRules, req.i.Session, isBodyOmitted(req.i))
 }
 
 func (s *Server) getReqCtxMap(i *corev1.RequestContext) (map[string]any, error) {
@@ -145,7 +146,8 @@ func (s *Server) getReqCtxMap(i *corev1.RequestContext) (map[string]any, error) 
 }
 
 func (s *Server) doGetDecision(ctx context.Context,
-	reqCtxMap map[string]any, allRules []*policyRule, isBodyOmitted bool) (*getDecisionResp, error) {
+	reqCtxMap map[string]any, allRules []*policyRule,
+	sess *corev1.Session, isBodyOmitted bool) (*getDecisionResp, error) {
 
 	slices.SortFunc(allRules, func(a, b *policyRule) int {
 		if diff := a.rule.Priority - b.rule.Priority; diff < 0 {
@@ -161,10 +163,28 @@ func (s *Server) doGetDecision(ctx context.Context,
 			return 1
 		}
 
+		aStepUp, bStepUp := getStepUp(a.rule), getStepUp(b.rule)
+		switch {
+		case aStepUp == nil && bStepUp != nil:
+			return -1
+		case aStepUp != nil && bStepUp == nil:
+			return 1
+		}
+
 		return 0
 	})
 
+	now := time.Now()
+
+	var pendingStepUp *corev1.Policy_Spec_Rule_Action_StepUp
+	var stepUpResp *getDecisionResp
+
 	for _, rule := range allRules {
+		stepUp := getStepUp(rule.rule)
+		if stepUp != nil && (pendingStepUp != nil || isStepUpSatisfied(sess, stepUp, now)) {
+			continue
+		}
+
 		res, err := s.getDecisionRule(ctx, &getDecisionRuleReq{
 			rule:          rule,
 			reqCtxMap:     reqCtxMap,
@@ -174,13 +194,31 @@ func (s *Server) doGetDecision(ctx context.Context,
 			return nil, err
 		}
 		if res.decision == matchDecisionMATCH_YES {
+			if pendingStepUp != nil {
+				if res.effect == corev1.Policy_Spec_Rule_ALLOW {
+					stepUpResp.reason.Details.GetPolicyMatch().StepUp = pendingStepUp
+				}
+				return stepUpResp, nil
+			}
+
 			ret := &getDecisionResp{
 				decision: res.decision,
 				effect:   res.effect,
 				reason:   res.reason,
 			}
+
+			if stepUp != nil && canStepUp(sess, stepUp) {
+				pendingStepUp = stepUp
+				stepUpResp = ret
+				continue
+			}
+
 			return ret, nil
 		}
+	}
+
+	if pendingStepUp != nil {
+		return stepUpResp, nil
 	}
 
 	return &getDecisionResp{

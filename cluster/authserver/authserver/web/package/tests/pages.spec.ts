@@ -201,6 +201,20 @@ test("labels the main Authenticator of the Session", async ({ page }) => {
   await expect(page.getByRole("heading", { name: "Your Available Authenticators" })).toBeVisible();
 });
 
+test("lists only the Authenticators accepted by the step-up", async ({ page }) => {
+  await load(page, "/authenticators/authenticate?octelium_step_up=FIDO,TPM&redirect=https%3A%2F%2Fapp.example.com");
+  await expect(heading(page, "Your Authenticators")).toBeVisible();
+  await expect(page.getByText("My FIDO Key", { exact: true })).toBeVisible();
+  await expect(page.getByText("Google Authenticator", { exact: true })).toHaveCount(0);
+  await expect(page).toHaveURL(/\/authenticators\/authenticate$/);
+});
+
+test("offers registering an Authenticator accepted by the step-up", async ({ page }) => {
+  await load(page, "/authenticators/authenticate?octelium_step_up=FIDO", { items: ["totp-1"] });
+  await expect(heading(page, "No accepted Authenticators yet")).toBeVisible();
+  await expect(page.getByRole("link", { name: "Register an Authenticator" })).toBeVisible();
+});
+
 test("asks for a code from the main TOTP Authenticator", async ({ page }) => {
   await failRequests(page);
   await load(page, "/authenticators/authenticate", { main: "totp-1" });

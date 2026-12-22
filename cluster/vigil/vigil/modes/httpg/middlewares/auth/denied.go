@@ -77,7 +77,7 @@ func (m *middleware) handleUnauthorized(w http.ResponseWriter, req *http.Request
 		mcp.WriteError(w, &mcp.WriteErrorOpts{
 			HTTPStatus: httpStatusCode,
 			Code:       code,
-			Message:    message,
+			Message:    getUnauthorizedMessage(reqCtx, message),
 			RequestID:  reqCtx.MCP.GetRequestIDRaw(),
 		})
 		return
@@ -101,7 +101,7 @@ func (m *middleware) handleUnauthorized(w http.ResponseWriter, req *http.Request
 			HTTPStatus: httpStatusCode,
 			Type:       errType,
 			Code:       code,
-			Message:    message,
+			Message:    getUnauthorizedMessage(reqCtx, message),
 		})
 		return
 	case ucorev1.ToService(svc).IsGRPC():
@@ -116,7 +116,7 @@ func (m *middleware) handleUnauthorized(w http.ResponseWriter, req *http.Request
 			w.Header().Set("Grpc-Message", "Octelium: Unauthenticated")
 		default:
 			w.Header().Set("Grpc-Status", fmt.Sprintf("%d", codes.PermissionDenied))
-			w.Header().Set("Grpc-Message", "Octelium: Unauthorized")
+			w.Header().Set("Grpc-Message", getUnauthorizedMessage(reqCtx, "Octelium: Unauthorized"))
 		}
 
 		return
@@ -132,7 +132,7 @@ func (m *middleware) handleUnauthorized(w http.ResponseWriter, req *http.Request
 
 		status := k8smetav1.Status{
 			Reason:  reason,
-			Message: "Octelium: Unauthorized request",
+			Message: getUnauthorizedMessage(reqCtx, "Octelium: Unauthorized request"),
 			Code:    int32(httpStatusCode),
 		}
 		resBytes, _ := json.Marshal(status)
@@ -147,7 +147,7 @@ func (m *middleware) handleUnauthorized(w http.ResponseWriter, req *http.Request
 			reqCtx.DownstreamInfo.User != nil &&
 			reqCtx.DownstreamInfo.User.Spec.Type == corev1.User_Spec_HUMAN {
 
-			http.Redirect(w, req, fmt.Sprintf("https://%s/denied", m.domain), http.StatusSeeOther)
+			http.Redirect(w, req, m.getDeniedURL(req, reqCtx), http.StatusSeeOther)
 			return
 		}
 
@@ -162,26 +162,10 @@ func (m *middleware) handleUnauthorized(w http.ResponseWriter, req *http.Request
 
 				if svc.Spec.IsPublic {
 					q := loginURL.Query()
-
-					forwardedHost := req.Header.Get("X-Forwarded-Host")
-					if ucorev1.ToService(svc).IsManagedService() &&
-						svc.Status.ManagedService != nil &&
-						svc.Status.ManagedService.ForwardHost &&
-						isClusterHost(forwardedHost, m.domain) {
-
-						u := fmt.Sprintf("https://%s%s", forwardedHost, getEscapedPathWithQuery(req.URL))
-						zap.L().Debug("Adding redirect URL to login", zap.String("redirectURL", u))
-						q.Set("redirect", u)
-						loginURL.RawQuery = q.Encode()
-					} else {
-						u := fmt.Sprintf("https://%s%s",
-							vutils.GetServicePublicFQDN(svc, m.domain),
-							getEscapedPathWithQuery(req.URL))
-						zap.L().Debug("Adding redirect URL to login", zap.String("redirectURL", u))
-						q.Set("redirect", u)
-						loginURL.RawQuery = q.Encode()
-					}
-
+					u := m.getRequestURL(req, svc)
+					zap.L().Debug("Adding redirect URL to login", zap.String("redirectURL", u))
+					q.Set("redirect", u)
+					loginURL.RawQuery = q.Encode()
 				}
 
 				lgnURL := loginURL.String()
@@ -194,6 +178,80 @@ func (m *middleware) handleUnauthorized(w http.ResponseWriter, req *http.Request
 
 	w.WriteHeader(httpStatusCode)
 
+}
+
+func (m *middleware) getRequestURL(req *http.Request, svc *corev1.Service) string {
+	host := vutils.GetServicePublicFQDN(svc, m.domain)
+
+	forwardedHost := req.Header.Get("X-Forwarded-Host")
+	if ucorev1.ToService(svc).IsManagedService() &&
+		svc.Status.ManagedService != nil &&
+		svc.Status.ManagedService.ForwardHost &&
+		isClusterHost(forwardedHost, m.domain) {
+		host = forwardedHost
+	}
+
+	return fmt.Sprintf("https://%s%s", host, getEscapedPathWithQuery(req.URL))
+}
+
+func (m *middleware) getDeniedURL(req *http.Request, reqCtx *middlewares.RequestContext) string {
+	deniedURL := &url.URL{
+		Scheme: "https",
+		Host:   m.domain,
+		Path:   "/denied",
+	}
+
+	if !reqCtx.Service.Spec.IsPublic ||
+		!reqCtx.DownstreamInfo.Session.GetStatus().GetIsBrowser() {
+		return deniedURL.String()
+	}
+
+	q := deniedURL.Query()
+
+	switch reqCtx.DecisionReason.GetType() {
+	case corev1.AccessLog_Entry_Common_Reason_AUTHENTICATOR_AUTHENTICATION_REQUIRED:
+		deniedURL.Path = "/authenticators/authenticate"
+	case corev1.AccessLog_Entry_Common_Reason_AUTHENTICATOR_REGISTRATION_REQUIRED:
+		deniedURL.Path = "/authenticators/register"
+	default:
+		stepUp := getStepUp(reqCtx)
+		if stepUp == nil {
+			return deniedURL.String()
+		}
+
+		var types []string
+		for _, typ := range stepUp.Types {
+			types = append(types, typ.String())
+		}
+
+		deniedURL.Path = "/authenticators/authenticate"
+		q.Set("octelium_step_up", strings.Join(types, ","))
+	}
+
+	q.Set("redirect", m.getRequestURL(req, reqCtx.Service))
+	deniedURL.RawQuery = q.Encode()
+
+	return deniedURL.String()
+}
+
+func getStepUp(reqCtx *middlewares.RequestContext) *corev1.Policy_Spec_Rule_Action_StepUp {
+	return reqCtx.DecisionReason.GetDetails().GetPolicyMatch().GetStepUp()
+}
+
+func getUnauthorizedMessage(reqCtx *middlewares.RequestContext, message string) string {
+	if !reqCtx.IsAuthenticated {
+		return message
+	}
+
+	switch {
+	case reqCtx.DecisionReason.GetType() == corev1.AccessLog_Entry_Common_Reason_AUTHENTICATOR_REGISTRATION_REQUIRED:
+		return "Octelium: Authenticator registration is required"
+	case reqCtx.DecisionReason.GetType() == corev1.AccessLog_Entry_Common_Reason_AUTHENTICATOR_AUTHENTICATION_REQUIRED,
+		getStepUp(reqCtx) != nil:
+		return "Octelium: Authenticator authentication is required"
+	default:
+		return message
+	}
 }
 
 func isClusterHost(host, domain string) bool {

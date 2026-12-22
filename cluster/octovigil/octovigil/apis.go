@@ -296,7 +296,7 @@ func (s *internalService) Evaluate(
 		return nil, grpcutils.InternalWithErr(err)
 	}
 
-	resp, err := s.s.doGetDecision(ctx, reqCtxMap, allRules, false)
+	resp, err := s.s.doGetDecision(ctx, reqCtxMap, allRules, nil, false)
 	if err != nil {
 		return nil, grpcutils.InternalWithErr(err)
 	}

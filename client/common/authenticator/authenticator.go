@@ -156,6 +156,38 @@ func getAccessToken(ctx context.Context, domain string, isRenew bool) (string, e
 	return authC.doGetAccessToken(ctx)
 }
 
+func Reauthenticate(ctx context.Context, domain string) error {
+
+	if isAuthProxyMode() || db.IsStaticAccessToken() {
+		return errors.Errorf("Cannot authenticate with an Authenticator in this mode")
+	}
+
+	a, err := newAuthenticator(ctx, &AuthenticateOpts{
+		Domain: domain,
+	})
+	if err != nil {
+		return err
+	}
+	defer a.c.Close()
+
+	unlock, err := cliutils.GetDBFromCtx(ctx).LockRefresh(ctx)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	resp, err := a.c.C().GetAvailableAuthenticator(ctx, &authv1.GetAvailableAuthenticatorRequest{})
+	if err != nil {
+		return err
+	}
+
+	if resp.MainAuthenticator.GetStatus().GetType() != authv1.Authenticator_Status_TPM {
+		return errors.Errorf("No Authenticator that can be automatically used")
+	}
+
+	return authn.DoAuthenticate(ctx, a.domain, a.c, umetav1.GetObjectReference(resp.MainAuthenticator))
+}
+
 type authenticator struct {
 	domain    string
 	skipStore bool
