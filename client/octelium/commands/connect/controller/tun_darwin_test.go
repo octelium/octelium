@@ -174,3 +174,23 @@ func TestDarwinNativePresharedKeyGatewayUpdate(t *testing.T) {
 		})
 	}
 }
+
+func TestDarwinNativeCloseKeepsOtherFilesOpen(t *testing.T) {
+	for range 5 {
+		c, ctx := newTestDarwinNativeController(t)
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
+
+		startTestDarwinNativeDev(t, ctx, c)
+		getTestDarwinNativePeers(t, c)
+
+		cancel()
+		time.Sleep(50 * time.Millisecond)
+
+		files := openTestFiles(t)
+		assert.NoError(t, c.DeleteDev())
+		assert.NoError(t, c.doClose())
+		assertTestFilesOpen(t, files)
+		assert.NoFileExists(t, "/var/run/wireguard/"+c.c.Preferences.DeviceName+".sock")
+	}
+}

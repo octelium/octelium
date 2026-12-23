@@ -24,6 +24,7 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/octelium/octelium/apis/client/cliconfigv1"
 	"github.com/octelium/octelium/apis/main/metav1"
@@ -365,6 +366,91 @@ func TestLinuxKernelGatewayEventsNetns(t *testing.T) {
 	}
 	if strings.Contains(string(out), "--- SKIP") {
 		t.Skipf("Could not set up the WireGuard device: %s", out)
+	}
+	assert.Nil(t, err, string(out))
+}
+
+const testTUNCloseNetnsEnv = "OCTELIUM_TEST_TUN_CLOSE_NETNS"
+
+func TestLinuxTUNCloseNetnsHelper(t *testing.T) {
+	if os.Getenv(testTUNCloseNetnsEnv) == "" {
+		t.Skip("Runs only inside TestLinuxTUNCloseNetns")
+	}
+
+	if err := syscall.Mount("tmpfs", "/var/run", "tmpfs", 0, ""); err != nil {
+		t.Skipf("Could not mount /var/run: %v", err)
+	}
+	if _, err := os.Stat("/dev/net/tun"); err != nil {
+		t.Skipf("Could not find the TUN device: %v", err)
+	}
+
+	for _, tt := range []struct {
+		name       string
+		isCanceled bool
+	}{
+		{"canceled", true},
+		{"active", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			for range 5 {
+				fixture := newTestPlatformController(t, userv1.ConnectionState_BOTH)
+				cfg := fixture.c
+				cfg.Preferences.DeviceName = "oct-test"
+				cfg.Preferences.ConnectionType = cliconfigv1.Connection_Preferences_CONNECTION_TYPE_WG
+				cfg.Preferences.LinuxPrefs.EnforceImplementationMode = true
+				cfg.Preferences.LinuxPrefs.ImplementationMode = cliconfigv1.Connection_Preferences_Linux_WG_USERSPACE
+				dbC, err := db.Open("memory")
+				require.NoError(t, err)
+				t.Cleanup(func() { assert.NoError(t, dbC.Close()) })
+				c, err := NewControllerWithDB(cfg, dbC)
+				require.NoError(t, err)
+				c.resolvConf.path = fixture.resolvConf.path
+
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				require.NoError(t, c.Start(ctx))
+				require.NotNil(t, c.uapi)
+				_, err = c.wgC.Device(cfg.Preferences.DeviceName)
+				require.NoError(t, err)
+
+				if tt.isCanceled {
+					cancel()
+					time.Sleep(50 * time.Millisecond)
+				}
+
+				files := openTestFiles(t)
+				assert.NoError(t, c.Close())
+				files = append(files, openTestFiles(t)...)
+				cancel()
+				time.Sleep(50 * time.Millisecond)
+				assertTestFilesOpen(t, files)
+
+				assert.NoFileExists(t, "/var/run/wireguard/oct-test.sock")
+				_, err = netlink.LinkByName(cfg.Preferences.DeviceName)
+				assert.Error(t, err)
+				_, err = dbC.GetConnectionCleanup("example.com")
+				assert.True(t, dbC.ErrorIsNotFound(err))
+			}
+		})
+	}
+}
+
+func TestLinuxTUNCloseNetns(t *testing.T) {
+	cmd := exec.CommandContext(t.Context(), os.Args[0], "-test.v", "-test.run=^TestLinuxTUNCloseNetnsHelper$")
+	cmd.Env = append(os.Environ(), testTUNCloseNetnsEnv+"=true")
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Cloneflags:  syscall.CLONE_NEWUSER | syscall.CLONE_NEWNET | syscall.CLONE_NEWNS,
+		UidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getuid(), Size: 1}},
+		GidMappings: []syscall.SysProcIDMap{{ContainerID: 0, HostID: os.Getgid(), Size: 1}},
+	}
+
+	out, err := cmd.CombinedOutput()
+	var exitErr *exec.ExitError
+	if err != nil && !errors.As(err, &exitErr) {
+		t.Skipf("Could not create the network namespace: %v", err)
+	}
+	if strings.Contains(string(out), "--- SKIP") {
+		t.Skipf("Could not set up the TUN device: %s", out)
 	}
 	assert.Nil(t, err, string(out))
 }

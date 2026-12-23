@@ -315,11 +315,11 @@ func (c *Controller) doInitDevTUN(ctx context.Context) error {
 	if c.isQUIC {
 		return c.doInitDevQUICV0(ctx)
 	} else {
-		return c.doInitDevTunWG(ctx)
+		return c.doInitDevTunWG()
 	}
 }
 
-func (c *Controller) doInitDevTunWG(ctx context.Context) error {
+func (c *Controller) doInitDevTunWG() error {
 	logger := device.NewLogger(
 		device.LogLevelSilent,
 		fmt.Sprintf("(%s) ", c.c.Preferences.DeviceName),
@@ -339,11 +339,6 @@ func (c *Controller) doInitDevTunWG(ctx context.Context) error {
 		fileUAPI.Close()
 		return errors.Errorf("Could not listen UAPI: %+v", err)
 	}
-
-	go func(cxt context.Context) {
-		<-ctx.Done()
-		uapi.Close()
-	}(ctx)
 
 	go func() {
 		for {

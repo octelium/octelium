@@ -202,11 +202,6 @@ func (c *Controller) doInitDevTUN(ctx context.Context) error {
 		return errors.Errorf("Could not listen UAPI: %+v", err)
 	}
 
-	go func(cxt context.Context) {
-		<-ctx.Done()
-		uapi.Close()
-	}(ctx)
-
 	go func() {
 		for {
 			conn, err := uapi.Accept()

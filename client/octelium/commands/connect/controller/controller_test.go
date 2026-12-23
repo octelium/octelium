@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"os"
 	"path/filepath"
 	"runtime"
 	"sync"
@@ -406,6 +407,26 @@ type testControllerCloseListener struct {
 func (l *testControllerCloseListener) Close() error {
 	l.calls++
 	return l.err
+}
+
+func openTestFiles(t *testing.T) []*os.File {
+	t.Helper()
+	var ret []*os.File
+	for range 16 {
+		f, err := os.Open(os.DevNull)
+		require.NoError(t, err)
+		t.Cleanup(func() { f.Close() })
+		ret = append(ret, f)
+	}
+	return ret
+}
+
+func assertTestFilesOpen(t *testing.T, files []*os.File) {
+	t.Helper()
+	for _, f := range files {
+		_, err := f.Stat()
+		assert.NoError(t, err)
+	}
 }
 
 func TestControllerCloseAggregatesErrorsAndContinuesCleanup(t *testing.T) {
