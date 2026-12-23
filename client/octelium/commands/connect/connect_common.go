@@ -30,6 +30,7 @@ import (
 	"github.com/octelium/octelium/apis/client/cliconfigv1"
 	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/apis/main/userv1"
+	"github.com/octelium/octelium/client/common/authenticator"
 	"github.com/octelium/octelium/client/common/client"
 	"github.com/octelium/octelium/client/common/cliutils"
 	"github.com/octelium/octelium/client/octelium/commands/connect/controller"
@@ -531,6 +532,11 @@ const (
 
 const maxRejectedAttempts = 5
 
+const (
+	accessTokenRenewTimeout  = 10 * time.Second
+	accessTokenRenewInterval = time.Minute
+)
+
 type ctl struct {
 	devCtl          *controller.Controller
 	proxyCtl        *proxy.Controller
@@ -657,6 +663,7 @@ func (c *Connector) Run(ctx context.Context) error {
 	var isConnected bool
 	var attempt int
 	var rejectedAttempts int
+	var renewedAt time.Time
 
 	for {
 		ret := make(chan tryConnectRet, 1)
@@ -688,6 +695,7 @@ func (c *Connector) Run(ctx context.Context) error {
 			if ret.isConnected {
 				isConnected = true
 				attempt = 0
+				renewedAt = time.Time{}
 			}
 
 			if !isConnected && isRejectedErr(ret.err) {
@@ -724,6 +732,14 @@ func (c *Connector) Run(ctx context.Context) error {
 				continue
 			}
 
+			if c.shouldRenewAccessToken(ret, renewedAt) {
+				if err := c.renewAccessToken(ctx); err != nil {
+					zap.L().Warn("Could not renew the access token", zap.Error(err))
+				} else {
+					renewedAt = time.Now()
+				}
+			}
+
 			attempt++
 
 			select {
@@ -756,6 +772,7 @@ type tryConnectRet struct {
 	isConnected       bool
 	isResumed         bool
 	isClosedByCluster bool
+	isAuthErr         bool
 }
 
 func isRejectedErr(err error) bool {
@@ -782,12 +799,29 @@ func shouldRetryRejection(ret tryConnectRet, rejectedAttempts int) bool {
 		rejectedAttempts < maxRejectedAttempts
 }
 
+func (c *Connector) shouldRenewAccessToken(ret tryConnectRet, renewedAt time.Time) bool {
+	return c.opts.RenewAccessToken && !ret.isAuthErr && grpcerr.IsUnauthenticated(ret.err) &&
+		time.Since(renewedAt) >= accessTokenRenewInterval
+}
+
+func (c *Connector) renewAccessToken(ctx context.Context) error {
+	zap.L().Debug("Renewing the access token since it was rejected by the Cluster",
+		zap.String("domain", c.domain))
+
+	ctx, cancel := context.WithTimeout(authenticator.WithNonInteractive(ctx), accessTokenRenewTimeout)
+	defer cancel()
+
+	_, err := authenticator.RenewAccessToken(ctx, c.domain)
+	return err
+}
+
 func (c *Connector) tryConnect(ctx context.Context) (ret tryConnectRet) {
 	conn, err := client.GetGRPCClientConn(ctx, c.domain)
 	if err != nil {
 		return tryConnectRet{
 			err:            err,
 			needsReconnect: true,
+			isAuthErr:      true,
 		}
 	}
 	defer conn.Close()

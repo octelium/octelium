@@ -450,7 +450,7 @@ func TestArgsToOptsPreservesPublishedServiceOrder(t *testing.T) {
 		L3Mode: "v6", IgnoreDNS: true, ServeServices: []string{"ssh.ns1"},
 		ImplementationMode: "gvisor", UseESSH: true, ESSHUser: "alice", UseESOCKS5: true,
 		UseLocalDNS: true, LocalDNSListenAddr: "[::1]:1053", UseFullDNS: true, TunnelMode: "quicv0",
-		WGPSKMode: "disabled",
+		WGPSKMode: "disabled", RenewAccessToken: true,
 		PublishServices: []*PublishedService{
 			{Name: "web", Address: "localhost", Port: 65535},
 			{Name: "dns.ns1", Address: "::1", Port: 1053},

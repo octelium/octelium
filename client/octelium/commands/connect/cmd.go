@@ -200,6 +200,7 @@ func (a *args) toOpts() (*Opts, error) {
 		UseFullDNS:         a.UseFullDNS,
 		TunnelMode:         a.TunnelMode,
 		WGPSKMode:          a.WGPSKMode,
+		RenewAccessToken:   true,
 	}
 
 	if _, err := isWGPSKModeEnabled(a.WGPSKMode); err != nil {

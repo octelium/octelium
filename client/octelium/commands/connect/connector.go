@@ -49,6 +49,8 @@ type Opts struct {
 
 	MTU int32
 
+	RenewAccessToken bool
+
 	OnEvent func(ev *Event)
 }
 
