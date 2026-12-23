@@ -262,6 +262,145 @@ func TestDomainAutoConnectEligibility(t *testing.T) {
 	}
 }
 
+func TestDomainConnectRetryEligibility(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		change func(*domainCtl)
+	}{
+		{"not-stopped", func(d *domainCtl) { d.connRetry = nil }},
+		{"deleting", func(d *domainCtl) { d.isDeleting = true }},
+		{"logged-out", func(d *domainCtl) { d.authState = daemonv1.AuthenticationStatus_LOGGED_OUT }},
+		{"authenticating", func(d *domainCtl) { d.authState = daemonv1.AuthenticationStatus_AUTHENTICATING }},
+		{"logging-out", func(d *domainCtl) { d.authState = daemonv1.AuthenticationStatus_LOGGING_OUT }},
+		{"connecting", func(d *domainCtl) { d.connState = daemonv1.ConnectionStatus_CONNECTING }},
+		{"connected", func(d *domainCtl) { d.connState = daemonv1.ConnectionStatus_CONNECTED }},
+		{"disconnecting", func(d *domainCtl) { d.connState = daemonv1.ConnectionStatus_DISCONNECTING }},
+		{"active-operation", func(d *domainCtl) { d.op = newOperation(d.domain, daemonv1.Operation_DISCONNECT, nil) }},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			d := &domainCtl{
+				domain: "example.com", authState: daemonv1.AuthenticationStatus_AUTHENTICATED,
+				connState: daemonv1.ConnectionStatus_DISCONNECTED,
+				connRetry: &connectRetry{},
+			}
+			assert.True(t, d.needsConnectRetry())
+			tt.change(d)
+			assert.False(t, d.needsConnectRetry())
+		})
+	}
+}
+
+func TestDomainSetConnectRetry(t *testing.T) {
+	for _, tt := range []struct {
+		name          string
+		authState     daemonv1.AuthenticationStatus_State
+		autoConnect   bool
+		isEstablished bool
+		want          bool
+	}{
+		{"auto-connect", daemonv1.AuthenticationStatus_AUTHENTICATED, true, false, true},
+		{"established", daemonv1.AuthenticationStatus_AUTHENTICATED, false, true, true},
+		{"authenticating", daemonv1.AuthenticationStatus_AUTHENTICATING, true, true, true},
+		{"never-established", daemonv1.AuthenticationStatus_AUTHENTICATED, false, false, false},
+		{"logged-out", daemonv1.AuthenticationStatus_LOGGED_OUT, true, true, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := &daemonv1.ConnectionOptions{Mtu: 1280}
+			d := &domainCtl{
+				domain: "example.com", authState: tt.authState, isConnEstablished: tt.isEstablished,
+				settings: &daemonv1.DomainSettings{AutoConnect: tt.autoConnect},
+			}
+			d.setConnectRetry(opts)
+			if !tt.want {
+				assert.Nil(t, d.connRetry)
+				return
+			}
+			require.NotNil(t, d.connRetry)
+			assert.Same(t, opts, d.connRetry.opts)
+		})
+	}
+}
+
+func TestDomainConnectRetryIsDroppedWithTheCredentials(t *testing.T) {
+	p := newTestMemoryPrincipal(t)
+	require.NoError(t, p.dbC.SetSessionToken("example.com", &authv1.SessionToken{
+		AccessToken: "access", RefreshToken: "refresh", ExpiresIn: 3600, RefreshTokenExpiresIn: 7200,
+	}))
+	d, err := p.getDomain("example.com")
+	require.NoError(t, err)
+	d.connRetry = &connectRetry{}
+	require.NoError(t, p.dbC.DeleteStaleSessionToken("example.com", "refresh"))
+	p.reconcile()
+	assert.Equal(t, daemonv1.AuthenticationStatus_LOGGED_OUT, d.authState)
+	assert.Nil(t, d.connRetry)
+	assert.Empty(t, p.ops)
+}
+
+func TestDomainStaleConnectRetryDoesNotStart(t *testing.T) {
+	p := newTestMemoryPrincipal(t)
+	d, err := p.getDomain("example.com")
+	require.NoError(t, err)
+	d.authState = daemonv1.AuthenticationStatus_AUTHENTICATED
+	retry := &connectRetry{}
+	d.connRetry = retry
+	require.True(t, d.needsConnectRetry())
+	disconnectOp, err := d.startDisconnect()
+	require.NoError(t, err)
+	assert.Equal(t, daemonv1.Operation_SUCCEEDED, disconnectOp.State)
+	assert.Nil(t, d.connRetry)
+	op, err := d.doStartConnect(retry.opts, retry)
+	require.NoError(t, err)
+	assert.Equal(t, daemonv1.Operation_CANCELED, op.State)
+	assert.Equal(t, daemonv1.ConnectionStatus_DISCONNECTED, d.connState)
+	assert.Nil(t, d.connCancelFn)
+	assert.Zero(t, d.connGen)
+	assert.Nil(t, d.lastErr)
+}
+
+func TestDomainDisconnectDropsConnectRetryOfStoppingConnection(t *testing.T) {
+	p := newTestMemoryPrincipal(t)
+	d, err := p.getDomain("example.com")
+	require.NoError(t, err)
+	done := make(chan struct{})
+	d.connState = daemonv1.ConnectionStatus_RECONNECTING
+	d.connDoneCh = done
+	d.connCancelFn = func() {
+		p.mu.Lock()
+		d.connCancelFn, d.connDoneCh = nil, nil
+		d.connState = daemonv1.ConnectionStatus_DISCONNECTED
+		d.connRetry = &connectRetry{}
+		p.mu.Unlock()
+		close(done)
+	}
+	op, err := d.startDisconnect()
+	require.NoError(t, err)
+	require.Eventually(t, func() bool {
+		got, err := p.getOperation(op.Id)
+		return err == nil && got.State == daemonv1.Operation_SUCCEEDED
+	}, time.Second, time.Millisecond)
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	assert.Nil(t, d.connRetry)
+}
+
+func TestDomainDisablingAutoConnectDropsConnectRetry(t *testing.T) {
+	p := newTestMemoryPrincipal(t)
+	d, err := p.getDomain("example.com")
+	require.NoError(t, err)
+	d.authState = daemonv1.AuthenticationStatus_AUTHENTICATED
+	d.isConnEstablished = true
+	d.connRetry = &connectRetry{}
+	_, err = d.updateSettings(&daemonv1.DomainSettings{ConnectionOptions: &daemonv1.ConnectionOptions{Mtu: 1280}})
+	require.NoError(t, err)
+	assert.NotNil(t, d.connRetry, "changing the other settings must keep restoring an established Connection")
+	d.settings = &daemonv1.DomainSettings{AutoConnect: true}
+	_, err = d.updateSettings(&daemonv1.DomainSettings{})
+	require.NoError(t, err)
+	assert.Nil(t, d.connRetry)
+	assert.False(t, d.isConnEstablished)
+	assert.Empty(t, p.ops)
+}
+
 func TestDomainAuthenticationExpiryAndReconcileGuards(t *testing.T) {
 	p := newTestMemoryPrincipal(t)
 	d := p.newDomainCtl("example.com")
@@ -470,20 +609,6 @@ func TestDaemonKnownIssues(t *testing.T) {
 	if os.Getenv("OCTELIUM_TEST_KNOWN_ISSUES") != "true" {
 		t.Skip("set OCTELIUM_TEST_KNOWN_ISSUES=true to run unresolved regressions listed in tmp/client-test-report.md")
 	}
-	t.Run("CL-007-auto-connect-after-transient-stop", func(t *testing.T) {
-		p := newTestMemoryPrincipal(t)
-		require.NoError(t, p.dbC.SetSessionToken("example.com", &authv1.SessionToken{
-			AccessToken: "access", RefreshToken: "refresh", ExpiresIn: 3600, RefreshTokenExpiresIn: 7200,
-		}))
-		d, err := p.getDomain("example.com")
-		require.NoError(t, err)
-		d.settings = &daemonv1.DomainSettings{AutoConnect: true}
-		assert.True(t, d.needsAutoConnect())
-		p.reconcile()
-		p.mu.Lock()
-		assert.NotEqual(t, daemonv1.ConnectionStatus_DISCONNECTED, d.connState)
-		p.mu.Unlock()
-	})
 	t.Run("CL-008-grpc-cancellation-is-terminal", func(t *testing.T) {
 		got := getError(status.Error(codes.Canceled, "operation canceled"), daemonv1.Error_CONNECTION_FAILED)
 		assert.Equal(t, daemonv1.Error_OPERATION_CANCELED, got.Code)

@@ -1389,8 +1389,10 @@ func TestRunGRPCExplicitDisconnectAndCancellation(t *testing.T) {
 			ctx, cancel := context.WithTimeout(cliutils.WithDB(t.Context(), dbC), 5*time.Second)
 			defer cancel()
 			var types []EventType
+			var isClosedByCluster bool
 			c.opts.OnEvent = func(ev *Event) {
 				types = append(types, ev.Type)
+				isClosedByCluster = ev.IsClosedByCluster
 				if ev.Type == EventTypeConnected {
 					close(connected)
 					if !disconnect {
@@ -1401,6 +1403,7 @@ func TestRunGRPCExplicitDisconnectAndCancellation(t *testing.T) {
 			require.NoError(t, c.Run(ctx))
 			assert.Equal(t, int32(1), attempts.Load())
 			assert.Equal(t, []EventType{EventTypeConnecting, EventTypeConnected, EventTypeDisconnected}, types)
+			assert.Equal(t, disconnect, isClosedByCluster)
 		})
 	}
 }

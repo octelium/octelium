@@ -73,9 +73,10 @@ const (
 )
 
 type Event struct {
-	Type       EventType
-	Connection *cliconfigv1.Connection
-	Err        error
+	Type              EventType
+	Connection        *cliconfigv1.Connection
+	Err               error
+	IsClosedByCluster bool
 }
 
 type Connector struct {

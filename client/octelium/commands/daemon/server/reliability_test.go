@@ -39,6 +39,7 @@ import (
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 func setTestDaemonReliabilityAPISocket(t *testing.T) string {
@@ -647,6 +648,282 @@ func TestDaemonConnectFailsAfterRepeatedRejections(t *testing.T) {
 	assert.Greater(t, stopped, int32(1), "a rejection must be retried before the Operation fails")
 	time.Sleep(3 * time.Second)
 	assert.Equal(t, stopped, attempts.Load(), "a failed Connect Operation must stop retrying")
+}
+
+func newTestDaemonStoppingAPI(attempts *atomic.Int32,
+	stopFn func(attempt int32, stream userv1.MainService_ConnectServer) (bool, error)) *testDaemonClusterAPI {
+	return &testDaemonClusterAPI{connectFn: func(stream userv1.MainService_ConnectServer) error {
+		attempt := attempts.Add(1)
+		if _, err := stream.Recv(); err != nil {
+			return err
+		}
+		if isStopped, err := stopFn(attempt, stream); isStopped {
+			return err
+		}
+		if err := stream.Send(testDaemonInitialState()); err != nil {
+			return err
+		}
+		<-stream.Context().Done()
+		return nil
+	}}
+}
+
+func newTestDaemonAutoConnectSettings(autoConnect bool) *daemonv1.DomainSettings {
+	return &daemonv1.DomainSettings{
+		AutoConnect: autoConnect, ConnectionOptions: &daemonv1.ConnectionOptions{
+			L3Mode: daemonv1.ConnectionOptions_V4, ImplementationMode: daemonv1.ConnectionOptions_GVISOR,
+			Dns: &daemonv1.ConnectionOptions_DNS{Mode: daemonv1.ConnectionOptions_DNS_DISABLED},
+		},
+	}
+}
+
+func setTestDaemonAutoConnect(t *testing.T, ctx context.Context, srv *testServer, autoConnect bool) {
+	t.Helper()
+	_, err := srv.c.UpdateDomainSettings(ctx, &daemonv1.UpdateDomainSettingsRequest{
+		Domain: "example.com", Settings: newTestDaemonAutoConnectSettings(autoConnect),
+	})
+	require.NoError(t, err)
+}
+
+func waitTestDaemonConnectRetry(t *testing.T, srv *testServer, attempts *atomic.Int32, want int32) {
+	t.Helper()
+	p := srv.srv.principal
+	require.Eventually(t, func() bool {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		return attempts.Load() >= want && p.domains["example.com"].needsConnectRetry()
+	}, 10*time.Second, 5*time.Millisecond, "the stopped Connection is not going to be retried")
+}
+
+func TestDaemonAutoConnectRecoversFromRejectedCredentials(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("this test forces the Linux gVisor implementation")
+	}
+	var attempts atomic.Int32
+	socket := setTestDaemonReliabilityAPISocket(t)
+	startTestDaemonReliabilityAPI(t, socket, newTestDaemonStoppingAPI(&attempts,
+		func(attempt int32, stream userv1.MainService_ConnectServer) (bool, error) {
+			return attempt == 1, status.Error(codes.Unauthenticated, "Octelium: Unauthenticated")
+		}))
+	srv := newTestServer(t)
+	authenticateTestDaemonDomain(t, srv)
+	setTestDaemonReliabilityUserHome(t, srv)
+	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+	defer cancel()
+	setTestDaemonAutoConnect(t, ctx, srv, true)
+	waitTestDaemonConnectRetry(t, srv, &attempts, 1)
+	stoppedAt := time.Now()
+	stopped := waitTestDaemonReliabilityState(t, ctx, srv, daemonv1.ConnectionStatus_DISCONNECTED, time.Second)
+	assert.Equal(t, daemonv1.AuthenticationStatus_AUTHENTICATED, stopped.Authentication.State)
+	require.NotNil(t, stopped.LastError)
+	assert.Equal(t, daemonv1.Operation_FAILED, stopped.LastOperation.State)
+	connected := waitTestDaemonReliabilityState(t, ctx, srv, daemonv1.ConnectionStatus_CONNECTED, 20*time.Second)
+	assert.Less(t, time.Since(stoppedAt), stateReconcileInterval+3*time.Second)
+	assert.Nil(t, connected.LastError)
+	assert.NotEqual(t, stopped.LastOperation.Id, connected.LastOperation.Id)
+	assert.Equal(t, daemonv1.Operation_SUCCEEDED, connected.LastOperation.State)
+	assert.Equal(t, int32(2), attempts.Load())
+	_, err := srv.c.Disconnect(ctx, &daemonv1.DisconnectRequest{Domain: "example.com"})
+	require.NoError(t, err)
+	waitTestDaemonReliabilityState(t, ctx, srv, daemonv1.ConnectionStatus_DISCONNECTED, 10*time.Second)
+	srv.srv.principal.reconcile()
+	time.Sleep(500 * time.Millisecond)
+	assert.Equal(t, int32(2), attempts.Load(), "a disconnected domain must not be connected again")
+}
+
+func TestDaemonAutoConnectKeepsRetrying(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("this test forces the Linux gVisor implementation")
+	}
+	var attempts atomic.Int32
+	const failures = 4
+	socket := setTestDaemonReliabilityAPISocket(t)
+	startTestDaemonReliabilityAPI(t, socket, newTestDaemonStoppingAPI(&attempts,
+		func(attempt int32, stream userv1.MainService_ConnectServer) (bool, error) {
+			return attempt <= failures, status.Error(codes.InvalidArgument, "The request is invalid")
+		}))
+	srv := newTestServer(t)
+	authenticateTestDaemonDomain(t, srv)
+	setTestDaemonReliabilityUserHome(t, srv)
+	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+	defer cancel()
+	setTestDaemonAutoConnect(t, ctx, srv, true)
+	for i := range failures {
+		waitTestDaemonConnectRetry(t, srv, &attempts, int32(i+1))
+		srv.srv.principal.reconcile()
+	}
+	connected := waitTestDaemonReliabilityState(t, ctx, srv, daemonv1.ConnectionStatus_CONNECTED, 10*time.Second)
+	assert.Nil(t, connected.LastError)
+	assert.Equal(t, int32(failures+1), attempts.Load())
+}
+
+func TestDaemonRestoresEstablishedConnectionWithItsOptions(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("this test forces the Linux gVisor implementation")
+	}
+	var attempts atomic.Int32
+	drop := make(chan struct{})
+	socket := setTestDaemonReliabilityAPISocket(t)
+	startTestDaemonReliabilityAPI(t, socket, newTestDaemonStoppingAPI(&attempts,
+		func(attempt int32, stream userv1.MainService_ConnectServer) (bool, error) {
+			switch attempt {
+			case 1:
+				if err := stream.Send(testDaemonInitialState()); err != nil {
+					return true, err
+				}
+				select {
+				case <-drop:
+				case <-stream.Context().Done():
+				}
+				return true, status.Error(codes.Unavailable, "API Server restart")
+			case 2, 3:
+				return true, status.Error(codes.Unauthenticated, "Octelium: Unauthenticated")
+			default:
+				return false, nil
+			}
+		}))
+	srv := newTestServer(t)
+	authenticateTestDaemonDomain(t, srv)
+	setTestDaemonReliabilityUserHome(t, srv)
+	ctx, cancel := context.WithTimeout(t.Context(), 40*time.Second)
+	defer cancel()
+	_, err := srv.c.UpdateDomainSettings(ctx, &daemonv1.UpdateDomainSettingsRequest{
+		Domain: "example.com", Settings: &daemonv1.DomainSettings{
+			ConnectionOptions: &daemonv1.ConnectionOptions{L3Mode: daemonv1.ConnectionOptions_V6},
+		},
+	})
+	require.NoError(t, err)
+	connectTestDaemonReliabilityDomain(t, ctx, srv)
+	first := waitTestDaemonReliabilityState(t, ctx, srv, daemonv1.ConnectionStatus_CONNECTED, 10*time.Second)
+	close(drop)
+	waitTestDaemonConnectRetry(t, srv, &attempts, 2)
+	srv.srv.principal.reconcile()
+	waitTestDaemonConnectRetry(t, srv, &attempts, 3)
+	srv.srv.principal.reconcile()
+	restored := waitTestDaemonReliabilityState(t, ctx, srv, daemonv1.ConnectionStatus_CONNECTED, 10*time.Second)
+	assert.Equal(t, int32(4), attempts.Load())
+	assert.Nil(t, restored.LastError)
+	assert.False(t, restored.Settings.AutoConnect)
+	assert.Equal(t, daemonv1.ConnectionOptions_V4, restored.Connection.Options.L3Mode)
+	assert.Equal(t, daemonv1.ConnectionOptions_DNS_DISABLED, restored.Connection.Options.Dns.Mode)
+	assert.True(t, proto.Equal(first.Connection.Options, restored.Connection.Options))
+}
+
+func TestDaemonUserStopsRetryingConnection(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("this test forces the Linux gVisor implementation")
+	}
+	for _, tt := range []struct {
+		name   string
+		stopFn func(t *testing.T, ctx context.Context, srv *testServer)
+	}{
+		{"disconnect", func(t *testing.T, ctx context.Context, srv *testServer) {
+			op, err := srv.c.Disconnect(ctx, &daemonv1.DisconnectRequest{Domain: "example.com"})
+			require.NoError(t, err)
+			assert.Equal(t, daemonv1.Operation_SUCCEEDED, op.State)
+			state := waitTestDaemonReliabilityState(t, ctx, srv, daemonv1.ConnectionStatus_DISCONNECTED, time.Second)
+			assert.Nil(t, state.LastError)
+		}},
+		{"disable-auto-connect", func(t *testing.T, ctx context.Context, srv *testServer) {
+			setTestDaemonAutoConnect(t, ctx, srv, false)
+		}},
+		{"cancel-retry", func(t *testing.T, ctx context.Context, srv *testServer) {
+			srv.srv.principal.reconcile()
+			state := waitTestDaemonReliabilityState(t, ctx, srv, daemonv1.ConnectionStatus_CONNECTING, time.Second)
+			require.True(t, state.LastOperation.Cancellable)
+			op, err := srv.c.CancelOperation(ctx, &daemonv1.CancelOperationRequest{Id: state.LastOperation.Id})
+			require.NoError(t, err)
+			assert.Equal(t, daemonv1.Operation_CANCELED, op.State)
+			waitTestDaemonReliabilityState(t, ctx, srv, daemonv1.ConnectionStatus_DISCONNECTED, 5*time.Second)
+		}},
+		{"disconnect-retry", func(t *testing.T, ctx context.Context, srv *testServer) {
+			srv.srv.principal.reconcile()
+			waitTestDaemonReliabilityState(t, ctx, srv, daemonv1.ConnectionStatus_CONNECTING, time.Second)
+			_, err := srv.c.Disconnect(ctx, &daemonv1.DisconnectRequest{Domain: "example.com"})
+			require.NoError(t, err)
+			waitTestDaemonReliabilityState(t, ctx, srv, daemonv1.ConnectionStatus_DISCONNECTED, 5*time.Second)
+		}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var attempts atomic.Int32
+			socket := setTestDaemonReliabilityAPISocket(t)
+			startTestDaemonReliabilityAPI(t, socket, newTestDaemonStoppingAPI(&attempts,
+				func(attempt int32, stream userv1.MainService_ConnectServer) (bool, error) {
+					if attempt > 1 {
+						<-stream.Context().Done()
+						return true, nil
+					}
+					return true, status.Error(codes.InvalidArgument, "The request is invalid")
+				}))
+			srv := newTestServer(t)
+			authenticateTestDaemonDomain(t, srv)
+			setTestDaemonReliabilityUserHome(t, srv)
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			setTestDaemonAutoConnect(t, ctx, srv, true)
+			waitTestDaemonConnectRetry(t, srv, &attempts, 1)
+			tt.stopFn(t, ctx, srv)
+			stopped := attempts.Load()
+			srv.srv.principal.reconcile()
+			time.Sleep(500 * time.Millisecond)
+			state := waitTestDaemonReliabilityState(t, ctx, srv, daemonv1.ConnectionStatus_DISCONNECTED, time.Second)
+			assert.Equal(t, daemonv1.AuthenticationStatus_AUTHENTICATED, state.Authentication.State)
+			assert.Equal(t, stopped, attempts.Load())
+			srv.srv.principal.mu.Lock()
+			assert.Nil(t, srv.srv.principal.domains["example.com"].connRetry)
+			srv.srv.principal.mu.Unlock()
+		})
+	}
+}
+
+func TestDaemonDoesNotOverrideClusterDisconnect(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("this test forces the Linux gVisor implementation")
+	}
+	var attempts atomic.Int32
+	drop := make(chan struct{})
+	socket := setTestDaemonReliabilityAPISocket(t)
+	startTestDaemonReliabilityAPI(t, socket, newTestDaemonStoppingAPI(&attempts,
+		func(attempt int32, stream userv1.MainService_ConnectServer) (bool, error) {
+			if attempt > 1 {
+				return false, nil
+			}
+			if err := stream.Send(testDaemonInitialState()); err != nil {
+				return true, err
+			}
+			select {
+			case <-drop:
+			case <-stream.Context().Done():
+				return true, nil
+			}
+			if err := stream.Send(&userv1.ConnectResponse{
+				Event: &userv1.ConnectResponse_Disconnect_{Disconnect: &userv1.ConnectResponse_Disconnect{}},
+			}); err != nil {
+				return true, err
+			}
+			<-stream.Context().Done()
+			return true, nil
+		}))
+	srv := newTestServer(t)
+	authenticateTestDaemonDomain(t, srv)
+	setTestDaemonReliabilityUserHome(t, srv)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	setTestDaemonAutoConnect(t, ctx, srv, true)
+	waitTestDaemonReliabilityState(t, ctx, srv, daemonv1.ConnectionStatus_CONNECTED, 10*time.Second)
+	close(drop)
+	state := waitTestDaemonReliabilityState(t, ctx, srv, daemonv1.ConnectionStatus_DISCONNECTED, 10*time.Second)
+	require.NotNil(t, state.LastError)
+	assert.Equal(t, daemonv1.Error_CONNECTION_FAILED, state.LastError.Code)
+	assert.Equal(t, errClosedByCluster.Error(), state.LastError.Message)
+	srv.srv.principal.reconcile()
+	time.Sleep(500 * time.Millisecond)
+	assert.Equal(t, int32(1), attempts.Load(), "a Connection that is closed by the Cluster must not be retried")
+	_, err := srv.c.Connect(ctx, &daemonv1.ConnectRequest{Domain: "example.com"})
+	require.NoError(t, err)
+	connected := waitTestDaemonReliabilityState(t, ctx, srv, daemonv1.ConnectionStatus_CONNECTED, 10*time.Second)
+	assert.Nil(t, connected.LastError)
+	assert.Equal(t, int32(2), attempts.Load())
 }
 
 func TestDaemonReliabilityKnownIssues(t *testing.T) {

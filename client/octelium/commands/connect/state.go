@@ -93,7 +93,8 @@ func (c *stateController) waitDisconnected(ctx context.Context,
 		case <-c.apiserverDisconnectCh:
 			cliutils.LineInfo("Disconnected by API Server\n")
 			return tryConnectRet{
-				isConnected: true,
+				isConnected:       true,
+				isClosedByCluster: true,
 			}
 		case suspended := <-c.resumeCh:
 			zap.L().Debug("Checking the Connection after the host has resumed",

@@ -44,6 +44,10 @@ const (
 	maxConnectAuthFailures     = 5
 )
 
+type connectRetry struct {
+	opts *daemonv1.ConnectionOptions
+}
+
 type domainCtl struct {
 	p      *principal
 	domain string
@@ -65,6 +69,9 @@ type domainCtl struct {
 	connGen      uint64
 	connCancelFn context.CancelFunc
 	connDoneCh   chan struct{}
+
+	isConnEstablished bool
+	connRetry         *connectRetry
 
 	refreshCancelFn context.CancelFunc
 
@@ -91,6 +98,10 @@ func (d *domainCtl) setAuthenticationFromState(itm *cliconfigv1.State_Domain) bo
 		if expiresAt := authenticator.GetRefreshTokenExpiresAt(itm); !expiresAt.IsZero() {
 			authExpiresAt = pbutils.Timestamp(expiresAt)
 		}
+	}
+
+	if authState == daemonv1.AuthenticationStatus_LOGGED_OUT {
+		d.connRetry = nil
 	}
 
 	if d.authState == authState &&
@@ -138,11 +149,30 @@ func (d *domainCtl) reloadAuthentication() bool {
 	return d.setAuthenticationFromState(itm)
 }
 
-func (d *domainCtl) needsAutoConnect() bool {
-	return !d.isDeleting && d.getSettings().GetAutoConnect() &&
+func (d *domainCtl) canAutoConnect() bool {
+	return !d.isDeleting &&
 		d.authState == daemonv1.AuthenticationStatus_AUTHENTICATED &&
 		d.connState == daemonv1.ConnectionStatus_DISCONNECTED &&
 		(d.op == nil || d.op.isDone())
+}
+
+func (d *domainCtl) needsAutoConnect() bool {
+	return d.getSettings().GetAutoConnect() && d.canAutoConnect()
+}
+
+func (d *domainCtl) needsConnectRetry() bool {
+	return d.connRetry != nil && d.canAutoConnect()
+}
+
+func (d *domainCtl) setConnectRetry(opts *daemonv1.ConnectionOptions) {
+	if d.authState == daemonv1.AuthenticationStatus_LOGGED_OUT ||
+		(!d.isConnEstablished && !d.getSettings().GetAutoConnect()) {
+		return
+	}
+
+	d.connRetry = &connectRetry{
+		opts: opts,
+	}
 }
 
 func (d *domainCtl) toPB() *daemonv1.DomainState {
@@ -385,9 +415,15 @@ func (d *domainCtl) finishAuthenticate(op *operation, err error) {
 }
 
 func (d *domainCtl) startConnect(opts *daemonv1.ConnectionOptions) (*daemonv1.Operation, error) {
+	return d.doStartConnect(opts, nil)
+}
+
+func (d *domainCtl) doStartConnect(reqOpts *daemonv1.ConnectionOptions,
+	retry *connectRetry) (*daemonv1.Operation, error) {
 	d.p.mu.Lock()
 	authState := d.authState
 	connState := d.connState
+	opts := reqOpts
 	if opts == nil {
 		opts = d.getSettings().GetConnectionOptions()
 	}
@@ -430,8 +466,20 @@ func (d *domainCtl) startConnect(opts *daemonv1.ConnectionOptions) (*daemonv1.Op
 
 	var gen uint64
 	var stopErr error
+	var isStale bool
 
 	d.p.update(func() {
+		if retry != nil && d.connRetry != retry {
+			op.setCanceled("The Connection is no longer needed")
+			isStale = true
+			return
+		}
+
+		d.connRetry = nil
+		if retry == nil {
+			d.isConnEstablished = false
+		}
+
 		d.connGen++
 		gen = d.connGen
 		d.connState = daemonv1.ConnectionStatus_CONNECTING
@@ -440,6 +488,11 @@ func (d *domainCtl) startConnect(opts *daemonv1.ConnectionOptions) (*daemonv1.Op
 		d.connDoneCh = doneCh
 		d.lastErr = nil
 	})
+
+	if isStale {
+		cancelFn()
+		return d.getOperationPB(op), nil
+	}
 
 	connOpts.OnEvent = d.getConnectEventHandler(op, gen, &stopErr, cancelFn)
 
@@ -453,6 +506,10 @@ func (d *domainCtl) startConnect(opts *daemonv1.ConnectionOptions) (*daemonv1.Op
 		d.stopRefreshLoop()
 
 		d.p.update(func() {
+			needsRetry := !errors.Is(stopErr, errClosedByCluster) &&
+				op.state != daemonv1.Operation_CANCELED &&
+				(stopErr != nil || ctx.Err() == nil)
+
 			if err == nil {
 				err = stopErr
 			}
@@ -467,6 +524,10 @@ func (d *domainCtl) startConnect(opts *daemonv1.ConnectionOptions) (*daemonv1.Op
 
 				if err != nil {
 					d.lastErr = getError(err, daemonv1.Error_CONNECTION_FAILED)
+				}
+
+				if needsRetry {
+					d.setConnectRetry(reqOpts)
 				}
 			}
 
@@ -511,10 +572,15 @@ func (d *domainCtl) getConnectEventHandler(op *operation, gen uint64,
 				d.lastErr = nil
 				op.setState(daemonv1.Operation_SUCCEEDED)
 				authFailures = 0
+				d.isConnEstablished = true
 				startRefresh = true
 			case connect.EventTypeReconnecting:
 				d.connState = daemonv1.ConnectionStatus_RECONNECTING
 				d.connCfg = nil
+			case connect.EventTypeDisconnected:
+				if ev.IsClosedByCluster {
+					*stopErr = errClosedByCluster
+				}
 			}
 
 			switch ev.Type {
@@ -593,6 +659,7 @@ func (d *domainCtl) startDisconnect() (*daemonv1.Operation, error) {
 
 	if cancelFn == nil {
 		d.p.update(func() {
+			d.connRetry = nil
 			d.lastErr = nil
 			op.setState(daemonv1.Operation_SUCCEEDED)
 		})
@@ -603,6 +670,7 @@ func (d *domainCtl) startDisconnect() (*daemonv1.Operation, error) {
 		err := d.doDisconnect(cancelFn, doneCh)
 
 		d.p.update(func() {
+			d.connRetry = nil
 			if err != nil {
 				d.lastErr = getError(err, daemonv1.Error_INTERNAL)
 				op.setFailed(d.lastErr)
@@ -677,6 +745,7 @@ func (d *domainCtl) startLogout() (*daemonv1.Operation, error) {
 		err := d.doDisconnectAndLogout(cancelFn, doneCh)
 
 		d.p.update(func() {
+			d.connRetry = nil
 			d.reloadAuthentication()
 			if err != nil {
 				d.lastErr = getError(err, daemonv1.Error_INTERNAL)
@@ -764,6 +833,7 @@ func (d *domainCtl) startDelete() (*daemonv1.Operation, error) {
 		err := d.doDelete(cancelFn, doneCh)
 
 		d.p.update(func() {
+			d.connRetry = nil
 			if err != nil {
 				d.isDeleting = false
 				d.reloadAuthentication()
@@ -806,6 +876,11 @@ func (d *domainCtl) updateSettings(settings *daemonv1.DomainSettings) (*daemonv1
 	var needsConnect bool
 
 	d.p.update(func() {
+		if d.getSettings().GetAutoConnect() && !ret.AutoConnect {
+			d.connRetry = nil
+			d.isConnEstablished = false
+		}
+
 		d.settings = ret
 		needsConnect = d.needsAutoConnect()
 	})

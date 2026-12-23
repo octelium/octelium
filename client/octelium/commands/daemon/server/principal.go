@@ -147,6 +147,7 @@ func (p *principal) reconcile() {
 	storedMap := getStoredDomains(domainMap)
 
 	var autoConnectDomains []*domainCtl
+	retries := make(map[*domainCtl]*connectRetry)
 
 	p.updateIf(func() bool {
 		var isChanged bool
@@ -194,6 +195,12 @@ func (p *principal) reconcile() {
 			}
 		}
 
+		for _, d := range p.domains {
+			if d.needsConnectRetry() {
+				retries[d] = d.connRetry
+			}
+		}
+
 		return isChanged
 	})
 
@@ -202,6 +209,15 @@ func (p *principal) reconcile() {
 			zap.String("principal", p.id), zap.String("domain", d.domain))
 		if _, err := d.startConnect(nil); err != nil {
 			zap.L().Debug("Could not auto-connect the domain",
+				zap.String("domain", d.domain), zap.Error(err))
+		}
+	}
+
+	for d, retry := range retries {
+		zap.L().Debug("Retrying the stopped Connection of the domain",
+			zap.String("principal", p.id), zap.String("domain", d.domain))
+		if _, err := d.doStartConnect(retry.opts, retry); err != nil {
+			zap.L().Debug("Could not retry the Connection of the domain",
 				zap.String("domain", d.domain), zap.Error(err))
 		}
 	}

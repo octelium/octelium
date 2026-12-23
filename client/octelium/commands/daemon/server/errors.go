@@ -23,6 +23,8 @@ import (
 	"github.com/octelium/octelium/pkg/grpcerr"
 )
 
+var errClosedByCluster = errors.New("The Connection was closed by the Cluster")
+
 func getError(err error, code daemonv1.Error_Code) *daemonv1.Error {
 	ret := &daemonv1.Error{
 		Code:    code,

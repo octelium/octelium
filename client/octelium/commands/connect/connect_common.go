@@ -698,8 +698,9 @@ func (c *Connector) Run(ctx context.Context) error {
 				zap.L().Debug("No reconnection needed. Exiting...", zap.Error(ret.err))
 
 				c.setEvent(&Event{
-					Type: EventTypeDisconnected,
-					Err:  ret.err,
+					Type:              EventTypeDisconnected,
+					Err:               ret.err,
+					IsClosedByCluster: ret.isClosedByCluster,
 				})
 
 				return ret.err
@@ -749,11 +750,12 @@ func getReconnectBackoff(attempt int) time.Duration {
 }
 
 type tryConnectRet struct {
-	err            error
-	cleanupErr     error
-	needsReconnect bool
-	isConnected    bool
-	isResumed      bool
+	err               error
+	cleanupErr        error
+	needsReconnect    bool
+	isConnected       bool
+	isResumed         bool
+	isClosedByCluster bool
 }
 
 func isRejectedErr(err error) bool {
