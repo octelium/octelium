@@ -23,7 +23,6 @@ import (
 	routerv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/router/v3"
 	envoyhcm "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
 	wellknown "github.com/envoyproxy/go-control-plane/pkg/wellknown"
-	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/durationpb"
 )
 
@@ -99,7 +98,7 @@ func getHttpConnManagerFilterHealthCheck() (*listenerv3.Filter, error) {
 		routerFilter := &routerv3.Router{
 			SuppressEnvoyHeaders: true,
 		}
-		pbFilter, err := anypb.New(routerFilter)
+		pbFilter, err := toAny(routerFilter)
 		if err != nil {
 			return nil, err
 		}
@@ -115,7 +114,7 @@ func getHttpConnManagerFilterHealthCheck() (*listenerv3.Filter, error) {
 		}
 	}
 
-	pbFilter, err := anypb.New(filter)
+	pbFilter, err := toAny(filter)
 	if err != nil {
 		return nil, err
 	}

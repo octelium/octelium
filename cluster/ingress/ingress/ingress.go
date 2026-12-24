@@ -81,6 +81,10 @@ func Run(ctx context.Context) error {
 		return err
 	}
 
+	if err := envoyServer.DoSnapshot(ctx); err != nil {
+		return err
+	}
+
 	healthcheck.Run(vutils.HealthCheckPortMain)
 	zap.L().Info("Ingress controller is now running")
 

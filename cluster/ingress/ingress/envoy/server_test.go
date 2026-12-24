@@ -49,6 +49,7 @@ import (
 	svccontroller "github.com/octelium/octelium/cluster/ingress/ingress/controllers/services"
 	"github.com/octelium/octelium/cluster/ingress/ingress/envoy"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
+	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	utils_cert "github.com/octelium/octelium/pkg/utils/cert"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -68,6 +69,7 @@ type tstIngressBackend struct {
 	fail     string
 	services []*corev1.Service
 	secrets  []*corev1.Secret
+	ingress  *corev1.ClusterConfig_Spec_Ingress
 }
 
 func (b *tstIngressBackend) Invoke(ctx context.Context, method string, req, resp any, opts ...grpc.CallOption) error {
@@ -93,12 +95,19 @@ func (b *tstIngressBackend) Invoke(ctx context.Context, method string, req, resp
 	case "ListSecret":
 		data = &corev1.SecretList{Items: b.secrets}
 	case "GetClusterConfig":
-		data = &corev1.ClusterConfig{Spec: &corev1.ClusterConfig_Spec{}}
+		data = &corev1.ClusterConfig{Spec: &corev1.ClusterConfig_Spec{Ingress: b.ingress}}
 	default:
 		return status.Error(codes.Unimplemented, method)
 	}
 	proto.Merge(resp.(proto.Message), data)
 	return nil
+}
+
+func (b *tstIngressBackend) set(fail string, services ...*corev1.Service) {
+	b.Lock()
+	defer b.Unlock()
+	b.fail = fail
+	b.services = services
 }
 
 func (b *tstIngressBackend) count(method string) int {
@@ -118,6 +127,14 @@ func (c *tstIngressClient) CoreV1Utils() octeliumc.CoreV1Utils { return c }
 
 func (c *tstIngressClient) GetClusterConfig(ctx context.Context) (*corev1.ClusterConfig, error) {
 	return c.coreC.GetClusterConfig(ctx, &rmetav1.GetOptions{Name: "default"})
+}
+
+func newIngressService(name string) *corev1.Service {
+	return &corev1.Service{
+		Metadata: &metav1.Metadata{Name: name + ".default"},
+		Spec:     &corev1.Service_Spec{Mode: corev1.Service_Spec_HTTP, IsPublic: true},
+		Status:   &corev1.Service_Status{Port: 8080, NamespaceRef: &metav1.ObjectReference{Name: "default"}},
+	}
 }
 
 func newIngressServer(t *testing.T, b *tstIngressBackend, o *envoy.Opts) (*envoy.Server, *grpc.ClientConn) {
@@ -192,7 +209,6 @@ func TestServerSnapshot(t *testing.T) {
 			require.Nil(t, s.Run(t.Context()))
 			clusters := fetchIngress(t, conn, resource.ClusterType)
 			listeners := fetchIngress(t, conn, resource.ListenerType)
-			assert.Equal(t, clusters.VersionInfo, listeners.VersionInfo)
 			require.Len(t, clusters.Resources, 2)
 			require.Len(t, listeners.Resources, 2)
 			var clstr clusterv3.Cluster
@@ -210,8 +226,6 @@ func TestServerSnapshot(t *testing.T) {
 					assert.Equal(t, "main-route-config", hcm.GetRds().GetRouteConfigName())
 				}
 			}
-			routes := fetchIngress(t, conn, resource.RouteType)
-			assert.Equal(t, clusters.VersionInfo, routes.VersionInfo)
 			routeConfig := fetchIngressRoutes(t, conn)
 			require.Len(t, routeConfig.VirtualHosts, 1)
 			assert.Equal(t, frontProxy, routeConfig.VirtualHosts[0].RequireTls == 0)
@@ -270,11 +284,13 @@ func TestServerSnapshotFailurePreservesResources(t *testing.T) {
 	}
 	b.Lock()
 	b.fail = ""
+	b.secrets = []*corev1.Secret{newIngressCertificate(t, "first")}
 	b.Unlock()
 	require.Nil(t, s.DoSnapshot(t.Context()))
-	require.Eventually(t, func() bool { return b.count("GetClusterConfig") == 2 }, 3*time.Second, 10*time.Millisecond)
-	after = fetchIngress(t, conn, resource.ListenerType)
-	assert.NotEqual(t, before.VersionInfo, after.VersionInfo)
+	require.Eventually(t, func() bool {
+		resp, err := getIngress(t.Context(), conn, resource.ListenerType)
+		return err == nil && resp.VersionInfo != before.VersionInfo
+	}, 3*time.Second, 20*time.Millisecond)
 }
 
 func TestServerSnapshotBurst(t *testing.T) {
@@ -282,14 +298,16 @@ func TestServerSnapshotBurst(t *testing.T) {
 	s, conn := newIngressServer(t, b, nil)
 	require.Nil(t, s.Run(t.Context()))
 	before := fetchIngress(t, conn, resource.ClusterType)
+	b.set("", newIngressService("app"))
 	var wg sync.WaitGroup
 	for range 1000 {
 		wg.Go(func() { assert.Nil(t, s.DoSnapshot(t.Context())) })
 	}
 	wg.Wait()
-	require.Eventually(t, func() bool { return b.count("GetClusterConfig") > 1 }, 3*time.Second, 10*time.Millisecond)
-	after := fetchIngress(t, conn, resource.ClusterType)
-	assert.NotEqual(t, before.VersionInfo, after.VersionInfo)
+	require.Eventually(t, func() bool {
+		resp, err := getIngress(t.Context(), conn, resource.ClusterType)
+		return err == nil && resp.VersionInfo != before.VersionInfo
+	}, 3*time.Second, 20*time.Millisecond)
 	assert.Less(t, b.count("GetClusterConfig"), 10)
 }
 
@@ -336,9 +354,11 @@ func TestServerDiscoveryStreams(t *testing.T) {
 	require.Nil(t, stream.Send(&discovery.DiscoveryRequest{
 		TypeUrl: first.TypeUrl, VersionInfo: first.VersionInfo, ResponseNonce: first.Nonce,
 	}))
+	b.set("", newIngressService("app"))
 	require.Nil(t, s.DoSnapshot(t.Context()))
 	second, err := stream.Recv()
 	require.Nil(t, err)
+	require.Len(t, second.Resources, 2)
 	assert.NotEqual(t, first.VersionInfo, second.VersionInfo)
 	assert.NotEqual(t, first.Nonce, second.Nonce)
 
@@ -347,9 +367,13 @@ func TestServerDiscoveryStreams(t *testing.T) {
 	require.Nil(t, delta.Send(&discovery.DeltaDiscoveryRequest{Node: &core.Node{Id: "octelium-ingress"}, TypeUrl: resource.ClusterType}))
 	response, err := delta.Recv()
 	require.Nil(t, err)
-	require.Len(t, response.Resources, 1)
-	assert.Equal(t, "octelium-health-check", response.Resources[0].Name)
-	assert.NotEmpty(t, response.Resources[0].Version)
+	require.Len(t, response.Resources, 2)
+	var names []string
+	for _, item := range response.Resources {
+		assert.NotEmpty(t, item.Version)
+		names = append(names, item.Name)
+	}
+	assert.ElementsMatch(t, []string{"svc-svc-app-default", "octelium-health-check"}, names)
 	require.Nil(t, delta.Send(&discovery.DeltaDiscoveryRequest{TypeUrl: resource.ClusterType, ResponseNonce: response.Nonce}))
 }
 
@@ -388,39 +412,64 @@ func TestServerNewErrors(t *testing.T) {
 
 func TestServiceControllerEvents(t *testing.T) {
 	b := &tstIngressBackend{}
-	s, conn := newIngressServer(t, b, nil)
+	s, _ := newIngressServer(t, b, nil)
 	require.Nil(t, s.Run(t.Context()))
 	c := svccontroller.NewController(nil, s)
-	service := func(public bool) *corev1.Service {
-		return &corev1.Service{Spec: &corev1.Service_Spec{IsPublic: public}}
+	service := func(public bool, fn func(svc *corev1.Service)) *corev1.Service {
+		ret := newIngressService("app")
+		ret.Spec.IsPublic = public
+		if fn != nil {
+			fn(ret)
+		}
+		return ret
+	}
+	update := func(fn func(svc *corev1.Service)) func() error {
+		return func() error { return c.OnUpdate(t.Context(), service(true, fn), service(true, nil)) }
 	}
 	for _, tc := range []struct {
 		name string
 		call func() error
 		want bool
 	}{
-		{"PrivateAdd", func() error { return c.OnAdd(t.Context(), service(false)) }, false},
-		{"PrivateDelete", func() error { return c.OnDelete(t.Context(), service(false)) }, false},
-		{"PrivateUpdate", func() error { return c.OnUpdate(t.Context(), service(false), service(false)) }, false},
-		{"PublicAdd", func() error { return c.OnAdd(t.Context(), service(true)) }, true},
-		{"PublicDelete", func() error { return c.OnDelete(t.Context(), service(true)) }, true},
-		{"Publish", func() error { return c.OnUpdate(t.Context(), service(true), service(false)) }, true},
-		{"Withdraw", func() error { return c.OnUpdate(t.Context(), service(false), service(true)) }, true},
-		{"PublicUpdate", func() error { return c.OnUpdate(t.Context(), service(true), service(true)) }, true},
+		{"PrivateAdd", func() error { return c.OnAdd(t.Context(), service(false, nil)) }, false},
+		{"PrivateDelete", func() error { return c.OnDelete(t.Context(), service(false, nil)) }, false},
+		{"PrivateUpdate", func() error {
+			return c.OnUpdate(t.Context(), service(false, func(svc *corev1.Service) { svc.Spec.Port = 9000 }), service(false, nil))
+		}, false},
+		{"PublicAdd", func() error { return c.OnAdd(t.Context(), service(true, nil)) }, true},
+		{"PublicDelete", func() error { return c.OnDelete(t.Context(), service(true, nil)) }, true},
+		{"Publish", func() error { return c.OnUpdate(t.Context(), service(true, nil), service(false, nil)) }, true},
+		{"Withdraw", func() error { return c.OnUpdate(t.Context(), service(false, nil), service(true, nil)) }, true},
+		{"Unchanged", update(nil), false},
+		{"Metadata", update(func(svc *corev1.Service) {
+			svc.Metadata.ResourceVersion = "new"
+			svc.Metadata.DisplayName = "new"
+		}), false},
+		{"Addresses", update(func(svc *corev1.Service) {
+			svc.Status.Addresses = []*corev1.Service_Status_Address{{PodRef: &metav1.ObjectReference{Uid: "pod"}}}
+		}), false},
+		{"MissingStatus", func() error {
+			return c.OnUpdate(t.Context(), service(true, nil), service(true, func(svc *corev1.Service) { svc.Status = nil }))
+		}, true},
+		{"IsSystem", update(func(svc *corev1.Service) { svc.Metadata.IsSystem = true }), true},
+		{"SystemLabels", update(func(svc *corev1.Service) {
+			svc.Metadata.SystemLabels = map[string]string{"apiserver-path": "/octelium.api"}
+		}), true},
+		{"Spec", update(func(svc *corev1.Service) { svc.Spec.IsTLS = true }), true},
+		{"Port", update(func(svc *corev1.Service) { svc.Status.Port = 9000 }), true},
+		{"Namespace", update(func(svc *corev1.Service) { svc.Status.NamespaceRef.Name = "other" }), true},
+		{"Region", update(func(svc *corev1.Service) { svc.Status.RegionRef = &metav1.ObjectReference{Uid: "region-uid"} }), true},
+		{"ManagedService", update(func(svc *corev1.Service) {
+			svc.Status.ManagedService = &corev1.Service_Status_ManagedService{HasSubdomain: true}
+		}), true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			before := fetchIngress(t, conn, resource.ClusterType).VersionInfo
+			before := b.count("GetClusterConfig")
 			require.Nil(t, tc.call())
 			if tc.want {
-				require.Eventually(t, func() bool {
-					resp, err := getIngress(t.Context(), conn, resource.ClusterType)
-					return err == nil && resp.VersionInfo != before
-				}, 3*time.Second, 20*time.Millisecond)
+				require.Eventually(t, func() bool { return b.count("GetClusterConfig") > before }, 3*time.Second, 20*time.Millisecond)
 			} else {
-				assert.Never(t, func() bool {
-					resp, err := getIngress(t.Context(), conn, resource.ClusterType)
-					return err == nil && resp.VersionInfo != before
-				}, 400*time.Millisecond, 20*time.Millisecond)
+				assert.Never(t, func() bool { return b.count("GetClusterConfig") > before }, 400*time.Millisecond, 20*time.Millisecond)
 			}
 		})
 	}
@@ -428,7 +477,7 @@ func TestServiceControllerEvents(t *testing.T) {
 
 func TestCertificateControllerEvents(t *testing.T) {
 	b := &tstIngressBackend{}
-	s, conn := newIngressServer(t, b, nil)
+	s, _ := newIngressServer(t, b, nil)
 	require.Nil(t, s.Run(t.Context()))
 	c := certcontroller.NewController(nil, s)
 	secret := func(labels map[string]string) *corev1.Secret {
@@ -437,7 +486,7 @@ func TestCertificateControllerEvents(t *testing.T) {
 	for _, labels := range []map[string]string{nil, {}, {"octelium-cert": "false"}, {"octelium-cert": "TRUE"}, {"other": "true"}, {"octelium-cert": "true"}} {
 		for _, event := range []string{"Add", "Update", "Delete"} {
 			t.Run(fmt.Sprintf("%v/%s", labels, event), func(t *testing.T) {
-				before := fetchIngress(t, conn, resource.ClusterType).VersionInfo
+				before := b.count("GetClusterConfig")
 				crt := secret(labels)
 				var err error
 				switch event {
@@ -450,15 +499,9 @@ func TestCertificateControllerEvents(t *testing.T) {
 				}
 				require.Nil(t, err)
 				if labels["octelium-cert"] == "true" {
-					require.Eventually(t, func() bool {
-						resp, err := getIngress(t.Context(), conn, resource.ClusterType)
-						return err == nil && resp.VersionInfo != before
-					}, 3*time.Second, 20*time.Millisecond)
+					require.Eventually(t, func() bool { return b.count("GetClusterConfig") > before }, 3*time.Second, 20*time.Millisecond)
 				} else {
-					assert.Never(t, func() bool {
-						resp, err := getIngress(t.Context(), conn, resource.ClusterType)
-						return err == nil && resp.VersionInfo != before
-					}, 400*time.Millisecond, 20*time.Millisecond)
+					assert.Never(t, func() bool { return b.count("GetClusterConfig") > before }, 400*time.Millisecond, 20*time.Millisecond)
 				}
 			})
 		}
@@ -472,22 +515,19 @@ func TestServerSnapshotRetryReadErrors(t *testing.T) {
 			s, conn := newIngressServer(t, b, nil)
 			require.Nil(t, s.Run(t.Context()))
 			before := fetchIngress(t, conn, resource.ClusterType)
-			b.Lock()
-			b.fail = method
-			b.Unlock()
+			listeners := fetchIngress(t, conn, resource.ListenerType)
+			b.set(method, newIngressService("app"))
 			require.Nil(t, s.DoSnapshot(t.Context()))
 			require.Eventually(t, func() bool { return b.count(method) >= 2 }, 3*time.Second, 10*time.Millisecond)
 			assert.Equal(t, before.VersionInfo, fetchIngress(t, conn, resource.ClusterType).VersionInfo)
-			assert.Equal(t, before.VersionInfo, fetchIngress(t, conn, resource.ListenerType).VersionInfo)
-			b.Lock()
-			b.fail = ""
-			b.Unlock()
+			assert.Equal(t, listeners.VersionInfo, fetchIngress(t, conn, resource.ListenerType).VersionInfo)
+			b.set("", newIngressService("app"))
 			require.Eventually(t, func() bool {
 				resp, err := getIngress(t.Context(), conn, resource.ClusterType)
 				return err == nil && resp.VersionInfo != before.VersionInfo
 			}, 3*time.Second, 20*time.Millisecond)
-			after := fetchIngress(t, conn, resource.ClusterType)
-			assert.Equal(t, after.VersionInfo, fetchIngress(t, conn, resource.ListenerType).VersionInfo)
+			assert.Len(t, fetchIngress(t, conn, resource.ClusterType).Resources, 2)
+			assert.Equal(t, listeners.VersionInfo, fetchIngress(t, conn, resource.ListenerType).VersionInfo)
 			assert.GreaterOrEqual(t, b.count(method), 3)
 		})
 	}
@@ -498,17 +538,13 @@ func TestServerSnapshotRetryBackoffReset(t *testing.T) {
 	s, conn := newIngressServer(t, b, nil)
 	require.Nil(t, s.Run(t.Context()))
 	before := fetchIngress(t, conn, resource.ClusterType).VersionInfo
-	b.Lock()
-	b.fail = "ListSecret"
-	b.Unlock()
+	b.set("ListSecret", newIngressService("first"))
 	require.Nil(t, s.DoSnapshot(t.Context()))
 	require.Eventually(t, func() bool { return b.count("ListSecret") == 3 }, 3*time.Second, 10*time.Millisecond)
 	assert.Never(t, func() bool { return b.count("ListSecret") > 3 }, 1500*time.Millisecond, 20*time.Millisecond)
 	require.Eventually(t, func() bool { return b.count("ListSecret") >= 4 }, 2*time.Second, 10*time.Millisecond)
 	assert.Equal(t, before, fetchIngress(t, conn, resource.ClusterType).VersionInfo)
-	b.Lock()
-	b.fail = ""
-	b.Unlock()
+	b.set("", newIngressService("first"))
 	require.Eventually(t, func() bool {
 		resp, err := getIngress(t.Context(), conn, resource.ClusterType)
 		return err == nil && resp.VersionInfo != before
@@ -516,15 +552,11 @@ func TestServerSnapshotRetryBackoffReset(t *testing.T) {
 	count := b.count("GetRegion")
 	assert.Never(t, func() bool { return b.count("GetRegion") != count }, 1200*time.Millisecond, 20*time.Millisecond)
 	before = fetchIngress(t, conn, resource.ClusterType).VersionInfo
-	b.Lock()
-	b.fail = "ListSecret"
-	b.Unlock()
+	b.set("ListSecret", newIngressService("second"))
 	failedCount := b.count("ListSecret")
 	require.Nil(t, s.DoSnapshot(t.Context()))
 	require.Eventually(t, func() bool { return b.count("ListSecret") > failedCount }, 3*time.Second, 10*time.Millisecond)
-	b.Lock()
-	b.fail = ""
-	b.Unlock()
+	b.set("", newIngressService("second"))
 	require.Eventually(t, func() bool {
 		resp, err := getIngress(t.Context(), conn, resource.ClusterType)
 		return err == nil && resp.VersionInfo != before
@@ -532,27 +564,14 @@ func TestServerSnapshotRetryBackoffReset(t *testing.T) {
 }
 
 func TestServerSnapshotRetryLatestResources(t *testing.T) {
-	service := func(name string) *corev1.Service {
-		return &corev1.Service{
-			Metadata: &metav1.Metadata{Name: name + ".default"},
-			Spec:     &corev1.Service_Spec{Mode: corev1.Service_Spec_HTTP, IsPublic: true},
-			Status:   &corev1.Service_Status{Port: 8080, NamespaceRef: &metav1.ObjectReference{Name: "default"}},
-		}
-	}
-	b := &tstIngressBackend{services: []*corev1.Service{service("original")}}
+	b := &tstIngressBackend{services: []*corev1.Service{newIngressService("original")}}
 	s, conn := newIngressServer(t, b, &envoy.Opts{HasFrontProxy: true})
 	require.Nil(t, s.Run(t.Context()))
 	before := fetchIngress(t, conn, resource.ClusterType).VersionInfo
-	b.Lock()
-	b.services = []*corev1.Service{service("pending")}
-	b.fail = "GetClusterConfig"
-	b.Unlock()
+	b.set("GetClusterConfig", newIngressService("pending"))
 	require.Nil(t, s.DoSnapshot(t.Context()))
 	require.Eventually(t, func() bool { return b.count("GetClusterConfig") >= 2 }, 3*time.Second, 10*time.Millisecond)
-	b.Lock()
-	b.services = []*corev1.Service{service("latest")}
-	b.fail = ""
-	b.Unlock()
+	b.set("", newIngressService("latest"))
 	require.Eventually(t, func() bool {
 		resp, err := getIngress(t.Context(), conn, resource.ClusterType)
 		return err == nil && resp.VersionInfo != before
@@ -566,8 +585,6 @@ func TestServerSnapshotRetryLatestResources(t *testing.T) {
 		names = append(names, clstr.Name)
 	}
 	assert.ElementsMatch(t, []string{"svc-svc-latest-default", "octelium-health-check"}, names)
-	assert.Equal(t, clusters.VersionInfo, fetchIngress(t, conn, resource.ListenerType).VersionInfo)
-	assert.Equal(t, clusters.VersionInfo, fetchIngress(t, conn, resource.RouteType).VersionInfo)
 	routeConfig := fetchIngressRoutes(t, conn)
 	require.Len(t, routeConfig.VirtualHosts, 1)
 	assert.Equal(t, []string{"latest.default.example.com", "latest.example.com"}, routeConfig.VirtualHosts[0].Domains)
@@ -578,14 +595,10 @@ func TestServerSnapshotRetryDuringEvents(t *testing.T) {
 	s, conn := newIngressServer(t, b, nil)
 	require.Nil(t, s.Run(t.Context()))
 	before := fetchIngress(t, conn, resource.ClusterType).VersionInfo
-	b.Lock()
-	b.fail = "GetRegion"
-	b.Unlock()
+	b.set("GetRegion", newIngressService("app"))
 	require.Nil(t, s.DoSnapshot(t.Context()))
 	require.Eventually(t, func() bool { return b.count("GetRegion") >= 2 }, 3*time.Second, 10*time.Millisecond)
-	b.Lock()
-	b.fail = ""
-	b.Unlock()
+	b.set("", newIngressService("app"))
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	go func() {
@@ -618,16 +631,12 @@ func TestServerSnapshotRetryCancellation(t *testing.T) {
 	defer cancel()
 	require.Nil(t, s.Run(ctx))
 	before := fetchIngress(t, conn, resource.ClusterType).VersionInfo
-	b.Lock()
-	b.fail = "GetRegion"
-	b.Unlock()
+	b.set("GetRegion", newIngressService("app"))
 	require.Nil(t, s.DoSnapshot(t.Context()))
 	require.Eventually(t, func() bool { return b.count("GetRegion") >= 2 }, 3*time.Second, 10*time.Millisecond)
 	cancel()
 	count := b.count("GetRegion")
-	b.Lock()
-	b.fail = ""
-	b.Unlock()
+	b.set("", newIngressService("app"))
 	assert.Never(t, func() bool { return b.count("GetRegion") != count }, 1500*time.Millisecond, 20*time.Millisecond)
 	assert.Equal(t, before, fetchIngress(t, conn, resource.ClusterType).VersionInfo)
 }
@@ -654,6 +663,7 @@ func TestServerSnapshotRetryInvalidCertificateResource(t *testing.T) {
 	})
 	require.Nil(t, s.Run(ctx))
 	before := fetchIngress(t, conn, resource.ClusterType).VersionInfo
+	listeners := fetchIngress(t, conn, resource.ListenerType).VersionInfo
 	secret, err := tst.C.OcteliumC.CoreC().CreateSecret(ctx, &corev1.Secret{
 		Metadata: &metav1.Metadata{Name: "snapshot-retry"},
 		Spec:     &corev1.Secret_Spec{},
@@ -685,19 +695,24 @@ func TestServerSnapshotRetryInvalidCertificateResource(t *testing.T) {
 	require.Nil(t, err)
 	_, err = tst.C.OcteliumC.CoreC().ListSecret(ctx, &rmetav1.ListOptions{SystemLabels: map[string]string{"octelium-cert": "true"}})
 	require.Equal(t, codes.Internal, status.Code(err))
+	rgn, err := tst.C.OcteliumC.CoreC().GetRegion(ctx, &rmetav1.GetOptions{Name: "default"})
+	require.Nil(t, err)
+	svc := newIngressService("snapshot-retry")
+	svc.Status.RegionRef = umetav1.GetObjectReference(rgn)
+	_, err = tst.C.OcteliumC.CoreC().CreateService(ctx, svc)
+	require.Nil(t, err)
 	require.Nil(t, s.DoSnapshot(ctx))
 	require.Eventually(t, func() bool {
 		return observed.FilterMessage("Failed to perform Envoy snapshot").Len() > 0
 	}, 3*time.Second, 10*time.Millisecond)
 	assert.Equal(t, before, fetchIngress(t, conn, resource.ClusterType).VersionInfo)
-	assert.Equal(t, before, fetchIngress(t, conn, resource.ListenerType).VersionInfo)
+	assert.Equal(t, listeners, fetchIngress(t, conn, resource.ListenerType).VersionInfo)
 	require.Nil(t, restore(ctx))
 	require.Eventually(t, func() bool {
 		resp, err := getIngress(t.Context(), conn, resource.ClusterType)
 		return err == nil && resp.VersionInfo != before
 	}, 3*time.Second, 20*time.Millisecond)
-	after := fetchIngress(t, conn, resource.ClusterType)
-	assert.Equal(t, after.VersionInfo, fetchIngress(t, conn, resource.ListenerType).VersionInfo)
+	assert.Equal(t, listeners, fetchIngress(t, conn, resource.ListenerType).VersionInfo)
 }
 
 func TestServerSnapshotContinuousEvents(t *testing.T) {
@@ -764,8 +779,6 @@ func TestServerSnapshotContinuousEvents(t *testing.T) {
 			expected = append(expected, "svc-svc-"+name+"-default")
 		}
 		assert.ElementsMatch(t, expected, names)
-		assert.Equal(t, clusters.VersionInfo, fetchIngress(t, conn, resource.ListenerType).VersionInfo)
-		assert.Equal(t, clusters.VersionInfo, fetchIngress(t, conn, resource.RouteType).VersionInfo)
 		routeConfig := fetchIngressRoutes(t, conn)
 		require.Len(t, routeConfig.VirtualHosts, len(services))
 		if name != "" {
@@ -779,27 +792,17 @@ func TestServerSnapshotContinuousEvents(t *testing.T) {
 
 func TestServerSnapshotDebounceQuietPeriod(t *testing.T) {
 	b := &tstIngressBackend{}
-	s, conn := newIngressServer(t, b, nil)
+	s, _ := newIngressServer(t, b, nil)
 	require.Nil(t, s.Run(t.Context()))
-	before := fetchIngress(t, conn, resource.ClusterType).VersionInfo
 	require.Nil(t, s.DoSnapshot(t.Context()))
 	assert.Never(t, func() bool { return b.count("GetRegion") > 1 }, 180*time.Millisecond, 10*time.Millisecond)
 	require.Nil(t, s.DoSnapshot(t.Context()))
 	assert.Never(t, func() bool { return b.count("GetRegion") > 1 }, 180*time.Millisecond, 10*time.Millisecond)
-	require.Eventually(t, func() bool {
-		resp, err := getIngress(t.Context(), conn, resource.ClusterType)
-		return err == nil && resp.VersionInfo != before
-	}, time.Second, 10*time.Millisecond)
-	assert.Equal(t, 2, b.count("GetClusterConfig"))
+	require.Eventually(t, func() bool { return b.count("GetClusterConfig") == 2 }, time.Second, 10*time.Millisecond)
 	assert.Never(t, func() bool { return b.count("GetRegion") > 2 }, 1200*time.Millisecond, 20*time.Millisecond)
-	before = fetchIngress(t, conn, resource.ClusterType).VersionInfo
 	require.Nil(t, s.DoSnapshot(t.Context()))
 	assert.Never(t, func() bool { return b.count("GetRegion") > 2 }, 180*time.Millisecond, 10*time.Millisecond)
-	require.Eventually(t, func() bool {
-		resp, err := getIngress(t.Context(), conn, resource.ClusterType)
-		return err == nil && resp.VersionInfo != before
-	}, time.Second, 10*time.Millisecond)
-	assert.Equal(t, 3, b.count("GetClusterConfig"))
+	require.Eventually(t, func() bool { return b.count("GetClusterConfig") == 3 }, time.Second, 10*time.Millisecond)
 }
 
 func TestServerSnapshotContinuousEventsRetry(t *testing.T) {
@@ -807,9 +810,8 @@ func TestServerSnapshotContinuousEventsRetry(t *testing.T) {
 	s, conn := newIngressServer(t, b, nil)
 	require.Nil(t, s.Run(t.Context()))
 	before := fetchIngress(t, conn, resource.ClusterType).VersionInfo
-	b.Lock()
-	b.fail = "ListSecret"
-	b.Unlock()
+	listeners := fetchIngress(t, conn, resource.ListenerType).VersionInfo
+	b.set("ListSecret", newIngressService("first"))
 	ctx, cancel := context.WithCancel(t.Context())
 	done := make(chan struct{})
 	go func() {
@@ -831,20 +833,19 @@ func TestServerSnapshotContinuousEventsRetry(t *testing.T) {
 	})
 	require.Eventually(t, func() bool { return b.count("ListSecret") >= 2 }, 2*time.Second, 10*time.Millisecond)
 	assert.Equal(t, before, fetchIngress(t, conn, resource.ClusterType).VersionInfo)
-	assert.Equal(t, before, fetchIngress(t, conn, resource.ListenerType).VersionInfo)
-	b.Lock()
-	b.fail = ""
-	b.Unlock()
+	assert.Equal(t, listeners, fetchIngress(t, conn, resource.ListenerType).VersionInfo)
+	b.set("", newIngressService("first"))
 	require.Eventually(t, func() bool {
 		resp, err := getIngress(t.Context(), conn, resource.ClusterType)
 		return err == nil && resp.VersionInfo != before
 	}, 2*time.Second, 20*time.Millisecond)
 	before = fetchIngress(t, conn, resource.ClusterType).VersionInfo
+	b.set("", newIngressService("second"))
 	require.Eventually(t, func() bool {
 		resp, err := getIngress(t.Context(), conn, resource.ClusterType)
 		return err == nil && resp.VersionInfo != before
 	}, 2*time.Second, 20*time.Millisecond)
-	assert.Equal(t, fetchIngress(t, conn, resource.ClusterType).VersionInfo, fetchIngress(t, conn, resource.ListenerType).VersionInfo)
+	assert.Equal(t, listeners, fetchIngress(t, conn, resource.ListenerType).VersionInfo)
 }
 
 func TestServerSnapshotDebounceCancellation(t *testing.T) {
@@ -854,6 +855,8 @@ func TestServerSnapshotDebounceCancellation(t *testing.T) {
 	defer cancel()
 	require.Nil(t, s.Run(ctx))
 	before := fetchIngress(t, conn, resource.ClusterType).VersionInfo
+	listeners := fetchIngress(t, conn, resource.ListenerType).VersionInfo
+	b.set("", newIngressService("app"))
 	require.Nil(t, s.DoSnapshot(ctx))
 	assert.Never(t, func() bool { return b.count("GetRegion") > 1 }, 100*time.Millisecond, 10*time.Millisecond)
 	cancel()
@@ -862,7 +865,7 @@ func TestServerSnapshotDebounceCancellation(t *testing.T) {
 	}
 	assert.Never(t, func() bool { return b.count("GetRegion") > 1 }, 1200*time.Millisecond, 20*time.Millisecond)
 	assert.Equal(t, before, fetchIngress(t, conn, resource.ClusterType).VersionInfo)
-	assert.Equal(t, before, fetchIngress(t, conn, resource.ListenerType).VersionInfo)
+	assert.Equal(t, listeners, fetchIngress(t, conn, resource.ListenerType).VersionInfo)
 }
 
 func newIngressCertificate(t *testing.T, name string) *corev1.Secret {
@@ -907,15 +910,8 @@ func (s *tstDiscoveryStream) recv(t *testing.T) *discovery.DiscoveryResponse {
 }
 
 func TestServerResourceStreams(t *testing.T) {
-	service := func(name string) *corev1.Service {
-		return &corev1.Service{
-			Metadata: &metav1.Metadata{Name: name + ".default"},
-			Spec:     &corev1.Service_Spec{Mode: corev1.Service_Spec_HTTP, IsPublic: true},
-			Status:   &corev1.Service_Status{Port: 8080, NamespaceRef: &metav1.ObjectReference{Name: "default"}},
-		}
-	}
 	first, second := newIngressCertificate(t, "first"), newIngressCertificate(t, "second")
-	b := &tstIngressBackend{services: []*corev1.Service{service("app")}, secrets: []*corev1.Secret{first, second}}
+	b := &tstIngressBackend{services: []*corev1.Service{newIngressService("app")}, secrets: []*corev1.Secret{first, second}}
 	s, conn := newIngressServer(t, b, nil)
 	require.Nil(t, s.Run(t.Context()))
 	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
@@ -974,23 +970,122 @@ func TestServerResourceStreams(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		services []*corev1.Service
-		first    *corev1.Secret
-		routes   []string
+		secrets  []*corev1.Secret
+		check    func(secrets []*corev1.Secret)
 	}{
-		{"ServiceAdded", []*corev1.Service{service("app"), service("new")}, first, []string{"vh-svc-app-default", "vh-svc-new-default"}},
-		{"ServiceRemoved", []*corev1.Service{service("new")}, first, []string{"vh-svc-new-default"}},
-		{"CertificateRenewed", []*corev1.Service{service("new")}, newIngressCertificate(t, "first"), []string{"vh-svc-new-default"}},
+		{"Unchanged", []*corev1.Service{newIngressService("app")}, []*corev1.Secret{first, second}, nil},
+		{"ServiceAdded", []*corev1.Service{newIngressService("app"), newIngressService("new")}, []*corev1.Secret{first, second},
+			func([]*corev1.Secret) { checkRoutes("vh-svc-app-default", "vh-svc-new-default") }},
+		{"CertificateRenewed", []*corev1.Service{newIngressService("app"), newIngressService("new")},
+			[]*corev1.Secret{newIngressCertificate(t, "first"), second},
+			func(secrets []*corev1.Secret) {
+				checkSecret(secrets[0])
+				checkSecret(secrets[1])
+			}},
+		{"ServiceRemoved", []*corev1.Service{newIngressService("new")}, nil,
+			func([]*corev1.Secret) { checkRoutes("vh-svc-new-default") }},
+		{"CertificateAdded", []*corev1.Service{newIngressService("new")},
+			[]*corev1.Secret{newIngressCertificate(t, "first"), second, newIngressCertificate(t, "third")},
+			func(secrets []*corev1.Secret) {
+				resp := listeners.recv(t)
+				require.Len(t, resp.Resources, 2)
+				assert.NotSubset(t, initial, resourcesOf(resp))
+				checkSecret(secrets[0])
+				checkSecret(secrets[1])
+			}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			before := b.count("GetClusterConfig")
 			b.Lock()
 			b.services = tc.services
-			b.secrets = []*corev1.Secret{tc.first, second}
+			if tc.secrets != nil {
+				b.secrets = tc.secrets
+			}
 			b.Unlock()
 			require.Nil(t, s.DoSnapshot(t.Context()))
-			assert.ElementsMatch(t, initial, resourcesOf(listeners.recv(t)))
-			checkRoutes(tc.routes...)
-			checkSecret(tc.first)
-			checkSecret(second)
+			if tc.check != nil {
+				tc.check(tc.secrets)
+			} else {
+				require.Eventually(t, func() bool { return b.count("GetClusterConfig") > before }, 3*time.Second, 10*time.Millisecond)
+			}
+		})
+	}
+}
+
+func TestServerSnapshotVersions(t *testing.T) {
+	first := newIngressCertificate(t, "first")
+	b := &tstIngressBackend{services: []*corev1.Service{newIngressService("app")}, secrets: []*corev1.Secret{first}}
+	s, conn := newIngressServer(t, b, nil)
+	require.Nil(t, s.Run(t.Context()))
+	allTypes := []string{resource.ClusterType, resource.ListenerType, resource.RouteType, resource.SecretType}
+	getVersions := func() map[string]string {
+		ret := make(map[string]string)
+		for _, typ := range allTypes {
+			if resp, err := getIngress(t.Context(), conn, typ); err == nil {
+				ret[typ] = resp.VersionInfo
+			}
+		}
+		return ret
+	}
+	seen := make(map[string]bool)
+	versions := getVersions()
+	for _, version := range versions {
+		seen[version] = true
+	}
+	require.Len(t, seen, len(allTypes))
+	status := func(svc *corev1.Service) *corev1.Service {
+		svc.Status.Addresses = []*corev1.Service_Status_Address{{PodRef: &metav1.ObjectReference{Uid: "pod"}}}
+		svc.Metadata.ResourceVersion = "new"
+		return svc
+	}
+	for _, tc := range []struct {
+		name     string
+		services []*corev1.Service
+		secrets  []*corev1.Secret
+		ingress  *corev1.ClusterConfig_Spec_Ingress
+		want     []string
+	}{
+		{"Unchanged", []*corev1.Service{newIngressService("app")}, []*corev1.Secret{first}, nil, nil},
+		{"UnusedFields", []*corev1.Service{status(newIngressService("app"))}, []*corev1.Secret{first}, nil, nil},
+		{"ServiceAdded", []*corev1.Service{newIngressService("app"), newIngressService("new")}, []*corev1.Secret{first}, nil,
+			[]string{resource.ClusterType, resource.RouteType}},
+		{"ServiceRemoved", []*corev1.Service{newIngressService("app")}, []*corev1.Secret{first}, nil,
+			[]string{resource.ClusterType, resource.RouteType}},
+		{"CertificateRenewed", []*corev1.Service{newIngressService("app")}, []*corev1.Secret{newIngressCertificate(t, "first")}, nil,
+			[]string{resource.SecretType}},
+		{"CertificateRestored", []*corev1.Service{newIngressService("app")}, []*corev1.Secret{first}, nil,
+			[]string{resource.SecretType}},
+		{"CertificateAdded", []*corev1.Service{newIngressService("app")}, []*corev1.Secret{first, newIngressCertificate(t, "second")}, nil,
+			[]string{resource.ListenerType, resource.SecretType}},
+		{"CertificateRemoved", []*corev1.Service{newIngressService("app")}, []*corev1.Secret{first}, nil,
+			[]string{resource.ListenerType, resource.SecretType}},
+		{"IngressChanged", []*corev1.Service{newIngressService("app")}, []*corev1.Secret{first},
+			&corev1.ClusterConfig_Spec_Ingress{XffNumTrustedHops: 1}, []string{resource.ListenerType}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			count, before := b.count("GetClusterConfig"), versions
+			b.Lock()
+			b.services, b.secrets, b.ingress = tc.services, tc.secrets, tc.ingress
+			b.Unlock()
+			require.Nil(t, s.DoSnapshot(t.Context()))
+			getChanged := func() []string {
+				var ret []string
+				for typ, version := range getVersions() {
+					if version != before[typ] {
+						ret = append(ret, typ)
+					}
+				}
+				return ret
+			}
+			require.Eventually(t, func() bool {
+				return b.count("GetClusterConfig") > count && len(getChanged()) == len(tc.want)
+			}, 3*time.Second, 20*time.Millisecond)
+			assert.ElementsMatch(t, tc.want, getChanged())
+			versions = getVersions()
+			for _, typ := range tc.want {
+				assert.False(t, seen[versions[typ]])
+				seen[versions[typ]] = true
+			}
 		})
 	}
 }

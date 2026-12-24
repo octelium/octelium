@@ -653,7 +653,7 @@ func testIngressOpenConnections(t *testing.T, h *harness.H) {
 	listenerUpdates := func() map[string]int {
 		stats := getIngressEnvoyStats(t, h, "listener_manager.")
 		ret := make(map[string]int)
-		for _, name := range []string{"listener_modified", "listener_in_place_updated", "lds.update_rejected"} {
+		for _, name := range []string{"listener_modified", "listener_in_place_updated", "lds.update_rejected", "lds.update_success"} {
 			require.Contains(t, stats, name)
 			ret[name] = stats[name]
 		}
@@ -914,7 +914,10 @@ func testIngressSnapshotContinuousEvents(t *testing.T, h *harness.H) {
 					return
 				case <-ticker.C:
 				}
-				svc.Metadata.DisplayName = fmt.Sprintf("snapshot-load-%d", iteration)
+				if svc.Metadata.SystemLabels == nil {
+					svc.Metadata.SystemLabels = make(map[string]string)
+				}
+				svc.Metadata.SystemLabels["snapshot-load"] = fmt.Sprintf("%d", iteration)
 				var err error
 				svc, err = h.CoreC().UpdateService(ctx, svc)
 				if err != nil {

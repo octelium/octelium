@@ -18,7 +18,7 @@ package envoy
 
 import (
 	"context"
-	"fmt"
+	"math/rand/v2"
 	"net"
 	"sync"
 	"time"
@@ -33,7 +33,6 @@ import (
 	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/cluster/ingress/ingress/envoy/resources"
 	"github.com/octelium/octelium/cluster/ingress/ingress/xdscb"
-	"github.com/octelium/octelium/pkg/utils/utilrand"
 
 	"github.com/envoyproxy/go-control-plane/pkg/cache/types"
 	cache "github.com/envoyproxy/go-control-plane/pkg/cache/v3"
@@ -90,6 +89,8 @@ type Server struct {
 	hasFrontProxy bool
 
 	triggerCh chan struct{}
+
+	versions map[resource.Type]resourceVersion
 }
 
 type Opts struct {
@@ -138,6 +139,12 @@ func NewServer(ctx context.Context, domain string, octeliumC octeliumc.ClientInt
 	return server, nil
 }
 
+const resyncInterval = 5 * time.Minute
+
+func getResyncInterval() time.Duration {
+	return resyncInterval - resyncInterval/10 + rand.N(resyncInterval/5+1)
+}
+
 func (s *Server) startDebouncer(ctx context.Context) {
 	const debounceInterval = 300 * time.Millisecond
 	const maxDebounceInterval = time.Second
@@ -146,6 +153,9 @@ func (s *Server) startDebouncer(ctx context.Context) {
 	var timerCh <-chan time.Time
 	var debounceDeadline time.Time
 	var retryInterval time.Duration
+
+	resyncTimer := time.NewTimer(getResyncInterval())
+	defer resyncTimer.Stop()
 
 	zap.L().Debug("Starting startDebouncer loop")
 
@@ -156,6 +166,10 @@ func (s *Server) startDebouncer(ctx context.Context) {
 				timer.Stop()
 			}
 			return
+
+		case <-resyncTimer.C:
+			s.DoSnapshot(ctx)
+			resyncTimer.Reset(getResyncInterval())
 
 		case <-s.triggerCh:
 			if retryInterval > 0 {
@@ -243,7 +257,7 @@ func (s *Server) doSnapshot(ctx context.Context) error {
 	s.Lock()
 	defer s.Unlock()
 
-	zap.L().Info("Starting a new Envoy snapshot")
+	zap.L().Debug("Starting a new Envoy snapshot")
 
 	rgn, err := s.octeliumC.CoreC().GetRegion(ctx, &rmetav1.GetOptions{
 		Name: vutils.GetMyRegionName(),
@@ -304,20 +318,10 @@ func (s *Server) doSnapshot(ctx context.Context) error {
 		return err
 	}
 
-	snap, err := cache.NewSnapshot(fmt.Sprintf("octelium-%s", utilrand.GetRandomStringLowercase(10)),
-		map[string][]types.Resource{
-			resource.ClusterType:  rscClusters,
-			resource.ListenerType: rscListeners,
-			resource.RouteType:    rscRoutes,
-			resource.SecretType:   rscSecrets,
-		})
-	if err != nil {
-		return err
-	}
-
-	if err := s.snapshotCache.SetSnapshot(ctx, "octelium-ingress", snap); err != nil {
-		return err
-	}
-
-	return nil
+	return s.setSnapshot(ctx, map[resource.Type][]types.Resource{
+		resource.ClusterType:  rscClusters,
+		resource.ListenerType: rscListeners,
+		resource.RouteType:    rscRoutes,
+		resource.SecretType:   rscSecrets,
+	})
 }

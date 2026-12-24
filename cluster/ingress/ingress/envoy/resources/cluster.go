@@ -122,7 +122,7 @@ func getCluster(name string, isHTTP2 bool, host string, port int, isTLS bool, sn
 	if ldflags.IsDev() {
 		dnsConfig.DnsRefreshRate = &durationpb.Duration{Seconds: 10}
 	}
-	dnsPB, err := anypb.New(dnsConfig)
+	dnsPB, err := toAny(dnsConfig)
 	if err != nil {
 		return nil, err
 	}
@@ -177,7 +177,7 @@ func getHTTP2ProtocolOptions(keepalive *core.KeepaliveSettings) (map[string]*any
 		},
 	}
 
-	toPB, err := anypb.New(httpOpts)
+	toPB, err := toAny(httpOpts)
 	if err != nil {
 		return nil, err
 	}
@@ -257,7 +257,7 @@ func getTransportSocket(hostname string) (*core.TransportSocket, error) {
 		Sni: hostname,
 	}
 
-	tUpstreamCtx, err := anypb.New(upstreamTLSCtx)
+	tUpstreamCtx, err := toAny(upstreamTLSCtx)
 	if err != nil {
 		return nil, err
 	}

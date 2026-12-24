@@ -29,7 +29,6 @@ import (
 	matcherv3 "github.com/envoyproxy/go-control-plane/envoy/type/matcher/v3"
 	types "github.com/envoyproxy/go-control-plane/pkg/cache/types"
 	wellknown "github.com/envoyproxy/go-control-plane/pkg/wellknown"
-	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
 
@@ -115,7 +114,7 @@ func getListener(ctx context.Context, r *GetListenersReq) (*listenerv3.Listener,
 func getTLSInspector() (*listenerv3.ListenerFilter, error) {
 	filter := &tls_inspector.TlsInspector{}
 
-	toPB, err := anypb.New(filter)
+	toPB, err := toAny(filter)
 	if err != nil {
 		return nil, err
 	}
@@ -131,7 +130,7 @@ func getTLSInspector() (*listenerv3.ListenerFilter, error) {
 func getHTTPInspector() (*listenerv3.ListenerFilter, error) {
 	filter := &http_inspector.HttpInspector{}
 
-	toPB, err := anypb.New(filter)
+	toPB, err := toAny(filter)
 	if err != nil {
 		return nil, err
 	}
@@ -223,7 +222,7 @@ func getListenerTransportSocket(crtList []*corev1.Secret, alpnProtocols []string
 		return nil, nil
 	}
 
-	toPB, err := anypb.New(tlsContext)
+	toPB, err := toAny(tlsContext)
 	if err != nil {
 		return nil, err
 	}
@@ -306,7 +305,7 @@ func getHttpConnManagerFilterMain(_ context.Context, r *GetListenersReq) (*liste
 
 	filter.HttpFilters = httpFilters
 
-	pbFilter, err := anypb.New(filter)
+	pbFilter, err := toAny(filter)
 	if err != nil {
 		return nil, err
 	}
@@ -326,7 +325,7 @@ func getHttpFiltersMain() ([]*envoyhcm.HttpFilter, error) {
 		{
 			zstdFilter := &zstdcompr.Zstd{}
 
-			zstdPbFilter, err := anypb.New(zstdFilter)
+			zstdPbFilter, err := toAny(zstdFilter)
 			if err != nil {
 				return nil, err
 			}
@@ -338,7 +337,7 @@ func getHttpFiltersMain() ([]*envoyhcm.HttpFilter, error) {
 				},
 			}
 
-			pbFilter, err := anypb.New(compressorFilter)
+			pbFilter, err := toAny(compressorFilter)
 			if err != nil {
 				return nil, err
 			}
@@ -354,7 +353,7 @@ func getHttpFiltersMain() ([]*envoyhcm.HttpFilter, error) {
 		{
 			brotliFilter := &brotlicompr.Brotli{}
 
-			brotliPbFilter, err := anypb.New(brotliFilter)
+			brotliPbFilter, err := toAny(brotliFilter)
 			if err != nil {
 				return nil, err
 			}
@@ -366,7 +365,7 @@ func getHttpFiltersMain() ([]*envoyhcm.HttpFilter, error) {
 				},
 			}
 
-			pbFilter, err := anypb.New(compressorFilter)
+			pbFilter, err := toAny(compressorFilter)
 			if err != nil {
 				return nil, err
 			}
@@ -389,7 +388,7 @@ func getHttpFiltersMain() ([]*envoyhcm.HttpFilter, error) {
 			CompressionStrategy: gzipcompr.Gzip_DEFAULT_STRATEGY,
 		}
 
-		gzippbFilter, err := anypb.New(gzipFilter)
+		gzippbFilter, err := toAny(gzipFilter)
 		if err != nil {
 			return nil, err
 		}
@@ -425,7 +424,7 @@ func getHttpFiltersMain() ([]*envoyhcm.HttpFilter, error) {
 			},
 		}
 
-		pbFilter, err := anypb.New(compressorFilter)
+		pbFilter, err := toAny(compressorFilter)
 		if err != nil {
 			return nil, err
 		}
@@ -439,7 +438,7 @@ func getHttpFiltersMain() ([]*envoyhcm.HttpFilter, error) {
 	}
 	{
 		filter := &corsv3.Cors{}
-		pbFilter, err := anypb.New(filter)
+		pbFilter, err := toAny(filter)
 		if err != nil {
 			return nil, err
 		}
@@ -453,7 +452,7 @@ func getHttpFiltersMain() ([]*envoyhcm.HttpFilter, error) {
 
 	{
 		filter := &grpcweb.GrpcWeb{}
-		pbFilter, err := anypb.New(filter)
+		pbFilter, err := toAny(filter)
 		if err != nil {
 			return nil, err
 		}
@@ -470,7 +469,7 @@ func getHttpFiltersMain() ([]*envoyhcm.HttpFilter, error) {
 		routerFilter := &routerv3.Router{
 			SuppressEnvoyHeaders: true,
 		}
-		pbFilter, err := anypb.New(routerFilter)
+		pbFilter, err := toAny(routerFilter)
 		if err != nil {
 			return nil, err
 		}

@@ -122,7 +122,7 @@ func getVirtualHostAPI(_ context.Context, r *GetListenersReq) (*routev3.VirtualH
 			ExposeHeaders:          "set-cookie,grpc-status,grpc-message,x-octelium-authenticate",
 			AllowCredentials:       wrapperspb.Bool(true),
 		}
-		pbFilter, err := anypb.New(filter)
+		pbFilter, err := toAny(filter)
 		if err != nil {
 			return nil, err
 		}
