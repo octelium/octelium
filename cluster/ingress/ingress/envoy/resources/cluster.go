@@ -42,6 +42,8 @@ import (
 
 const healthCheckCluster = "octelium-health-check"
 
+const http2UpstreamStreamWindowSize = 256 * 1024
+
 func getSvcFQDNs(svc *corev1.Service, domain string) []string {
 	name := ucorev1.ToService(svc).Name()
 	ns := ucorev1.ToService(svc).Namespace()
@@ -146,6 +148,9 @@ func getCluster(name string, isHTTP2 bool, host string, port int, isTLS bool, sn
 		},
 
 		LoadAssignment: getClusterLoadAssignment(name, host, port),
+		PerConnectionBufferLimitBytes: &wrapperspb.UInt32Value{
+			Value: connectionBufferLimitBytes,
+		},
 		CircuitBreakers: &clusterv3.CircuitBreakers{
 			Thresholds: []*clusterv3.CircuitBreakers_Thresholds{
 				getCircuitBreakerThresholds(core.RoutingPriority_DEFAULT, maxRequestsDefault),
@@ -186,6 +191,9 @@ func getHTTP2ProtocolOptions(keepalive *core.KeepaliveSettings) (map[string]*any
 				ProtocolConfig: &upstream_http_v3.HttpProtocolOptions_ExplicitHttpConfig_Http2ProtocolOptions{
 					Http2ProtocolOptions: &core.Http2ProtocolOptions{
 						ConnectionKeepalive: keepalive,
+						InitialStreamWindowSize: &wrapperspb.UInt32Value{
+							Value: http2UpstreamStreamWindowSize,
+						},
 					},
 				},
 			},

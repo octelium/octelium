@@ -42,6 +42,12 @@ import (
 	"github.com/octelium/octelium/cluster/common/vutils"
 )
 
+const (
+	connectionBufferLimitBytes = 256 * 1024
+	http2StreamWindowSize      = 2 * 1024 * 1024
+	http2ConnectionWindowSize  = 16 * 1024 * 1024
+)
+
 type GetListenersReq struct {
 	Domain        string
 	ClusterConfig *corev1.ClusterConfig
@@ -74,6 +80,9 @@ func getListener(ctx context.Context, r *GetListenersReq) (*listenerv3.Listener,
 
 	ret := &listenerv3.Listener{
 		Name: "main-listener",
+		PerConnectionBufferLimitBytes: &wrapperspb.UInt32Value{
+			Value: connectionBufferLimitBytes,
+		},
 	}
 
 	if !r.HasFrontProxy {
@@ -288,6 +297,12 @@ func getHttpConnManagerFilterMain(_ context.Context, r *GetListenersReq) (*liste
 				Timeout: &durationpb.Duration{
 					Seconds: 10,
 				},
+			},
+			InitialStreamWindowSize: &wrapperspb.UInt32Value{
+				Value: http2StreamWindowSize,
+			},
+			InitialConnectionWindowSize: &wrapperspb.UInt32Value{
+				Value: http2ConnectionWindowSize,
 			},
 		},
 	}

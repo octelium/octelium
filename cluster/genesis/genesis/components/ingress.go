@@ -28,9 +28,48 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	k8scorev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 )
+
+const envoyOverloadManagerConfig = `
+overload_manager:
+    refresh_interval: 0.1s
+    buffer_factory_config:
+        minimum_account_to_track_power_of_two: 18
+    resource_monitors:
+        - name: envoy.resource_monitors.fixed_heap
+          typed_config:
+              "@type": type.googleapis.com/envoy.extensions.resource_monitors.fixed_heap.v3.FixedHeapConfig
+              max_heap_size_bytes: 805306368
+        - name: envoy.resource_monitors.global_downstream_max_connections
+          typed_config:
+              "@type": type.googleapis.com/envoy.extensions.resource_monitors.downstream_connections.v3.DownstreamConnectionsConfig
+              max_active_downstream_connections: 20000
+    actions:
+        - name: envoy.overload_actions.shrink_heap
+          triggers:
+              - name: envoy.resource_monitors.fixed_heap
+                threshold:
+                    value: 0.75
+        - name: envoy.overload_actions.reset_high_memory_stream
+          triggers:
+              - name: envoy.resource_monitors.fixed_heap
+                threshold:
+                    value: 0.75
+        - name: envoy.overload_actions.stop_accepting_requests
+          triggers:
+              - name: envoy.resource_monitors.fixed_heap
+                threshold:
+                    value: 0.9
+    loadshed_points:
+        - name: envoy.load_shed_points.tcp_listener_accept
+          triggers:
+              - name: envoy.resource_monitors.fixed_heap
+                threshold:
+                    value: 0.95
+`
 
 const envoyGatewayConfigTemplate = `
 admin:
@@ -87,7 +126,7 @@ static_resources:
                                       address: octelium-ingress.octelium.svc
                                       port_value: 8080
 
-`
+` + envoyOverloadManagerConfig
 
 const envoyGatewayConfigTemplateSPIFFE = `
 admin:
@@ -190,7 +229,7 @@ static_resources:
                                       address: octelium-ingress.octelium.svc
                                       port_value: 8080
 
-`
+` + envoyOverloadManagerConfig
 
 func getEnvoyIngressDataPlaneConfig(o *CommonOpts) string {
 	if IsSPIFFEEnabled(o) {
@@ -399,9 +438,16 @@ func getIngressDataPlaneDeployment(o *CommonOpts) *appsv1.Deployment {
 					Containers: []k8scorev1.Container{
 
 						{
-							Name:      "envoy",
-							Image:     "envoyproxy/envoy:v1.40.2",
-							Resources: getDefaultResourceRequirements(),
+							Name:  "envoy",
+							Image: "envoyproxy/envoy:v1.40.2",
+							Resources: k8scorev1.ResourceRequirements{
+								Requests: getDefaultRequests(),
+								Limits: func() k8scorev1.ResourceList {
+									ret := getDefaultLimits()
+									ret[k8scorev1.ResourceMemory] = resource.MustParse("1200Mi")
+									return ret
+								}(),
+							},
 
 							Command: []string{"envoy"},
 							Args: func() []string {

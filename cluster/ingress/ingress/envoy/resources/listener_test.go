@@ -407,6 +407,8 @@ func TestGetHttpConnManagerSettings(t *testing.T) {
 			assert.Equal(t, int64(5), cfg.RequestHeadersTimeout.Seconds)
 			assert.Equal(t, int64(30), cfg.Http2ProtocolOptions.ConnectionKeepalive.Interval.Seconds)
 			assert.Equal(t, int64(10), cfg.Http2ProtocolOptions.ConnectionKeepalive.Timeout.Seconds)
+			assert.Equal(t, uint32(2*1024*1024), cfg.Http2ProtocolOptions.InitialStreamWindowSize.GetValue())
+			assert.Equal(t, uint32(16*1024*1024), cfg.Http2ProtocolOptions.InitialConnectionWindowSize.GetValue())
 			require.Len(t, cfg.UpgradeConfigs, 1)
 			assert.Equal(t, "websocket", cfg.UpgradeConfigs[0].UpgradeType)
 		})
@@ -449,6 +451,34 @@ func TestGetHttpFiltersMainConfiguration(t *testing.T) {
 	var router routerv3.Router
 	require.Nil(t, filters[3].GetTypedConfig().UnmarshalTo(&router))
 	assert.True(t, router.SuppressEnvoyHeaders)
+}
+
+func TestGetListenersOverload(t *testing.T) {
+	for _, frontProxy := range []bool{false, true} {
+		t.Run(fmt.Sprintf("FrontProxy/%t", frontProxy), func(t *testing.T) {
+			listeners, err := GetListeners(t.Context(), &GetListenersReq{
+				Domain:        "example.com",
+				ClusterConfig: &corev1.ClusterConfig{Spec: &corev1.ClusterConfig_Spec{}},
+				CertList:      []*corev1.Secret{newIngressCertificate(t, "cluster")},
+				HasFrontProxy: frontProxy,
+			})
+			require.Nil(t, err)
+			require.Len(t, listeners, 2)
+
+			main := listeners[0].(*listenerv3.Listener)
+			assert.Equal(t, "main-listener", main.Name)
+			assert.Equal(t, uint32(256*1024), main.PerConnectionBufferLimitBytes.GetValue())
+			assert.False(t, main.BypassOverloadManager)
+			assert.False(t, main.IgnoreGlobalConnLimit)
+
+			healthCheck := listeners[1].(*listenerv3.Listener)
+			assert.Equal(t, "healthcheck-listener", healthCheck.Name)
+			assert.True(t, healthCheck.BypassOverloadManager,
+				"an overloaded Envoy must not fail its liveness probe")
+			assert.True(t, healthCheck.IgnoreGlobalConnLimit,
+				"an Envoy at its connection limit must not fail its liveness probe")
+		})
+	}
 }
 
 func TestGetHealthCheckConfiguration(t *testing.T) {

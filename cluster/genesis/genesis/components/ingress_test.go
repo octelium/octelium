@@ -379,3 +379,80 @@ func TestGetIngressDataPlaneDeployment(t *testing.T) {
 			with.Spec.Template.Annotations["octelium.com/envoy-config-hash"])
 	})
 }
+
+func TestIngressEnvoyOverloadManager(t *testing.T) {
+	for _, spiffe := range []bool{false, true} {
+		t.Run(fmt.Sprint(spiffe), func(t *testing.T) {
+			o := ingressOpts(optsWithInstallation(spiffeInstallation(spiffe, "", "")))
+			var cfg struct {
+				OverloadManager struct {
+					RefreshInterval     string `json:"refresh_interval"`
+					BufferFactoryConfig struct {
+						MinimumAccountToTrackPowerOfTwo int `json:"minimum_account_to_track_power_of_two"`
+					} `json:"buffer_factory_config"`
+					ResourceMonitors []struct {
+						Name        string         `json:"name"`
+						TypedConfig map[string]any `json:"typed_config"`
+					} `json:"resource_monitors"`
+					Actions        []tstEnvoyOverloadAction `json:"actions"`
+					LoadshedPoints []tstEnvoyOverloadAction `json:"loadshed_points"`
+				} `json:"overload_manager"`
+			}
+			require.Nil(t, yaml.Unmarshal([]byte(getEnvoyIngressDataPlaneConfig(o)), &cfg))
+
+			mgr := cfg.OverloadManager
+			assert.Equal(t, "0.1s", mgr.RefreshInterval)
+			assert.Equal(t, 18, mgr.BufferFactoryConfig.MinimumAccountToTrackPowerOfTwo)
+
+			require.Len(t, mgr.ResourceMonitors, 2)
+			assert.Equal(t, "envoy.resource_monitors.fixed_heap", mgr.ResourceMonitors[0].Name)
+			assert.Equal(t, "envoy.resource_monitors.global_downstream_max_connections", mgr.ResourceMonitors[1].Name)
+			assert.Equal(t, float64(20000),
+				mgr.ResourceMonitors[1].TypedConfig["max_active_downstream_connections"])
+
+			limits := getIngressDataPlaneDeployment(o).Spec.Template.Spec.Containers[0].Resources.Limits
+			maxHeap := mgr.ResourceMonitors[0].TypedConfig["max_heap_size_bytes"].(float64)
+			memoryLimit := float64(limits.Memory().Value())
+			assert.Equal(t, float64(768*1024*1024), maxHeap)
+			assert.Less(t, maxHeap, memoryLimit*0.7,
+				"the kernel socket buffers of Envoy count toward its memory limit but not toward its heap")
+
+			thresholds := make(map[string]float64)
+			for _, action := range append(mgr.Actions, mgr.LoadshedPoints...) {
+				require.Len(t, action.Triggers, 1)
+				assert.Equal(t, "envoy.resource_monitors.fixed_heap", action.Triggers[0].Name)
+				thresholds[action.Name] = action.Triggers[0].Threshold.Value
+			}
+			assert.Equal(t, map[string]float64{
+				"envoy.overload_actions.shrink_heap":              0.75,
+				"envoy.overload_actions.reset_high_memory_stream": 0.75,
+				"envoy.overload_actions.stop_accepting_requests":  0.9,
+				"envoy.load_shed_points.tcp_listener_accept":      0.95,
+			}, thresholds)
+		})
+	}
+}
+
+type tstEnvoyOverloadAction struct {
+	Name     string `json:"name"`
+	Triggers []struct {
+		Name      string `json:"name"`
+		Threshold struct {
+			Value float64 `json:"value"`
+		} `json:"threshold"`
+	} `json:"triggers"`
+}
+
+func TestIngressDataPlaneResources(t *testing.T) {
+	limits := getDefaultLimits()
+
+	container := getIngressDataPlaneDeployment(ingressOpts(optsWithInstallation(nil))).Spec.Template.Spec.Containers[0]
+	assert.Equal(t, "1200Mi", container.Resources.Limits.Memory().String())
+	assert.Equal(t, limits.Cpu().String(), container.Resources.Limits.Cpu().String())
+	assert.Equal(t, getDefaultRequests(), container.Resources.Requests)
+
+	o := optsWithInstallation(nil)
+	o.Region = &corev1.Region{Metadata: &metav1.Metadata{Name: "default"}}
+	container = getIngressDeployment(o).Spec.Template.Spec.Containers[0]
+	assert.Equal(t, getDefaultResourceRequirements(), container.Resources)
+}

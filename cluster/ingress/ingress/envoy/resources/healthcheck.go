@@ -29,7 +29,9 @@ import (
 func getListenerHealthCheck() (*listenerv3.Listener, error) {
 
 	ret := &listenerv3.Listener{
-		Name: "healthcheck-listener",
+		Name:                  "healthcheck-listener",
+		BypassOverloadManager: true,
+		IgnoreGlobalConnLimit: true,
 	}
 
 	ret.Address = &core.Address{Address: &core.Address_SocketAddress{

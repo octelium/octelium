@@ -786,6 +786,120 @@ func testIngressOpenConnections(t *testing.T, h *harness.H) {
 	}
 }
 
+type zeroReader struct{}
+
+func (zeroReader) Read(b []byte) (int, error) {
+	clear(b)
+	return len(b), nil
+}
+
+func testIngressStalledTransfers(t *testing.T, h *harness.H) {
+	h.Require(t, capHostPortIngress)
+	v := newVigilCtx(t, h)
+	v.svc.Spec.IsAnonymous = true
+	v.svc = h.UpdateService(t, v.svc)
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	v.upstream.SetServeFn(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/upload":
+			select {
+			case <-r.Context().Done():
+			case <-ctx.Done():
+			}
+		case "/download":
+			io.Copy(w, io.LimitReader(zeroReader{}, 64*1024*1024))
+		default:
+			io.Copy(io.Discard, r.Body)
+			io.WriteString(w, "ok")
+		}
+	})
+	address := h.ServiceURL(v.svc)
+	h.WaitStatus(t, h.HTTPNoRetry(), address, http.StatusOK)
+	roots, err := h.TLSRoots()
+	require.Nil(t, err)
+	getResets := func() int {
+		stats := getIngressEnvoyStats(t, h, "envoy.overload_actions.")
+		require.Contains(t, stats, "reset_high_memory_stream.count")
+		return stats["reset_high_memory_stream.count"]
+	}
+	resets := getResets()
+	before, err := h.Health(t.Context())
+	require.Nil(t, err)
+
+	newClient := func(dials *atomic.Int64) *http.Client {
+		protocols := &http.Protocols{}
+		protocols.SetHTTP2(true)
+		transport := &http.Transport{
+			Protocols:       protocols,
+			TLSClientConfig: &tls.Config{RootCAs: roots, NextProtos: []string{"h2"}},
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				dials.Add(1)
+				dialer := net.Dialer{Timeout: 5 * time.Second}
+				return dialer.DialContext(ctx, network, h.IngressAddr())
+			},
+		}
+		t.Cleanup(transport.CloseIdleConnections)
+		return &http.Client{Transport: transport}
+	}
+	do := func(ctx context.Context, c *http.Client, path string, size int64) (*http.Response, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, address+path, io.LimitReader(zeroReader{}, size))
+		if err != nil {
+			return nil, err
+		}
+		req.ContentLength = size
+		return c.Do(req)
+	}
+	check := func(t *testing.T, c *http.Client) {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		res, err := do(ctx, c, "/", 512*1024)
+		require.Nil(t, err)
+		defer res.Body.Close()
+		assert.Equal(t, http.StatusOK, res.StatusCode)
+		body, err := io.ReadAll(res.Body)
+		require.Nil(t, err)
+		assert.Equal(t, "ok", string(body))
+	}
+
+	t.Run("Upload", func(t *testing.T) {
+		var dials atomic.Int64
+		c := newClient(&dials)
+		check(t, c)
+		for range 4 {
+			go func() {
+				res, err := do(ctx, c, "/upload", 16*1024*1024)
+				if err == nil {
+					res.Body.Close()
+				}
+			}()
+		}
+		time.Sleep(3 * time.Second)
+		check(t, c)
+		assert.Equal(t, int64(1), dials.Load(), "the requests did not reuse the open HTTP/2 connection")
+	})
+
+	t.Run("Download", func(t *testing.T) {
+		var dials atomic.Int64
+		for range 60 {
+			res, err := do(ctx, newClient(&dials), "/download", 0)
+			require.Nil(t, err)
+			t.Cleanup(func() { res.Body.Close() })
+			require.Equal(t, http.StatusOK, res.StatusCode)
+		}
+		time.Sleep(5 * time.Second)
+		check(t, newClient(&dials))
+	})
+
+	assert.Equal(t, resets, getResets(), "Envoy reset a stream under a load that it must carry")
+	after, err := h.Health(t.Context())
+	require.Nil(t, err)
+	for _, delta := range harness.RestartsSince(before, after) {
+		assert.False(t, strings.HasPrefix(delta.Key, "component/ingress"), delta.String())
+	}
+}
+
 func testIngressSnapshotRetry(t *testing.T, h *harness.H) {
 	h.Require(t, capHostPortIngress)
 	v := newVigilCtx(t, h)

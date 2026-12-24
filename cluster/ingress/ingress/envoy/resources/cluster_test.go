@@ -146,6 +146,7 @@ func TestGetClusterProtocols(t *testing.T) {
 				assert.Nil(t, clstr.ValidateAll())
 				assert.Equal(t, int64(15), clstr.ConnectTimeout.Seconds)
 				assert.Equal(t, clusterv3.Cluster_ROUND_ROBIN, clstr.LbPolicy)
+				assert.Equal(t, uint32(256*1024), clstr.PerConnectionBufferLimitBytes.GetValue())
 				assert.Equal(t, "service", clstr.LoadAssignment.ClusterName)
 				require.Len(t, clstr.LoadAssignment.Endpoints, 1)
 				require.Len(t, clstr.LoadAssignment.Endpoints[0].LbEndpoints, 1)
@@ -157,7 +158,10 @@ func TestGetClusterProtocols(t *testing.T) {
 					var opts upstream_http_v3.HttpProtocolOptions
 					require.Nil(t, clstr.TypedExtensionProtocolOptions["envoy.extensions.upstreams.http.v3.HttpProtocolOptions"].UnmarshalTo(&opts))
 					assert.Nil(t, opts.ValidateAll())
-					assert.NotNil(t, opts.GetExplicitHttpConfig().GetHttp2ProtocolOptions())
+					http2Opts := opts.GetExplicitHttpConfig().GetHttp2ProtocolOptions()
+					require.NotNil(t, http2Opts)
+					assert.Equal(t, uint32(256*1024), http2Opts.InitialStreamWindowSize.GetValue())
+					assert.Nil(t, http2Opts.InitialConnectionWindowSize)
 					assert.Nil(t, opts.GetExplicitHttpConfig().GetHttpProtocolOptions())
 				} else {
 					assert.Empty(t, clstr.TypedExtensionProtocolOptions)
