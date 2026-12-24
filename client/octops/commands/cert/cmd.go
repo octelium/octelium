@@ -21,6 +21,8 @@ import (
 
 	"github.com/octelium/octelium/client/common/cliutils"
 	"github.com/octelium/octelium/client/octops/commands/initcmd"
+	utils_cert "github.com/octelium/octelium/pkg/utils/cert"
+	"github.com/pkg/errors"
 	"github.com/spf13/cobra"
 	k8scorev1 "k8s.io/api/core/v1"
 	"k8s.io/client-go/kubernetes"
@@ -79,10 +81,6 @@ func doCmd(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
-	if err := cliutils.RunPromptConfirm("Are you sure that you want to set/update the Cluster TLS certificate"); err != nil {
-		return err
-	}
-
 	tlsCrt, err := os.ReadFile(cmdArgs.CertPath)
 	if err != nil {
 		return err
@@ -90,6 +88,14 @@ func doCmd(cmd *cobra.Command, args []string) error {
 
 	tlsKey, err := os.ReadFile(cmdArgs.KeyPath)
 	if err != nil {
+		return err
+	}
+
+	if err := utils_cert.ValidateServerCertificate(tlsCrt, tlsKey); err != nil {
+		return errors.Errorf("Invalid TLS certificate: %s", err.Error())
+	}
+
+	if err := cliutils.RunPromptConfirm("Are you sure that you want to set/update the Cluster TLS certificate"); err != nil {
 		return err
 	}
 

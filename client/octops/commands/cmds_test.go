@@ -42,6 +42,7 @@ import (
 	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/client/common/cliutils"
 	"github.com/octelium/octelium/pkg/common/pbutils"
+	utils_cert "github.com/octelium/octelium/pkg/utils/cert"
 	"github.com/spf13/cobra"
 	"github.com/spf13/pflag"
 	"github.com/stretchr/testify/assert"
@@ -642,6 +643,16 @@ func TestCommandHelpAndArguments(t *testing.T) {
 	assert.True(t, json.Valid([]byte(out)))
 }
 
+func newTestCertificate(t *testing.T) (string, string) {
+	t.Helper()
+	crt, err := utils_cert.GenerateSelfSignedCert("example.com", []string{"example.com"}, time.Hour)
+	require.NoError(t, err)
+	certPath, keyPath := filepath.Join(t.TempDir(), "cert.pem"), filepath.Join(t.TempDir(), "key.pem")
+	require.NoError(t, os.WriteFile(certPath, crt.MustGetCertPEM(), 0600))
+	require.NoError(t, os.WriteFile(keyPath, crt.MustGetPrivateKeyPEM(), 0600))
+	return certPath, keyPath
+}
+
 func TestCommandErrorsE2E(t *testing.T) {
 	for _, command := range []string{"init", "upgrade", "install-package", "certificate", "uninstall"} {
 		t.Run(command+"/kubeconfig", func(t *testing.T) {
@@ -672,9 +683,8 @@ func TestCommandErrorsE2E(t *testing.T) {
 			case "install-package":
 				args = append(args, "--package=cordium")
 			case "certificate":
-				path := filepath.Join(t.TempDir(), "cert")
-				require.NoError(t, os.WriteFile(path, []byte("fixture"), 0600))
-				args = append(args, "--cert="+path, "--key="+path)
+				certPath, keyPath := newTestCertificate(t)
+				args = append(args, "--cert="+certPath, "--key="+keyPath)
 			}
 			_, err := executeTestCommand(t, context.Background(), args...)
 			assert.True(t, k8serr.IsForbidden(err), "%v", err)
@@ -698,6 +708,12 @@ func TestCommandErrorsE2E(t *testing.T) {
 		assert.Error(t, err)
 		assert.Empty(t, c.Actions())
 	}
+	certPath, _ := newTestCertificate(t)
+	_, keyPath := newTestCertificate(t)
+	mismatchedC, mismatchedConfig := newTestKubernetes(t)
+	_, err := executeTestCommand(t, t.Context(), "cert", "example.com", "--kubeconfig="+mismatchedConfig, "--cert="+certPath, "--key="+keyPath)
+	assert.ErrorContains(t, err, "Invalid TLS certificate")
+	assert.Empty(t, mismatchedC.Actions())
 	c, config := newTestKubernetes(t)
 	c.PrependReactor("get", "jobs", func(action k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, k8serr.NewForbidden(action.GetResource().GroupResource(), "test", fmt.Errorf("not permitted"))
@@ -708,7 +724,7 @@ func TestCommandErrorsE2E(t *testing.T) {
 		}
 		return false, nil, nil
 	})
-	_, err := executeTestCommand(t, t.Context(), "upgrade", "example.invalid", "--kubeconfig="+config, "--wait")
+	_, err = executeTestCommand(t, t.Context(), "upgrade", "example.invalid", "--kubeconfig="+config, "--wait")
 	assert.True(t, k8serr.IsForbidden(err), "%v", err)
 }
 

@@ -22,12 +22,15 @@ import (
 	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
+	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"encoding/asn1"
 	"encoding/base64"
 	"encoding/pem"
 	"io"
 	"math/big"
+	"slices"
 	"time"
 
 	"github.com/pkg/errors"
@@ -419,6 +422,61 @@ func ParseX509CertificateChainPEM(certBytes []byte) ([]*x509.Certificate, error)
 	}
 
 	return certs, nil
+}
+
+var oidTLSFeature = asn1.ObjectIdentifier{1, 3, 6, 1, 5, 5, 7, 1, 24}
+
+func ValidateServerCertificate(chainPEM, keyPEM []byte) error {
+	chain, err := ParseX509CertificateChainPEM(chainPEM)
+	if err != nil {
+		return errors.Errorf("Could not parse the certificate chain: %s", err.Error())
+	}
+
+	if bytes.Count(chainPEM, []byte("-----BEGIN ")) != len(chain) {
+		return errors.Errorf("The certificate chain has an invalid PEM block")
+	}
+
+	if _, err := ParsePrivateKeyPEM(keyPEM); err != nil {
+		return errors.Errorf("Could not parse the private key: %s", err.Error())
+	}
+
+	if _, err := tls.X509KeyPair(chainPEM, keyPEM); err != nil {
+		return err
+	}
+
+	leaf := chain[0]
+
+	switch pub := leaf.PublicKey.(type) {
+	case *rsa.PublicKey:
+		if pub.N.BitLen() < 2048 {
+			return errors.Errorf("RSA keys must be at least 2048 bits, got: %d", pub.N.BitLen())
+		}
+	case *ecdsa.PublicKey:
+		switch pub.Curve {
+		case elliptic.P256(), elliptic.P384(), elliptic.P521():
+		default:
+			return errors.Errorf("Unsupported ECDSA curve: %s", pub.Curve.Params().Name)
+		}
+		if leaf.KeyUsage != 0 && leaf.KeyUsage&x509.KeyUsageDigitalSignature == 0 {
+			return errors.Errorf("The certificate key usage does not include digital signature")
+		}
+	case ed25519.PublicKey:
+	default:
+		return errors.Errorf("Unsupported public key algorithm: %s", leaf.PublicKeyAlgorithm)
+	}
+
+	if slices.ContainsFunc(leaf.Extensions, func(ext pkix.Extension) bool {
+		return ext.Id.Equal(oidTLSFeature)
+	}) {
+		return errors.Errorf("OCSP must-staple certificates are not supported")
+	}
+
+	if leaf.Subject.CommonName == "" &&
+		len(leaf.DNSNames) == 0 && len(leaf.IPAddresses) == 0 && len(leaf.URIs) == 0 {
+		return errors.Errorf("The certificate has neither a common name nor subject alternative names")
+	}
+
+	return nil
 }
 
 func ParseX509LeafCertificateChainPEM(certBytes []byte) (*x509.Certificate, error) {
