@@ -157,6 +157,11 @@ func isDeviceProof(authn *corev1.Authenticator) bool {
 		authn.Spec.State == corev1.Authenticator_Spec_ACTIVE
 }
 
+func isRequiredAuthenticator(sess *corev1.Session, authn *corev1.Authenticator) bool {
+	return sess.Status.RequiredAuthenticatorRef != nil &&
+		sess.Status.RequiredAuthenticatorRef.Uid == authn.Metadata.Uid
+}
+
 func isUserAuthenticatorType(typ corev1.Authenticator_Status_Type) bool {
 	switch typ {
 	case corev1.Authenticator_Status_FIDO, corev1.Authenticator_Status_TOTP:
@@ -329,6 +334,11 @@ func (s *server) doDeleteAuthenticator(ctx context.Context,
 	if isDeviceProof(authn) &&
 		(sess.Status.DeviceRef == nil || sess.Status.DeviceRef.Uid != authn.Status.DeviceRef.Uid) {
 		return nil, s.errPermissionDenied("This Authenticator can only be deleted from its Device")
+	}
+
+	if isRequiredAuthenticator(sess, authn) {
+		return nil, grpcutils.FailedPrecondition(
+			"This Session requires this Authenticator. Sign in with another Authenticator or ask an administrator to delete it")
 	}
 
 	if isActiveUserAuthenticator(authn) && !hasRecentUserAuthenticator(sess) {

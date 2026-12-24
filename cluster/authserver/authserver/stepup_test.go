@@ -385,7 +385,7 @@ func TestAuthenticatorChange(t *testing.T) {
 		assert.Nil(t, tk.authenticate(t, c, authn))
 
 		checkDenied(t, create(c, authv1.Authenticator_Status_TOTP))
-		assert.Nil(t, del(c, authn))
+		assert.True(t, grpcerr.IsFailedPrecondition(del(c, authn)))
 	})
 
 	t.Run("client TOTP", func(t *testing.T) {

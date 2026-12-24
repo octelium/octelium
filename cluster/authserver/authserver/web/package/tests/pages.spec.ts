@@ -216,7 +216,24 @@ test("offers to register the first Authenticator", async ({ page }) => {
 test("labels the main Authenticator of the Session", async ({ page }) => {
   await load(page, "/authenticators", { main: "totp-1" });
   await expect(page.getByRole("heading", { name: "Your Session's Main Authenticator" })).toBeVisible();
-  await expect(page.getByRole("heading", { name: "Your Available Authenticators" })).toBeVisible();
+  await expect(button(page, "Authenticate")).toHaveCount(1);
+  await expect(button(page, "Delete")).toHaveCount(0);
+  await expect(page.getByText("Your Session requires this Authenticator.")).toBeVisible();
+  await expect(page.getByRole("heading", { name: "Your Other Authenticators" })).toHaveCount(0);
+});
+
+test("deletes only the other Authenticators of the User", async ({ page }) => {
+  await load(page, "/authenticators", { main: "fido-1", items: ["fido-1"] });
+  const others = page.locator("section", {
+    has: page.getByRole("heading", { name: "Your Other Authenticators" }),
+  });
+  await expect(others).toContainText("Google Authenticator");
+  await expect(others).not.toContainText("My FIDO Key");
+  await expect(others.getByRole("button", { name: "Authenticate" })).toHaveCount(0);
+  await expect(button(page, "Delete")).toHaveCount(1);
+  await others.getByRole("button", { name: "Delete" }).click();
+  await expect(page.getByRole("dialog", { name: "Delete this Authenticator?" }))
+    .toContainText("Google Authenticator");
 });
 
 test("lists only the Authenticators accepted by the step-up", async ({ page }) => {

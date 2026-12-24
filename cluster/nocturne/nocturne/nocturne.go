@@ -31,6 +31,7 @@ import (
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/cluster/common/watchers"
+	authncontroller "github.com/octelium/octelium/cluster/nocturne/nocturne/controllers/authenticators"
 	cccontroller "github.com/octelium/octelium/cluster/nocturne/nocturne/controllers/cluster_config"
 	devcontroller "github.com/octelium/octelium/cluster/nocturne/nocturne/controllers/devices"
 	k8ssecretcontroller "github.com/octelium/octelium/cluster/nocturne/nocturne/controllers/k8ssecrets"
@@ -102,6 +103,10 @@ func Run(ctx context.Context) error {
 		return err
 	}
 
+	if err := runAuthenticatorController(ctx, octeliumC, authncontroller.NewController(octeliumC)); err != nil {
+		return err
+	}
+
 	if err := runSessionController(ctx, octeliumC, sesscontroller.NewController(octeliumC)); err != nil {
 		return err
 	}
@@ -138,6 +143,15 @@ func runUserAndDeviceControllers(ctx context.Context, octeliumC octeliumc.Client
 	}
 
 	return nil
+}
+
+func runAuthenticatorController(ctx context.Context,
+	octeliumC octeliumc.ClientInterface, ctl resourceController[*corev1.Authenticator]) error {
+	if !vutils.IsDefaultRegion() {
+		return nil
+	}
+
+	return watchers.NewCoreV1(octeliumC).Authenticator(ctx, nil, ctl.OnAdd, ctl.OnUpdate, ctl.OnDelete)
 }
 
 type sessionController interface {

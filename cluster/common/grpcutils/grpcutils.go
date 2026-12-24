@@ -105,6 +105,11 @@ func UnauthenticatedWithErr(err error) error {
 	return status.Errorf(codes.Unauthenticated, "Unauthenticated User")
 }
 
+func FailedPrecondition(format string, a ...any) error {
+	zap.L().Debug("failedPrecondition error", zap.Error(errors.Errorf(format, a...)))
+	return status.Errorf(codes.FailedPrecondition, format, a...)
+}
+
 func AlreadyExists(format string, a ...any) error {
 	zap.L().Debug("InternalAlreadyExists error", zap.Error(errors.Errorf(format, a...)))
 	return status.Errorf(codes.AlreadyExists, format, a...)

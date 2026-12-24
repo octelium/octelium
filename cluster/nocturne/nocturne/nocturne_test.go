@@ -32,6 +32,7 @@ import (
 	"github.com/octelium/octelium/cluster/common/tests/tstuser"
 	"github.com/octelium/octelium/cluster/common/upstream"
 	"github.com/octelium/octelium/cluster/common/vutils"
+	authncontroller "github.com/octelium/octelium/cluster/nocturne/nocturne/controllers/authenticators"
 	devcontroller "github.com/octelium/octelium/cluster/nocturne/nocturne/controllers/devices"
 	sesscontroller "github.com/octelium/octelium/cluster/nocturne/nocturne/controllers/sessions"
 	usrcontroller "github.com/octelium/octelium/cluster/nocturne/nocturne/controllers/users"
@@ -413,4 +414,103 @@ func TestRunUserAndDeviceControllersDefaultRegionOnly(t *testing.T) {
 	}
 	assert.False(t, sessionExists(usrSess))
 	assert.True(t, sessionExists(westSess))
+}
+
+func TestRunAuthenticatorControllerDefaultRegionOnly(t *testing.T) {
+	tst, err := tests.Initialize(nil)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		tst.Destroy()
+	})
+	fakeC := tst.C
+
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+
+	coreC := fakeC.OcteliumC.CoreC()
+
+	usr, err := coreC.CreateUser(ctx, tests.GenUser(nil))
+	require.NoError(t, err)
+
+	createAuthenticator := func() (*corev1.Authenticator, *corev1.Session) {
+		authn, err := coreC.CreateAuthenticator(ctx, &corev1.Authenticator{
+			Metadata: &metav1.Metadata{
+				Name: utilrand.GetRandomStringCanonical(8),
+			},
+			Spec: &corev1.Authenticator_Spec{
+				State: corev1.Authenticator_Spec_ACTIVE,
+			},
+			Status: &corev1.Authenticator_Status{
+				UserRef:      umetav1.GetObjectReference(usr),
+				Type:         corev1.Authenticator_Status_FIDO,
+				IsRegistered: true,
+			},
+		})
+		require.NoError(t, err)
+
+		sess, err := coreC.CreateSession(ctx, &corev1.Session{
+			Metadata: &metav1.Metadata{
+				Name: utilrand.GetRandomStringCanonical(8),
+			},
+			Spec: &corev1.Session_Spec{
+				State:     corev1.Session_Spec_ACTIVE,
+				ExpiresAt: pbutils.Timestamp(time.Now().Add(time.Hour)),
+			},
+			Status: &corev1.Session_Status{
+				UserRef:                  umetav1.GetObjectReference(usr),
+				Type:                     corev1.Session_Status_CLIENTLESS,
+				IsBrowser:                true,
+				RequiredAuthenticatorRef: umetav1.GetObjectReference(authn),
+			},
+		})
+		require.NoError(t, err)
+
+		return authn, sess
+	}
+
+	deleteAuthenticator := func(authn *corev1.Authenticator) {
+		_, err := coreC.DeleteAuthenticator(ctx, &rmetav1.DeleteOptions{Uid: authn.Metadata.Uid})
+		require.NoError(t, err)
+	}
+
+	t.Setenv("OCTELIUM_REGION_NAME", "west")
+
+	westAuthn, westSess := createAuthenticator()
+	westCtl := newTestController(authncontroller.NewController(fakeC.OcteliumC), westAuthn.Metadata.Uid)
+	require.NoError(t, runAuthenticatorController(ctx, fakeC.OcteliumC, westCtl))
+
+	deleteAuthenticator(westAuthn)
+
+	select {
+	case <-westCtl.addedCh:
+		require.FailNow(t, "a non-default Region must not watch Authenticators")
+	case <-westCtl.deletedCh:
+		require.FailNow(t, "a non-default Region must not cascade a deleted Authenticator")
+	case <-time.After(3 * time.Second):
+	}
+	_, err = coreC.GetSession(ctx, &rmetav1.GetOptions{Uid: westSess.Metadata.Uid})
+	require.NoError(t, err)
+
+	t.Setenv("OCTELIUM_REGION_NAME", "default")
+
+	authn, sess := createAuthenticator()
+	ctl := newTestController(authncontroller.NewController(fakeC.OcteliumC), authn.Metadata.Uid)
+	require.NoError(t, runAuthenticatorController(ctx, fakeC.OcteliumC, ctl))
+
+	select {
+	case <-ctl.addedCh:
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "the default Region did not start watching Authenticators")
+	}
+
+	deleteAuthenticator(authn)
+
+	select {
+	case err := <-ctl.deletedCh:
+		require.NoError(t, err)
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "the default Region did not process the deleted Authenticator")
+	}
+	_, err = coreC.GetSession(ctx, &rmetav1.GetOptions{Uid: sess.Metadata.Uid})
+	assert.True(t, grpcerr.IsNotFound(err), "%+v", err)
 }

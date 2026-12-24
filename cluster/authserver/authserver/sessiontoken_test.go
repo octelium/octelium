@@ -1147,6 +1147,9 @@ func TestAuthenticateWithRefreshTokenRestrictions(t *testing.T) {
 	ctx := context.Background()
 	srv, _, adminSrv := newWebAuthnTestEnv(t)
 
+	required := createTstDeviceAuthenticator(t, srv, newTstHumanClient(t, srv, adminSrv),
+		corev1.Authenticator_Status_TPM, nil, nil)
+
 	tests := []struct {
 		name   string
 		mutate func(*tstuser.User)
@@ -1162,7 +1165,7 @@ func TestAuthenticateWithRefreshTokenRestrictions(t *testing.T) {
 		{
 			name: "RequiredAuthenticator",
 			mutate: func(usrT *tstuser.User) {
-				usrT.Session.Status.RequiredAuthenticatorRef = &metav1.ObjectReference{Uid: "required"}
+				usrT.Session.Status.RequiredAuthenticatorRef = umetav1.GetObjectReference(required)
 			},
 			code: codes.PermissionDenied,
 		},

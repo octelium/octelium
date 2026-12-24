@@ -278,11 +278,22 @@ const Challenge = (props: {
   return <UnsupportedAuthenticator />;
 };
 
+const invalidateAuthenticators = () => {
+  queryClient.invalidateQueries({
+    queryKey: ["getAvailableAuthenticator"],
+  });
+  queryClient.invalidateQueries({
+    queryKey: ["listAuthenticator"],
+  });
+};
+
 export const Authenticator = (props: {
   authn: Auth.Authenticator;
   query: URLSearchParams | null;
+  canAuthenticate?: boolean;
+  canDelete?: boolean;
 }) => {
-  const { authn, query } = props;
+  const { authn, query, canAuthenticate = true, canDelete = true } = props;
   const [open, setOpen] = React.useState(false);
   const [isEdit, setIsEdit] = React.useState(false);
   const [displayName, setDisplayName] = React.useState(
@@ -306,9 +317,7 @@ export const Authenticator = (props: {
       );
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({
-        queryKey: ["getAvailableAuthenticator"],
-      });
+      invalidateAuthenticators();
     },
     onError: (err) => {
       if (isPermissionDenied(err)) {
@@ -333,9 +342,7 @@ export const Authenticator = (props: {
       await c.updateAuthenticator(req);
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({
-        queryKey: ["getAvailableAuthenticator"],
-      });
+      invalidateAuthenticators();
       setIsEdit(false);
     },
     onError: () => {
@@ -433,22 +440,24 @@ export const Authenticator = (props: {
               {isEdit ? <LuPencilOff /> : <LuPencil />}
             </ActionIcon>
           </Tooltip>
-          <Tooltip label="Delete">
-            <ActionIcon
-              className="!text-fg-subtle transition-colors duration-500 hover:!text-fg"
-              variant="subtle"
-              color="gray"
-              size="lg"
-              aria-label="Delete"
-              onClick={isDelete[1].open}
-            >
-              <LuTrash2 />
-            </ActionIcon>
-          </Tooltip>
+          {canDelete && (
+            <Tooltip label="Delete">
+              <ActionIcon
+                className="!text-fg-subtle transition-colors duration-500 hover:!text-fg"
+                variant="subtle"
+                color="gray"
+                size="lg"
+                aria-label="Delete"
+                onClick={isDelete[1].open}
+              >
+                <LuTrash2 />
+              </ActionIcon>
+            </Tooltip>
+          )}
         </div>
       </div>
 
-      {authn.status?.isRegistered && (
+      {canAuthenticate && authn.status?.isRegistered && (
         <Button
           className="mt-4"
           fullWidth
@@ -594,6 +603,57 @@ export const WithAuthenticators = (props: {
   return props.children(data);
 };
 
+const OtherAuthenticators = (props: {
+  main: Auth.Authenticator;
+  query: URLSearchParams | null;
+}) => {
+  const { main, query } = props;
+  const c = getClientAuth();
+
+  const { data } = useQuery({
+    queryKey: ["listAuthenticator"],
+    queryFn: async () => {
+      if (isDev()) {
+        return devList;
+      }
+      const { response } = await c.listAuthenticator(
+        Auth.ListAuthenticatorOptions.create(),
+      );
+      return response;
+    },
+  });
+
+  const items = (data?.items ?? []).filter(
+    (x) =>
+      x.metadata?.name !== main.metadata?.name &&
+      x.status?.isRegistered &&
+      (x.status.type === Auth.Authenticator_Status_Type.FIDO ||
+        x.status.type === Auth.Authenticator_Status_Type.TOTP),
+  );
+
+  if (items.length < 1) {
+    return null;
+  }
+
+  return (
+    <section className="mb-7">
+      <h2 className="mb-2.5 text-sm font-semibold text-fg-subtle">
+        Your Other Authenticators
+      </h2>
+      <div className="flex flex-col gap-2.5">
+        {items.map((x) => (
+          <Authenticator
+            key={x.metadata?.uid || x.metadata?.name}
+            authn={x}
+            query={query}
+            canAuthenticate={false}
+          />
+        ))}
+      </div>
+    </section>
+  );
+};
+
 export const ListAvailableAuthenticators = (props: {
   resp: Auth.GetAvailableAuthenticatorResponse;
   query: URLSearchParams | null;
@@ -637,24 +697,32 @@ export const ListAvailableAuthenticators = (props: {
             Your Session's Main Authenticator
           </h2>
 
-          <Authenticator authn={resp.mainAuthenticator} query={query} />
+          <Authenticator
+            authn={resp.mainAuthenticator}
+            query={query}
+            canDelete={false}
+          />
+          <p className="mt-2.5 text-xs font-medium text-fg-subtle">
+            Your Session requires this Authenticator. To delete it, sign in with
+            another one.
+          </p>
         </section>
       )}
 
+      {resp.mainAuthenticator && (
+        <OtherAuthenticators main={resp.mainAuthenticator} query={query} />
+      )}
+
       <section>
-        {resp.mainAuthenticator && (
-          <h2 className="mb-2.5 text-sm font-semibold text-fg-subtle">
-            Your Available Authenticators
-          </h2>
-        )}
         <div className="flex flex-col gap-2.5">
-          {resp.availableAuthenticators.map((x, index) => (
-            <Authenticator
-              key={x.metadata?.uid || x.metadata?.name || index}
-              authn={x}
-              query={query}
-            />
-          ))}
+          {!resp.mainAuthenticator &&
+            resp.availableAuthenticators.map((x, index) => (
+              <Authenticator
+                key={x.metadata?.uid || x.metadata?.name || index}
+                authn={x}
+                query={query}
+              />
+            ))}
 
           {!isStepUp && (
             <ActionButton

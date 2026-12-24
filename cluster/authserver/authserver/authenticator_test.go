@@ -18,6 +18,9 @@ package authserver
 
 import (
 	"context"
+	"net/http"
+	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -27,6 +30,7 @@ import (
 	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/admin"
+	"github.com/octelium/octelium/cluster/common/sessionc"
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/octelium/octelium/cluster/common/tests/tstuser"
 	"github.com/octelium/octelium/cluster/common/urscsrv"
@@ -779,4 +783,196 @@ func TestIsDeviceProof(t *testing.T) {
 			assert.Equal(t, itm.proof, isDeviceProof(itm.authn))
 		})
 	}
+}
+
+func TestDeleteRequiredAuthenticator(t *testing.T) {
+	ctx := context.Background()
+	srv, _, adminSrv := newWebAuthnTestEnv(t)
+
+	for _, tc := range []struct {
+		name string
+		typ  corev1.Authenticator_Status_Type
+		opts *sessionc.CreateSessionOpts
+	}{
+		{"TPM", corev1.Authenticator_Status_TPM, &sessionc.CreateSessionOpts{
+			SessType: corev1.Session_Status_CLIENT,
+		}},
+		{"FIDO", corev1.Authenticator_Status_FIDO, &sessionc.CreateSessionOpts{
+			SessType:  corev1.Session_Status_CLIENTLESS,
+			IsBrowser: true,
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			usrT := newTstHumanClient(t, srv, adminSrv)
+			authn := createTstDeviceAuthenticator(t, srv, usrT, tc.typ, nil, nil)
+			other := createTstDeviceAuthenticator(t, srv, usrT, tc.typ, nil, nil)
+
+			opts := *tc.opts
+			opts.RequiredAuthenticatorRef = umetav1.GetObjectReference(authn)
+			c := newTstDeviceSession(t, srv, usrT, &opts)
+			opts = *tc.opts
+			opts.RequiredAuthenticatorRef = umetav1.GetObjectReference(other)
+			c2 := newTstDeviceSession(t, srv, usrT, &opts)
+
+			del := func(c *tstDeviceSession) error {
+				_, err := srv.doDeleteAuthenticator(c.ctx(), &metav1.DeleteOptions{Uid: authn.Metadata.Uid})
+				return err
+			}
+
+			err := del(c)
+			assert.True(t, grpcerr.IsFailedPrecondition(err), "%+v", err)
+			setTstLastAuthenticator(t, srv, c.uid, corev1.Authenticator_Status_FIDO, 0)
+			err = del(c)
+			assert.True(t, grpcerr.IsFailedPrecondition(err), "%+v", err)
+			_, err = srv.octeliumC.CoreC().GetAuthenticator(ctx, &rmetav1.GetOptions{Uid: authn.Metadata.Uid})
+			assert.Nil(t, err, "%+v", err)
+
+			setTstLastAuthenticator(t, srv, c2.uid, corev1.Authenticator_Status_FIDO, 0)
+			assert.Nil(t, del(c2))
+			_, err = srv.octeliumC.CoreC().GetAuthenticator(ctx, &rmetav1.GetOptions{Uid: authn.Metadata.Uid})
+			assert.True(t, grpcerr.IsNotFound(err), "%+v", err)
+		})
+	}
+}
+
+func TestDeletedRequiredAuthenticator(t *testing.T) {
+	ctx := context.Background()
+	srv, _, adminSrv := newWebAuthnTestEnv(t)
+
+	newSession := func(t *testing.T, isBrowser bool) (*tstDeviceSession, *corev1.Authenticator) {
+		t.Helper()
+
+		usrT := newTstHumanClient(t, srv, adminSrv)
+		opts := &sessionc.CreateSessionOpts{
+			SessType: corev1.Session_Status_CLIENT,
+		}
+		typ := corev1.Authenticator_Status_TPM
+		if isBrowser {
+			opts.SessType = corev1.Session_Status_CLIENTLESS
+			opts.IsBrowser = true
+			typ = corev1.Authenticator_Status_FIDO
+		}
+
+		authn := createTstDeviceAuthenticator(t, srv, usrT, typ, nil, nil)
+		opts.RequiredAuthenticatorRef = umetav1.GetObjectReference(authn)
+
+		return newTstDeviceSession(t, srv, usrT, opts), authn
+	}
+
+	deleteAuthenticator := func(t *testing.T, authn *corev1.Authenticator) {
+		t.Helper()
+
+		_, err := adminSrv.DeleteAuthenticator(ctx, &metav1.DeleteOptions{Uid: authn.Metadata.Uid})
+		assert.Nil(t, err, "%+v", err)
+	}
+
+	assertSession := func(t *testing.T, c *tstDeviceSession, exists bool) {
+		t.Helper()
+
+		_, err := srv.octeliumC.CoreC().GetSession(ctx, &rmetav1.GetOptions{Uid: c.uid})
+		if exists {
+			assert.Nil(t, err, "%+v", err)
+		} else {
+			assert.True(t, grpcerr.IsNotFound(err), "%+v", err)
+		}
+	}
+
+	newReq := func(c *tstDeviceSession) *http.Request {
+		ret := httptest.NewRequest(http.MethodGet, "http://localhost/login", nil)
+		ret.AddCookie(&http.Cookie{Name: "octelium_rt", Value: c.tkn.RefreshToken})
+		return ret
+	}
+
+	for _, tc := range []struct {
+		name string
+		fn   func(c *tstDeviceSession, authn *corev1.Authenticator) error
+	}{
+		{"AuthenticateWithRefreshToken", func(c *tstDeviceSession, authn *corev1.Authenticator) error {
+			_, err := srv.doAuthenticateWithRefreshToken(c.ctx(), &authv1.AuthenticateWithRefreshTokenRequest{})
+			return err
+		}},
+		{"GetAvailableAuthenticator", func(c *tstDeviceSession, authn *corev1.Authenticator) error {
+			_, err := srv.doGetAvailableAuthenticator(c.ctx(), &authv1.GetAvailableAuthenticatorRequest{})
+			return err
+		}},
+		{"AuthenticateAuthenticatorBegin", func(c *tstDeviceSession, authn *corev1.Authenticator) error {
+			_, err := srv.doAuthenticateAuthenticatorBegin(c.ctx(), &authv1.AuthenticateAuthenticatorBeginRequest{
+				AuthenticatorRef: umetav1.GetObjectReference(authn),
+			})
+			return err
+		}},
+		{"RegisterDevice", func(c *tstDeviceSession, authn *corev1.Authenticator) error {
+			_, err := srv.doRegisterDevice(c.ctx(), &authv1.RegisterDeviceRequest{Info: newTstDeviceInfo()})
+			return err
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, authn := newSession(t, false)
+			err := tc.fn(c, authn)
+			assert.False(t, grpcerr.IsUnauthenticated(err), "%+v", err)
+			assertSession(t, c, true)
+
+			deleteAuthenticator(t, authn)
+			err = tc.fn(c, authn)
+			assert.True(t, grpcerr.IsUnauthenticated(err), "%+v", err)
+			assertSession(t, c, false)
+		})
+	}
+
+	t.Run("Login", func(t *testing.T) {
+		c, authn := newSession(t, true)
+
+		w := httptest.NewRecorder()
+		srv.handleLogin(w, newReq(c))
+		assert.Equal(t, http.StatusSeeOther, w.Result().StatusCode)
+
+		deleteAuthenticator(t, authn)
+
+		w = httptest.NewRecorder()
+		srv.handleLogin(w, newReq(c))
+		assert.Equal(t, http.StatusOK, w.Result().StatusCode)
+		assert.True(t, slices.ContainsFunc(w.Result().Cookies(), func(itm *http.Cookie) bool {
+			return itm.Name == "octelium_rt" && itm.Value == ""
+		}))
+		assertSession(t, c, false)
+	})
+
+	t.Run("Callback", func(t *testing.T) {
+		c, authn := newSession(t, true)
+		sess := c.session(t)
+		usr, err := srv.octeliumC.CoreC().GetUser(ctx, &rmetav1.GetOptions{Uid: sess.Status.UserRef.Uid})
+		assert.Nil(t, err)
+		cc, err := srv.octeliumC.CoreV1Utils().GetClusterConfig(ctx)
+		assert.Nil(t, err)
+
+		deleteAuthenticator(t, authn)
+
+		newSess, err := srv.createOrUpdateSessWeb(newReq(c), usr, nil, cc, nil)
+		assert.Nil(t, err, "%+v", err)
+		assert.NotEqual(t, c.uid, newSess.Metadata.Uid)
+		assert.Nil(t, newSess.Status.RequiredAuthenticatorRef)
+		assertSession(t, c, false)
+	})
+
+	t.Run("TransientError", func(t *testing.T) {
+		c, authn := newSession(t, false)
+
+		octeliumC := srv.octeliumC
+		t.Cleanup(func() {
+			srv.octeliumC = octeliumC
+		})
+		coreC := &passkeyTestCoreClient{
+			ResourceServiceClient: octeliumC.CoreC(),
+			getAuthenticatorErr:   status.Error(codes.Unavailable, "unavailable"),
+		}
+		srv.octeliumC = &passkeyTestClient{ClientInterface: octeliumC, coreC: coreC}
+
+		_, err := srv.doAuthenticateWithRefreshToken(c.ctx(), &authv1.AuthenticateWithRefreshTokenRequest{})
+		assert.True(t, grpcerr.IsInternal(err), "%+v", err)
+		assert.Equal(t, authn.Metadata.Uid, coreC.getAuthenticatorReq.Uid)
+		assert.Equal(t, "", coreC.getAuthenticatorReq.Name)
+
+		srv.octeliumC = octeliumC
+		assertSession(t, c, true)
+	})
 }

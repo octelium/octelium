@@ -47,6 +47,7 @@ func TestStatusErrors(t *testing.T) {
 		{Unauthenticated("private %s", "details"), codes.Unauthenticated, "Unauthenticated User"},
 		{UnauthenticatedWithErr(err), codes.Unauthenticated, "Unauthenticated User"},
 		{AlreadyExists("exists %s", "value"), codes.AlreadyExists, "exists value"},
+		{FailedPrecondition("required %s", "value"), codes.FailedPrecondition, "required value"},
 	} {
 		assert.Equal(t, tc.code, status.Code(tc.err))
 		assert.Equal(t, tc.message, status.Convert(tc.err).Message())

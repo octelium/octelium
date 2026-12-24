@@ -24,6 +24,7 @@ import (
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
+	"github.com/octelium/octelium/cluster/common/apivalidation"
 	"github.com/octelium/octelium/cluster/common/authevents"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
@@ -175,7 +176,38 @@ func (s *server) getSessionFromRefreshToken(ctx context.Context, refreshToken st
 		return nil, s.errUnauthenticated("Session is locked")
 	}
 
+	if err := s.checkRequiredAuthenticatorExists(ctx, sess); err != nil {
+		return nil, err
+	}
+
 	return sess, nil
+}
+
+func (s *server) checkRequiredAuthenticatorExists(ctx context.Context, sess *corev1.Session) error {
+	if sess.Status.RequiredAuthenticatorRef == nil {
+		return nil
+	}
+
+	_, err := s.octeliumC.CoreC().GetAuthenticator(ctx,
+		&rmetav1.GetOptions{Uid: sess.Status.RequiredAuthenticatorRef.Uid})
+	if err == nil {
+		return nil
+	}
+	if !grpcerr.IsNotFound(err) {
+		return s.errInternalErr(err)
+	}
+
+	zap.L().Debug("The required Authenticator no longer exists. Removing the Session too",
+		zap.String("sess", sess.Metadata.Name),
+		zap.String("authn", sess.Status.RequiredAuthenticatorRef.Name))
+	if _, err := s.octeliumC.CoreC().DeleteSession(ctx,
+		apivalidation.ObjectToRDeleteOptions(sess)); err != nil && !grpcerr.IsNotFound(err) {
+		zap.L().Warn("Could not delete the Session of a deleted Authenticator",
+			zap.String("sess", sess.Metadata.Name), zap.Error(err))
+	}
+
+	authevents.GetAttempt(ctx).SetReason(authevents.ReasonRevokedCredential)
+	return s.errUnauthenticated("The required Authenticator no longer exists")
 }
 
 const maxAuthenticationsPerHour = 5
