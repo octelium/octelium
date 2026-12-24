@@ -18,6 +18,7 @@ package resources
 
 import (
 	"context"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -25,6 +26,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -354,4 +357,125 @@ func TestHTTP2StalledTransfers(t *testing.T) {
 		time.Sleep(2 * time.Second)
 		check(t, newClient(&dials), "http2.example.com")
 	})
+}
+
+func TestUpstreamRetries(t *testing.T) {
+	var mu sync.Mutex
+	handled := make(map[string]int)
+
+	upstream := &http.Server{
+		Protocols: &http.Protocols{},
+		HTTP2:     &http.HTTP2Config{MaxConcurrentStreams: 100},
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			handled[string(body)]++
+			mu.Unlock()
+			switch r.URL.Path {
+			case "/unavailable":
+				w.WriteHeader(http.StatusServiceUnavailable)
+			case "/abort":
+				panic(http.ErrAbortHandler)
+			default:
+				time.Sleep(20 * time.Millisecond)
+			}
+		}),
+	}
+	upstream.Protocols.SetHTTP1(true)
+	upstream.Protocols.SetUnencryptedHTTP2(true)
+	t.Cleanup(func() { upstream.Close() })
+
+	lis, err := net.Listen("tcp", "127.0.0.1:0")
+	require.Nil(t, err)
+	upstreamAddr := lis.Addr().(*net.TCPAddr)
+	require.Nil(t, lis.Close())
+
+	svc := newIngressService("http", "default")
+	svcHTTP2 := newIngressService("http2", "default")
+	svcHTTP2.Spec.Config = &corev1.Service_Spec_Config{}
+	require.Nil(t, pbutils.UnmarshalJSON([]byte(`{"http":{"listenHTTP2":true}}`), svcHTTP2.Spec.Config))
+	address := runTstEnvoy(t, []*corev1.Service{svc, svcHTTP2}, upstreamAddr.Port)
+
+	newClient := func(isHTTP2 bool) *http.Client {
+		transport := &http.Transport{
+			Protocols: &http.Protocols{},
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(ctx, network, address)
+			},
+		}
+		transport.Protocols.SetHTTP1(!isHTTP2)
+		transport.Protocols.SetUnencryptedHTTP2(isHTTP2)
+		return &http.Client{Transport: transport, Timeout: 10 * time.Second}
+	}
+	do := func(c *http.Client, host, path string, body io.Reader) (int, error) {
+		res, err := c.Post("http://"+host+path, "text/plain", body)
+		if err != nil {
+			return 0, err
+		}
+		defer res.Body.Close()
+		return res.StatusCode, nil
+	}
+	getHandled := func(body string) int {
+		mu.Lock()
+		defer mu.Unlock()
+		return handled[body]
+	}
+	hosts := []string{"http.example.com", "http2.example.com"}
+
+	for _, host := range hosts {
+		for _, isHTTP2 := range []bool{false, true} {
+			t.Run(fmt.Sprintf("LargeBody/%s/HTTP2/%t", host, isHTTP2), func(t *testing.T) {
+				code, err := do(newClient(isHTTP2), host, "/", io.LimitReader(tstZeroReader{}, 1024*1024))
+				require.Nil(t, err, "%+v", err)
+				assert.Equal(t, http.StatusServiceUnavailable, code)
+			})
+		}
+	}
+
+	send := func(t *testing.T, name string, n int, wait func()) {
+		t.Helper()
+		var wg sync.WaitGroup
+		for _, host := range hosts {
+			c := newClient(true)
+			for i := range n {
+				wg.Go(func() {
+					code, err := do(c, host, "/", strings.NewReader(fmt.Sprintf("%s-%s-%d", name, host, i)))
+					assert.Nil(t, err, "%+v", err)
+					assert.Equal(t, http.StatusOK, code)
+				})
+			}
+		}
+		wait()
+		wg.Wait()
+		for _, host := range hosts {
+			for i := range n {
+				assert.Equal(t, 1, getHandled(fmt.Sprintf("%s-%s-%d", name, host, i)))
+			}
+		}
+	}
+
+	t.Run("Restart", func(t *testing.T) {
+		send(t, "restart", 10, func() {
+			time.Sleep(20 * time.Millisecond)
+			lis, err := net.Listen("tcp", upstreamAddr.String())
+			require.Nil(t, err)
+			go upstream.Serve(lis)
+		})
+	})
+
+	t.Run("RefusedStreams", func(t *testing.T) {
+		send(t, "refused", 400, func() {})
+	})
+
+	for _, host := range hosts {
+		for _, path := range []string{"/unavailable", "/abort"} {
+			t.Run("Once/"+host+path, func(t *testing.T) {
+				body := host + path
+				code, err := do(newClient(true), host, path, strings.NewReader(body))
+				require.Nil(t, err, "%+v", err)
+				assert.GreaterOrEqual(t, code, http.StatusInternalServerError)
+				assert.Equal(t, 1, getHandled(body))
+			})
+		}
+	}
 }

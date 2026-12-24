@@ -1234,3 +1234,51 @@ func testIngressDataPlaneRollout(t *testing.T, h *harness.H) {
 	}
 	zap.L().Info("Envoy was replaced under load", zap.Duration("rollout", rollout))
 }
+
+func testIngressServiceRestart(t *testing.T, h *harness.H) {
+	h.Require(t, capHostPortIngress)
+	svc := h.CreateService(t, &corev1.Service{
+		Spec: &corev1.Service_Spec{
+			Mode:     corev1.Service_Spec_HTTP,
+			IsPublic: true,
+			Config: &corev1.Service_Spec_Config{
+				Upstream: &corev1.Service_Spec_Config_Upstream{
+					Type: &corev1.Service_Spec_Config_Upstream_Url{Url: "http://example.invalid"},
+				},
+			},
+		},
+	})
+	h.MustWaitService(t, svc.Metadata.Name)
+	address := h.ServiceURL(svc)
+	h.WaitStatus(t, h.HTTPNoRetry(), address, http.StatusUnauthorized)
+
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var result *harness.HTTPLoadResult
+	var loadErr error
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		result, loadErr = h.HTTPLoad(ctx, harness.HTTPLoadOpts{
+			URL: address, Workers: 8, Duration: 2 * harness.DeploymentBudget, Timeout: 12 * time.Second, HTTP2: true,
+			Request: func(worker, iteration int) harness.HTTPRequestSpec {
+				harness.Sleep(ctx, 20*time.Millisecond)
+				return harness.HTTPRequestSpec{Class: "default"}
+			},
+		})
+	})
+
+	harness.Sleep(t.Context(), 2*time.Second)
+	replaced := h.RestartService(t, svc.Metadata.Name)
+	h.WaitStatus(t, h.HTTPNoRetry(), address, http.StatusUnauthorized)
+	harness.Sleep(t.Context(), 15*time.Second)
+	cancel()
+	wg.Wait()
+
+	require.Nil(t, loadErr)
+	t.Log(result.String())
+	assert.Zero(t, result.Failed(), "requests were left hanging while the Service was being restarted")
+	assert.Positive(t, result.Count("default", http.StatusUnauthorized))
+	assert.Zero(t, result.CountOther("default", http.StatusUnauthorized, http.StatusServiceUnavailable))
+	zap.L().Info("A public Service was restarted under load", zap.Duration("replaced", replaced),
+		zap.Int("unavailable", result.Count("default", http.StatusServiceUnavailable)))
+}

@@ -21,6 +21,7 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+	"time"
 
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
@@ -134,6 +135,17 @@ func TestGetRouteConfigMain(t *testing.T) {
 					assert.Equal(t, "max-age=2592000", vh.ResponseHeadersToAdd[0].Header.Value)
 					assert.Equal(t, "Server", vh.ResponseHeadersToAdd[1].Header.Key)
 					assert.Equal(t, "octelium", vh.ResponseHeadersToAdd[1].Header.Value)
+					assert.Equal(t, "connect-failure,refused-stream", vh.RetryPolicy.GetRetryOn(),
+						"a request that already reached its upstream must never be sent again")
+					assert.Equal(t, uint32(5), vh.RetryPolicy.GetNumRetries().GetValue())
+					assert.Equal(t, 100*time.Millisecond, vh.RetryPolicy.GetRetryBackOff().GetBaseInterval().AsDuration())
+					assert.Equal(t, time.Second, vh.RetryPolicy.GetRetryBackOff().GetMaxInterval().AsDuration())
+					assert.Equal(t, uint64(64*1024), vh.RequestBodyBufferLimit.GetValue(),
+						"without an explicit value, Envoy keeps up to a whole HTTP/2 stream window of every request body")
+					for _, route := range vh.Routes {
+						assert.Nil(t, route.GetRoute().RetryPolicy)
+						assert.Nil(t, route.RequestBodyBufferLimit)
+					}
 				}
 			})
 		}

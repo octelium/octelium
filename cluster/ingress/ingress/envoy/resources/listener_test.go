@@ -19,6 +19,7 @@ package resources
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -27,6 +28,7 @@ import (
 	"testing"
 	"time"
 
+	accesslogv3 "github.com/envoyproxy/go-control-plane/envoy/config/accesslog/v3"
 	bootstrapv3 "github.com/envoyproxy/go-control-plane/envoy/config/bootstrap/v3"
 	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
 	core "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
@@ -411,6 +413,12 @@ func TestGetHttpConnManagerSettings(t *testing.T) {
 			assert.Equal(t, uint32(16*1024*1024), cfg.Http2ProtocolOptions.InitialConnectionWindowSize.GetValue())
 			require.Len(t, cfg.UpgradeConfigs, 1)
 			assert.Equal(t, "websocket", cfg.UpgradeConfigs[0].UpgradeType)
+			require.Len(t, cfg.LocalReplyConfig.GetMappers(), 1)
+			mapper := cfg.LocalReplyConfig.Mappers[0]
+			comparison := mapper.Filter.GetStatusCodeFilter().GetComparison()
+			assert.Equal(t, accesslogv3.ComparisonFilter_EQ, comparison.GetOp())
+			assert.Equal(t, uint32(http.StatusInsufficientStorage), comparison.GetValue().GetDefaultValue())
+			assert.Equal(t, uint32(http.StatusServiceUnavailable), mapper.StatusCode.GetValue())
 		})
 	}
 }
@@ -504,6 +512,8 @@ func TestGetHealthCheckConfiguration(t *testing.T) {
 	assert.Equal(t, "/ready", vh.Routes[0].Match.GetPath())
 	assert.Equal(t, "127.0.0.1", vh.Routes[0].GetRoute().GetHostRewriteLiteral())
 	assert.Equal(t, healthCheckCluster, vh.Routes[0].GetRoute().GetCluster())
+	assert.Nil(t, vh.RetryPolicy)
+	assert.Nil(t, vh.Routes[0].GetRoute().RetryPolicy)
 }
 
 func TestGetXDSConfigSource(t *testing.T) {

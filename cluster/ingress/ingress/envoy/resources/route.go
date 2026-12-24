@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"regexp"
 	"strings"
+	"time"
 
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
@@ -40,6 +41,11 @@ import (
 )
 
 const routeConfigNameMain = "main-route-config"
+
+const (
+	maxRetriesPerRequest       = 5
+	retryRequestBodyLimitBytes = 64 * 1024
+)
 
 func GetRoutes(ctx context.Context, r *GetListenersReq) ([]types.Resource, error) {
 	routeConfig, err := getRouteConfigMain(ctx, r)
@@ -112,6 +118,7 @@ func getVirtualHostAPI(_ context.Context, r *GetListenersReq) (*routev3.VirtualH
 	}
 
 	addGlobalResponseHeaders(vh)
+	addRetryPolicy(vh)
 
 	{
 		filter := &corsv3.CorsPolicy{
@@ -300,6 +307,7 @@ func getVirtualHostService(svc *corev1.Service, r *GetListenersReq) (*routev3.Vi
 	}
 
 	addGlobalResponseHeaders(vh)
+	addRetryPolicy(vh)
 
 	return vh, nil
 }
@@ -387,4 +395,21 @@ func addGlobalResponseHeaders(vh *routev3.VirtualHost) {
 			AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
 		},
 	)
+}
+
+func addRetryPolicy(vh *routev3.VirtualHost) {
+	vh.RetryPolicy = &routev3.RetryPolicy{
+		RetryOn: "connect-failure,refused-stream",
+		NumRetries: &wrapperspb.UInt32Value{
+			Value: maxRetriesPerRequest,
+		},
+		RetryBackOff: &routev3.RetryPolicy_RetryBackOff{
+			BaseInterval: durationpb.New(100 * time.Millisecond),
+			MaxInterval:  durationpb.New(time.Second),
+		},
+	}
+
+	vh.RequestBodyBufferLimit = &wrapperspb.UInt64Value{
+		Value: retryRequestBodyLimitBytes,
+	}
 }

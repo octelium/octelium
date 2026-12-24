@@ -122,6 +122,7 @@ func Phases() []Phase {
 		{"IngressSnapshotContinuousEvents", testIngressSnapshotContinuousEvents},
 		{"IngressXDSBlackhole", testIngressXDSBlackhole},
 		{"IngressDataPlaneRollout", testIngressDataPlaneRollout},
+		{"IngressServiceRestart", testIngressServiceRestart},
 		{"GatewayResource", testGatewayResource},
 		{"GatewayConnection", testGatewayConnection},
 		{"GatewayReconnect", testGatewayReconnect},

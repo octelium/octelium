@@ -144,7 +144,7 @@ func TestGetClusterProtocols(t *testing.T) {
 				clstr, err := getCluster("service", http2, "service.octelium.svc", 8443, tls, "app.example.com")
 				require.Nil(t, err)
 				assert.Nil(t, clstr.ValidateAll())
-				assert.Equal(t, int64(15), clstr.ConnectTimeout.Seconds)
+				assert.Equal(t, int64(5), clstr.ConnectTimeout.Seconds)
 				assert.Equal(t, clusterv3.Cluster_ROUND_ROBIN, clstr.LbPolicy)
 				assert.Equal(t, uint32(256*1024), clstr.PerConnectionBufferLimitBytes.GetValue())
 				assert.Equal(t, "service", clstr.LoadAssignment.ClusterName)
@@ -337,7 +337,7 @@ func TestGetClustersCircuitBreakers(t *testing.T) {
 		assert.Equal(t, maxRequests, thresholds.MaxRequests.GetValue())
 		assert.Equal(t, maxRequests, thresholds.MaxPendingRequests.GetValue())
 		assert.Equal(t, maxRequests, thresholds.MaxConnections.GetValue())
-		assert.Equal(t, uint32(3), thresholds.MaxRetries.GetValue())
+		assert.Equal(t, maxRequests, thresholds.MaxRetries.GetValue())
 	}
 
 	{

@@ -19,7 +19,9 @@ package resources
 import (
 	"context"
 	"fmt"
+	"net/http"
 
+	accesslogv3 "github.com/envoyproxy/go-control-plane/envoy/config/accesslog/v3"
 	core "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	listenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
 	grpcweb "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/grpc_web/v3"
@@ -305,6 +307,8 @@ func getHttpConnManagerFilterMain(_ context.Context, r *GetListenersReq) (*liste
 				Value: http2ConnectionWindowSize,
 			},
 		},
+
+		LocalReplyConfig: getLocalReplyConfig(),
 	}
 
 	filter.UpgradeConfigs = []*envoyhcm.HttpConnectionManager_UpgradeConfig{
@@ -498,4 +502,29 @@ func getHttpFiltersMain() ([]*envoyhcm.HttpFilter, error) {
 	}
 
 	return filters, nil
+}
+
+func getLocalReplyConfig() *envoyhcm.LocalReplyConfig {
+	return &envoyhcm.LocalReplyConfig{
+		Mappers: []*envoyhcm.ResponseMapper{
+			{
+				Filter: &accesslogv3.AccessLogFilter{
+					FilterSpecifier: &accesslogv3.AccessLogFilter_StatusCodeFilter{
+						StatusCodeFilter: &accesslogv3.StatusCodeFilter{
+							Comparison: &accesslogv3.ComparisonFilter{
+								Op: accesslogv3.ComparisonFilter_EQ,
+								Value: &core.RuntimeUInt32{
+									DefaultValue: http.StatusInsufficientStorage,
+									RuntimeKey:   "octelium.retry_request_body_limit_status",
+								},
+							},
+						},
+					},
+				},
+				StatusCode: &wrapperspb.UInt32Value{
+					Value: http.StatusServiceUnavailable,
+				},
+			},
+		},
+	}
 }

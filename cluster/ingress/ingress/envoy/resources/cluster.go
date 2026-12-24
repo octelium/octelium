@@ -138,7 +138,7 @@ func getCluster(name string, isHTTP2 bool, host string, port int, isTLS bool, sn
 
 	cluster := &clusterv3.Cluster{
 		Name:           name,
-		ConnectTimeout: &durationpb.Duration{Seconds: 15},
+		ConnectTimeout: &durationpb.Duration{Seconds: 5},
 		LbPolicy:       clusterv3.Cluster_ROUND_ROBIN,
 		ClusterDiscoveryType: &clusterv3.Cluster_ClusterType{
 			ClusterType: &clusterv3.Cluster_CustomClusterType{
@@ -232,7 +232,7 @@ func getCircuitBreakerThresholds(priority core.RoutingPriority, maxRequests uint
 		MaxConnections:     &wrapperspb.UInt32Value{Value: maxRequests},
 		MaxPendingRequests: &wrapperspb.UInt32Value{Value: maxRequests},
 		MaxRequests:        &wrapperspb.UInt32Value{Value: maxRequests},
-		MaxRetries:         &wrapperspb.UInt32Value{Value: 3},
+		MaxRetries:         &wrapperspb.UInt32Value{Value: maxRequests},
 	}
 }
 
