@@ -20,10 +20,13 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/pem"
 	"errors"
 	"fmt"
+	"math/big"
 	"testing"
+	"time"
 
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
@@ -82,7 +85,7 @@ func TestController(t *testing.T) {
 	}
 
 	{
-		crt, err := utils_cert.GenerateCARoot()
+		crt, err := utils_cert.GenerateSelfSignedCert("example.com", []string{"example.com"}, time.Hour)
 		assert.Nil(t, err)
 
 		k8sSec := &k8scorev1.Secret{
@@ -111,7 +114,7 @@ func TestController(t *testing.T) {
 	}
 
 	{
-		crt, err := utils_cert.GenerateCARoot()
+		crt, err := utils_cert.GenerateSelfSignedCert("example.com", []string{"example.com"}, time.Hour)
 		assert.Nil(t, err)
 
 		ns := utilrand.GetRandomStringCanonical(8)
@@ -142,7 +145,7 @@ func TestController(t *testing.T) {
 
 	{
 
-		crt, err := utils_cert.GenerateCARoot()
+		crt, err := utils_cert.GenerateSelfSignedCert("example.com", []string{"example.com"}, time.Hour)
 		assert.Nil(t, err)
 
 		k8sSec := &k8scorev1.Secret{
@@ -168,7 +171,7 @@ func TestController(t *testing.T) {
 			assert.Equal(t, string(k8sSec.Data["tls.key"]), ucorev1.ToSecret(sec).GetValueStr())
 		}
 
-		crt, err = utils_cert.GenerateCARoot()
+		crt, err = utils_cert.GenerateSelfSignedCert("example.com", []string{"example.com"}, time.Hour)
 		assert.Nil(t, err)
 
 		k8sSec.Data = map[string][]byte{
@@ -250,7 +253,12 @@ func TestSetCertRouting(t *testing.T) {
 
 type fakeOcteliumC struct {
 	octeliumc.ClientInterface
-	coreC rcorev1.ResourceServiceClient
+	coreC       rcorev1.ResourceServiceClient
+	coreV1Utils octeliumc.CoreV1Utils
+}
+
+func (c *fakeOcteliumC) CoreV1Utils() octeliumc.CoreV1Utils {
+	return c.coreV1Utils
 }
 
 func (c *fakeOcteliumC) CoreC() rcorev1.ResourceServiceClient {
@@ -313,7 +321,7 @@ func (i *fakeInformer) AddEventHandler(handler cache.ResourceEventHandler) (cach
 
 func newTstCertificate(t *testing.T) *k8scorev1.Secret {
 	t.Helper()
-	crt, err := utils_cert.GenerateCARoot()
+	crt, err := utils_cert.GenerateSelfSignedCert("example.com", []string{"example.com"}, time.Hour)
 	assert.Nil(t, err)
 	return &k8scorev1.Secret{
 		ObjectMeta: k8smetav1.ObjectMeta{Name: "cert-cluster", Namespace: vutils.K8sNS, ResourceVersion: "1"},
@@ -591,7 +599,13 @@ func TestNamespaceCertificateChain(t *testing.T) {
 		{"PKCS8", false, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			leaf, err := utils_cert.GenerateCertificateTmp("service.custom.example.com", ca, tc.isRSA)
+			leaf, err := utils_cert.GenerateCertificate(&x509.Certificate{
+				SerialNumber: big.NewInt(int64(i + 1)),
+				Subject:      pkix.Name{CommonName: "service.custom.example.com"},
+				NotBefore:    time.Now().Add(-time.Minute),
+				NotAfter:     time.Now().Add(time.Hour),
+				KeyUsage:     x509.KeyUsageDigitalSignature,
+			}, ca.Certificate, ca.PrivateKey, tc.isRSA)
 			if !assert.Nil(t, err) {
 				return
 			}
@@ -620,5 +634,61 @@ func TestNamespaceCertificateChain(t *testing.T) {
 			assert.Nil(t, err)
 			assert.Len(t, pair.Certificate, 2)
 		})
+	}
+}
+
+type fakeCoreV1Utils struct {
+	octeliumc.CoreV1Utils
+	cc  *corev1.ClusterConfig
+	err error
+}
+
+func (c *fakeCoreV1Utils) GetClusterConfig(ctx context.Context) (*corev1.ClusterConfig, error) {
+	return c.cc, c.err
+}
+
+func TestUnsupportedCertificate(t *testing.T) {
+	ctx := context.Background()
+	crt, err := utils_cert.GenerateCARoot()
+	assert.Nil(t, err)
+	errTst := errors.New("could not get ClusterConfig")
+	frontProxyConfig := &corev1.ClusterConfig{
+		Status: &corev1.ClusterConfig_Status{
+			Installation: &corev1.ClusterConfig_Status_Installation{
+				Ingress: &corev1.ClusterConfig_Status_Installation_Ingress{
+					FrontProxy: &corev1.ClusterConfig_Status_Installation_Ingress_FrontProxy{Enable: true},
+				},
+			},
+		},
+	}
+	for _, name := range []string{"cert-cluster", "cert-ns-custom"} {
+		for _, tc := range []struct {
+			name  string
+			utils *fakeCoreV1Utils
+			err   string
+		}{
+			{"Ingress", &fakeCoreV1Utils{cc: &corev1.ClusterConfig{}}, "digital signature"},
+			{"FrontProxy", &fakeCoreV1Utils{cc: frontProxyConfig}, ""},
+			{"Error", &fakeCoreV1Utils{err: errTst}, errTst.Error()},
+		} {
+			t.Run(name+"/"+tc.name, func(t *testing.T) {
+				coreC := &fakeCoreC{}
+				secret := &k8scorev1.Secret{
+					ObjectMeta: k8smetav1.ObjectMeta{Name: name, Namespace: vutils.K8sNS},
+					Data: map[string][]byte{
+						"tls.crt": crt.MustGetCertPEM(),
+						"tls.key": crt.MustGetPrivateKeyPEM(),
+					},
+				}
+				err := setCert(ctx, &fakeOcteliumC{coreC: coreC, coreV1Utils: tc.utils}, secret)
+				if tc.err == "" {
+					assert.Nil(t, err, "%+v", err)
+					assert.Equal(t, 1, coreC.creates)
+				} else {
+					assert.ErrorContains(t, err, tc.err)
+					assert.Nil(t, coreC.secret)
+				}
+			})
+		}
 	}
 }

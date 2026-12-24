@@ -32,6 +32,7 @@ import (
 	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/octelium/octelium/pkg/grpcerr"
+	utils_cert "github.com/octelium/octelium/pkg/utils/cert"
 	"github.com/pkg/errors"
 
 	k8scorev1 "k8s.io/api/core/v1"
@@ -109,9 +110,31 @@ func setCert(ctx context.Context, octeliumC octeliumc.ClientInterface, secret *k
 	return nil
 }
 
+func validateCert(ctx context.Context, octeliumC octeliumc.ClientInterface, secret *k8scorev1.Secret) error {
+	if _, err := tls.X509KeyPair(secret.Data["tls.crt"], secret.Data["tls.key"]); err != nil {
+		return err
+	}
+
+	err := utils_cert.ValidateServerCertificate(secret.Data["tls.crt"], secret.Data["tls.key"])
+	if err == nil {
+		return nil
+	}
+
+	cc, ccErr := octeliumC.CoreV1Utils().GetClusterConfig(ctx)
+	if ccErr != nil {
+		return ccErr
+	}
+
+	if cc.GetStatus().GetInstallation().GetIngress().GetFrontProxy().GetEnable() {
+		return nil
+	}
+
+	return err
+}
+
 func doSetCert(ctx context.Context, octeliumC octeliumc.ClientInterface, secret *k8scorev1.Secret) error {
 
-	if _, err := tls.X509KeyPair(secret.Data["tls.crt"], secret.Data["tls.key"]); err != nil {
+	if err := validateCert(ctx, octeliumC, secret); err != nil {
 		return errors.Errorf("Could not load TLS certificate: %+v", err)
 	}
 
@@ -143,7 +166,7 @@ func doSetCert(ctx context.Context, octeliumC octeliumc.ClientInterface, secret 
 
 func doSetCertNS(ctx context.Context, octeliumC octeliumc.ClientInterface, secret *k8scorev1.Secret) error {
 
-	if _, err := tls.X509KeyPair(secret.Data["tls.crt"], secret.Data["tls.key"]); err != nil {
+	if err := validateCert(ctx, octeliumC, secret); err != nil {
 		return errors.Errorf("Could not load TLS certificate: %+v", err)
 	}
 
