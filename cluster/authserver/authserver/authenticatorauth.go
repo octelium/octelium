@@ -566,6 +566,9 @@ func (s *server) doRegisterAuthenticatorBegin(ctx context.Context,
 		ClusterConfig: cc,
 	})
 	if err != nil {
+		if errors.Is(err, authenticators.ErrAlreadyRegistered) {
+			return nil, errTPMAlreadyRegistered()
+		}
 		return nil, s.errInternalErr(err)
 	}
 
@@ -587,6 +590,11 @@ func (s *server) doRegisterAuthenticatorBegin(ctx context.Context,
 	}
 
 	return ret.Response, nil
+}
+
+func errTPMAlreadyRegistered() error {
+	return grpcutils.FailedPrecondition(
+		"This TPM is already registered with another Authenticator. Ask an administrator to delete that Authenticator first")
 }
 
 func (s *server) getAuthenticatorCtl(ctx context.Context,
@@ -796,6 +804,9 @@ func (s *server) doRegisterAuthenticatorFinish(ctx context.Context,
 		nullifyCurrAndUpdate()
 		if authenticators.IsErrInvalidAuth(err) {
 			return nil, s.errPermissionDenied("Invalid registration: %+v", err)
+		}
+		if errors.Is(err, authenticators.ErrAlreadyRegistered) {
+			return nil, errTPMAlreadyRegistered()
 		}
 		return nil, s.errInternalErr(err)
 	}

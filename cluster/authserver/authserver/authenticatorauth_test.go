@@ -377,10 +377,19 @@ func TestAuthenticatorRegistration(t *testing.T) {
 
 type registrationTestCoreClient struct {
 	rcorev1.ResourceServiceClient
+	listAuthenticatorErr   error
 	updateAuthenticatorErr error
 	updateSessionErr       error
 	preUpdateAuthenticator func(req *corev1.Authenticator)
 	updates                []string
+}
+
+func (c *registrationTestCoreClient) ListAuthenticator(ctx context.Context,
+	req *rmetav1.ListOptions, opts ...grpc.CallOption) (*corev1.AuthenticatorList, error) {
+	if c.listAuthenticatorErr != nil {
+		return nil, c.listAuthenticatorErr
+	}
+	return c.ResourceServiceClient.ListAuthenticator(ctx, req, opts...)
 }
 
 func (c *registrationTestCoreClient) UpdateAuthenticator(ctx context.Context,

@@ -36,6 +36,8 @@ import (
 	"github.com/pquerna/otp"
 	"github.com/pquerna/otp/totp"
 	"github.com/stretchr/testify/assert"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 type tstDeviceSession struct {
@@ -207,14 +209,17 @@ func tpmChallengeResponse(resp []byte) *authv1.ChallengeResponse {
 	}
 }
 
-func (d *tstVirtualTPM) register(t *testing.T, c *tstDeviceSession, authn *corev1.Authenticator) {
+func (d *tstVirtualTPM) beginRegistration(t *testing.T, c *tstDeviceSession,
+	authn *corev1.Authenticator) ([]byte, error) {
 	t.Helper()
 
 	resp, err := c.srv.doRegisterAuthenticatorBegin(c.ctx(), &authv1.RegisterAuthenticatorBeginRequest{
 		AuthenticatorRef: umetav1.GetObjectReference(authn),
 		PreChallenge:     d.pre,
 	})
-	assert.Nil(t, err, "%+v", err)
+	if err != nil {
+		return nil, err
+	}
 
 	secret, err := d.ak.ActivateCredential(d.tpm, attest.EncryptedCredential{
 		Credential: resp.ChallengeRequest.GetTpm().EncryptedCredential.Credential,
@@ -222,10 +227,24 @@ func (d *tstVirtualTPM) register(t *testing.T, c *tstDeviceSession, authn *corev
 	})
 	assert.Nil(t, err, "%+v", err)
 
-	_, err = c.srv.doRegisterAuthenticatorFinish(c.ctx(), &authv1.RegisterAuthenticatorFinishRequest{
+	return secret, nil
+}
+
+func (d *tstVirtualTPM) finishRegistration(c *tstDeviceSession, authn *corev1.Authenticator, secret []byte) error {
+	_, err := c.srv.doRegisterAuthenticatorFinish(c.ctx(), &authv1.RegisterAuthenticatorFinishRequest{
 		AuthenticatorRef:  umetav1.GetObjectReference(authn),
 		ChallengeResponse: tpmChallengeResponse(secret),
 	})
+	return err
+}
+
+func (d *tstVirtualTPM) register(t *testing.T, c *tstDeviceSession, authn *corev1.Authenticator) {
+	t.Helper()
+
+	secret, err := d.beginRegistration(t, c, authn)
+	assert.Nil(t, err, "%+v", err)
+
+	err = d.finishRegistration(c, authn, secret)
 	assert.Nil(t, err, "%+v", err)
 }
 
@@ -268,6 +287,181 @@ func (d *tstVirtualTPM) authenticate(t *testing.T, c *tstDeviceSession, authn *c
 	c.tkn = tkn
 
 	return nil
+}
+
+func TestTPMRegistration(t *testing.T) {
+
+	ctx := context.Background()
+
+	srv, _, adminSrv := newWebAuthnTestEnv(t)
+	baseC := srv.octeliumC
+	coreC := &registrationTestCoreClient{ResourceServiceClient: baseC.CoreC()}
+	srv.octeliumC = &passkeyTestClient{ClientInterface: baseC, coreC: coreC}
+
+	newClient := func(t *testing.T) *tstDeviceSession {
+		t.Helper()
+
+		c := newTstDeviceSession(t, srv, newTstHumanClient(t, srv, adminSrv), nil)
+		c.registerDevice(t, newTstDeviceInfo())
+
+		return c
+	}
+
+	newAuthenticator := func(t *testing.T, c *tstDeviceSession) *corev1.Authenticator {
+		t.Helper()
+
+		authn, err := srv.doCreateAuthenticator(c.ctx(), &authv1.CreateAuthenticatorRequest{
+			Type: authv1.Authenticator_Status_TPM,
+		})
+		assert.Nil(t, err, "%+v", err)
+
+		return srv.mustGetAuthenticator(t, &corev1.Authenticator{Metadata: authn.Metadata})
+	}
+
+	checkRegistered := func(t *testing.T, c *tstDeviceSession, authn *corev1.Authenticator) {
+		t.Helper()
+
+		authn = srv.mustGetAuthenticator(t, authn)
+		assert.True(t, authn.Status.IsRegistered)
+		assert.Nil(t, authn.Status.AuthenticationAttempt)
+		assert.Equal(t, c.session(t).Status.DeviceRef.GetUid(), authn.Status.DeviceRef.GetUid())
+	}
+
+	checkAlreadyRegistered := func(t *testing.T, err error) {
+		t.Helper()
+
+		assert.True(t, grpcerr.IsFailedPrecondition(err), "%+v", err)
+		assert.Contains(t, status.Convert(err).Message(), "This TPM is already registered")
+	}
+
+	t.Run("RepeatedBegin", func(t *testing.T) {
+		vTPM := newTstVirtualTPM(t)
+		c := newClient(t)
+		authn := newAuthenticator(t, c)
+
+		_, err := vTPM.beginRegistration(t, c, authn)
+		assert.Nil(t, err, "%+v", err)
+
+		vTPM.register(t, c, authn)
+		checkRegistered(t, c, authn)
+	})
+
+	t.Run("InterruptedRegistration", func(t *testing.T) {
+		vTPM := newTstVirtualTPM(t)
+		c := newClient(t)
+
+		interrupted := newAuthenticator(t, c)
+		_, err := vTPM.beginRegistration(t, c, interrupted)
+		assert.Nil(t, err, "%+v", err)
+
+		authn := newAuthenticator(t, c)
+		vTPM.register(t, c, authn)
+		checkRegistered(t, c, authn)
+		assert.False(t, srv.mustGetAuthenticator(t, interrupted).Status.IsRegistered)
+	})
+
+	t.Run("InterruptedRegistrationOfAnotherUser", func(t *testing.T) {
+		vTPM := newTstVirtualTPM(t)
+
+		other := newClient(t)
+		_, err := vTPM.beginRegistration(t, other, newAuthenticator(t, other))
+		assert.Nil(t, err, "%+v", err)
+
+		c := newClient(t)
+		authn := newAuthenticator(t, c)
+		vTPM.register(t, c, authn)
+		checkRegistered(t, c, authn)
+	})
+
+	t.Run("AlreadyRegistered", func(t *testing.T) {
+		vTPM := newTstVirtualTPM(t)
+		c := newClient(t)
+		authn := newAuthenticator(t, c)
+		vTPM.register(t, c, authn)
+
+		for _, state := range []corev1.Authenticator_Spec_State{
+			corev1.Authenticator_Spec_ACTIVE,
+			corev1.Authenticator_Spec_PENDING,
+			corev1.Authenticator_Spec_REJECTED,
+		} {
+			cur := srv.mustGetAuthenticator(t, authn)
+			cur.Spec.State = state
+			_, err := srv.octeliumC.CoreC().UpdateAuthenticator(ctx, cur)
+			assert.Nil(t, err, "%+v", err)
+
+			for _, itm := range []*tstDeviceSession{c, newClient(t)} {
+				second := newAuthenticator(t, itm)
+				_, err := vTPM.beginRegistration(t, itm, second)
+				checkAlreadyRegistered(t, err)
+				assert.Nil(t, srv.mustGetAuthenticator(t, second).Status.Info)
+			}
+		}
+
+		_, err := srv.octeliumC.CoreC().DeleteAuthenticator(ctx, &rmetav1.DeleteOptions{Uid: authn.Metadata.Uid})
+		assert.Nil(t, err, "%+v", err)
+
+		next := newClient(t)
+		nextAuthn := newAuthenticator(t, next)
+		vTPM.register(t, next, nextAuthn)
+		checkRegistered(t, next, nextAuthn)
+	})
+
+	t.Run("RegisteredDuringRegistration", func(t *testing.T) {
+		vTPM := newTstVirtualTPM(t)
+
+		c := newClient(t)
+		authn := newAuthenticator(t, c)
+		secret, err := vTPM.beginRegistration(t, c, authn)
+		assert.Nil(t, err, "%+v", err)
+
+		wrong := newAuthenticator(t, c)
+		_, err = vTPM.beginRegistration(t, c, wrong)
+		assert.Nil(t, err, "%+v", err)
+
+		other := newClient(t)
+		otherAuthn := newAuthenticator(t, other)
+		vTPM.register(t, other, otherAuthn)
+
+		checkAlreadyRegistered(t, vTPM.finishRegistration(c, authn, secret))
+
+		err = vTPM.finishRegistration(c, wrong, utilrand.GetRandomBytesMust(32))
+		assert.True(t, grpcerr.IsPermissionDenied(err), "%+v", err)
+
+		for _, itm := range []*corev1.Authenticator{authn, wrong} {
+			cur := srv.mustGetAuthenticator(t, itm)
+			assert.False(t, cur.Status.IsRegistered)
+			assert.Nil(t, cur.Status.DeviceRef)
+			assert.Nil(t, cur.Status.AuthenticationAttempt)
+		}
+
+		err = vTPM.finishRegistration(c, authn, secret)
+		assert.True(t, grpcerr.IsPermissionDenied(err), "%+v", err)
+
+		checkRegistered(t, other, otherAuthn)
+	})
+
+	t.Run("ListAuthenticatorError", func(t *testing.T) {
+		vTPM := newTstVirtualTPM(t)
+		c := newClient(t)
+		authn := newAuthenticator(t, c)
+
+		coreC.listAuthenticatorErr = status.Error(codes.Internal, "internal")
+		_, err := vTPM.beginRegistration(t, c, authn)
+		assert.True(t, grpcerr.IsInternal(err), "%+v", err)
+
+		coreC.listAuthenticatorErr = nil
+		secret, err := vTPM.beginRegistration(t, c, authn)
+		assert.Nil(t, err, "%+v", err)
+
+		coreC.listAuthenticatorErr = status.Error(codes.Internal, "internal")
+		err = vTPM.finishRegistration(c, authn, secret)
+		coreC.listAuthenticatorErr = nil
+		assert.True(t, grpcerr.IsInternal(err), "%+v", err)
+		assert.False(t, srv.mustGetAuthenticator(t, authn).Status.IsRegistered)
+
+		vTPM.register(t, c, authn)
+		checkRegistered(t, c, authn)
+	})
 }
 
 func TestDeviceAuthenticatorProof(t *testing.T) {

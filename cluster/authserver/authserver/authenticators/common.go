@@ -90,6 +90,8 @@ type Factor interface {
 
 // var ErrInvalidAuth = errors.New("Invalid Authentication")
 
+var ErrAlreadyRegistered = errors.New("Already registered with another Authenticator")
+
 func ErrInvalidAuthMsg(msg string) error {
 	return &errInvalidAuth{
 		err: errors.New(msg),

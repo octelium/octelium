@@ -159,6 +159,7 @@ func TestTPM(t *testing.T) {
 
 		assert.Nil(t, err)
 
+		authn.Status.IsRegistered = true
 		_, err = fctr.octeliumC.CoreC().UpdateAuthenticator(ctx, authn)
 		assert.Nil(t, err)
 	}
@@ -203,7 +204,7 @@ func TestTPM(t *testing.T) {
 				},
 			},
 		})
-		assert.NotNil(t, err)
+		assert.ErrorIs(t, err, authenticators.ErrAlreadyRegistered)
 	}
 
 }

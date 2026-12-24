@@ -202,20 +202,8 @@ func (c *TPMFactor) BeginRegistration(ctx context.Context, req *authenticators.B
 
 		}
 
-		{
-			authnList, err := c.octeliumC.CoreC().ListAuthenticator(ctx, &rmetav1.ListOptions{
-				Filters: []*rmetav1.ListOptions_Filter{
-					urscsrv.FilterFieldEQValStr("status.info.tpm.ekPublicKey",
-						base64.StdEncoding.EncodeToString(ekBytes)),
-				},
-			})
-			if err != nil {
-				return nil, err
-			}
-
-			if len(authnList.Items) > 0 {
-				return nil, errors.Errorf("This ekPublicKey already exists")
-			}
+		if err := c.checkNotRegistered(ctx, ekBytes); err != nil {
+			return nil, err
 		}
 
 		authn.Status.Info = &corev1.Authenticator_Status_Info{
@@ -302,5 +290,28 @@ func (c *TPMFactor) FinishRegistration(ctx context.Context,
 		return nil, authenticators.ErrInvalidAuthMsg("Invalid response")
 	}
 
+	if err := c.checkNotRegistered(ctx, authn.Status.Info.GetTpm().EkPublicKey); err != nil {
+		return nil, err
+	}
+
 	return &authenticators.FinishRegistrationResp{}, nil
+}
+
+func (c *TPMFactor) checkNotRegistered(ctx context.Context, ekPublicKey []byte) error {
+	authnList, err := c.octeliumC.CoreC().ListAuthenticator(ctx, &rmetav1.ListOptions{
+		Filters: []*rmetav1.ListOptions_Filter{
+			urscsrv.FilterFieldEQValStr("status.info.tpm.ekPublicKey",
+				base64.StdEncoding.EncodeToString(ekPublicKey)),
+			urscsrv.FilterFieldBooleanTrue("status.isRegistered"),
+		},
+	})
+	if err != nil {
+		return err
+	}
+
+	if len(authnList.Items) > 0 {
+		return authenticators.ErrAlreadyRegistered
+	}
+
+	return nil
 }
