@@ -79,6 +79,15 @@ func (s *Server) setSnapshot(ctx context.Context, rscMap map[resource.Type][]typ
 	return nil
 }
 
+func (s *Server) getVersion(node, typ string) string {
+	snap, err := s.snapshotCache.GetSnapshot(node)
+	if err != nil {
+		return ""
+	}
+
+	return snap.GetVersion(typ)
+}
+
 func getResourcesHash(items map[string]types.ResourceWithTTL) (string, error) {
 	h := sha256.New()
 

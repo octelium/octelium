@@ -21,11 +21,13 @@ import (
 	"math/rand/v2"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	core "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	"go.uber.org/zap"
 
+	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/spiffec"
@@ -91,6 +93,11 @@ type Server struct {
 	triggerCh chan struct{}
 
 	versions map[resource.Type]resourceVersion
+
+	certs map[string]*corev1.Secret
+
+	metrics        *metrics
+	lastSnapshotAt atomic.Pointer[time.Time]
 }
 
 type Opts struct {
@@ -110,6 +117,17 @@ func NewServer(ctx context.Context, domain string, octeliumC octeliumc.ClientInt
 		triggerCh:     make(chan struct{}, 1),
 	}
 
+	var err error
+	server.metrics, err = newMetrics(server)
+	if err != nil {
+		return nil, err
+	}
+
+	callback, err := xdscb.NewCallback(server.getVersion)
+	if err != nil {
+		return nil, err
+	}
+
 	cred, err := spiffec.GetGRPCServerCred(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -123,7 +141,7 @@ func NewServer(ctx context.Context, domain string, octeliumC octeliumc.ClientInt
 
 	server.snapshotCache = cache.NewSnapshotCache(false, hasher{}, logger{})
 
-	server.xdsServer = xds.NewServer(context.Background(), server.snapshotCache, xdscb.NewCallback())
+	server.xdsServer = xds.NewServer(context.Background(), server.snapshotCache, callback)
 
 	var grpcOptions []grpc.ServerOption
 	grpcOptions = append(grpcOptions, cred, grpc.MaxConcurrentStreams(1000000))
@@ -257,6 +275,18 @@ func (s *Server) doSnapshot(ctx context.Context) error {
 	s.Lock()
 	defer s.Unlock()
 
+	startedAt := time.Now()
+
+	err := s.runSnapshot(ctx)
+	if err == nil {
+		s.lastSnapshotAt.Store(&startedAt)
+	}
+	s.metrics.atSnapshotEnd(startedAt, err)
+
+	return err
+}
+
+func (s *Server) runSnapshot(ctx context.Context) error {
 	zap.L().Debug("Starting a new Envoy snapshot")
 
 	rgn, err := s.octeliumC.CoreC().GetRegion(ctx, &rmetav1.GetOptions{
@@ -294,7 +324,7 @@ func (s *Server) doSnapshot(ctx context.Context) error {
 		Domain:        s.domain,
 		ClusterConfig: cc,
 		ServiceList:   svcList.Items,
-		CertList:      crtList.Items,
+		CertList:      s.getCerts(crtList.Items),
 		HasFrontProxy: s.hasFrontProxy,
 	}
 

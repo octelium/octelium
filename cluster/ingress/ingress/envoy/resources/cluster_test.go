@@ -19,17 +19,21 @@ package resources
 import (
 	"context"
 	"fmt"
+	"slices"
 	"testing"
 
 	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
 	core "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
+	dnscommonv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/clusters/common/dns/v3"
 	dnsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/clusters/dns/v3"
 	tlsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
 	upstream_http_v3 "github.com/envoyproxy/go-control-plane/envoy/extensions/upstreams/http/v3"
+	"github.com/envoyproxy/go-control-plane/pkg/cache/types"
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/admin"
+	"github.com/octelium/octelium/cluster/common/k8sutils"
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/stretchr/testify/assert"
@@ -191,7 +195,7 @@ func TestGetClusterDNS(t *testing.T) {
 			require.Nil(t, clstr.GetClusterType().TypedConfig.UnmarshalTo(&cfg))
 			assert.Nil(t, cfg.ValidateAll())
 			assert.False(t, cfg.AllAddressesInSingleEndpoint)
-			assert.Zero(t, cfg.DnsLookupFamily)
+			assert.Equal(t, dnscommonv3.DnsLookupFamily_V4_PREFERRED, cfg.DnsLookupFamily)
 			assert.Nil(t, clstr.DnsRefreshRate)
 			assert.Nil(t, clstr.CleanupInterval)
 			if dev {
@@ -200,6 +204,42 @@ func TestGetClusterDNS(t *testing.T) {
 				assert.Nil(t, cfg.DnsRefreshRate)
 			}
 		})
+	}
+}
+
+func TestGetDNSLookupFamily(t *testing.T) {
+	for _, tc := range []struct {
+		host string
+		want dnscommonv3.DnsLookupFamily
+	}{
+		{"", dnscommonv3.DnsLookupFamily_V4_PREFERRED},
+		{"10.96.0.1", dnscommonv3.DnsLookupFamily_V4_PREFERRED},
+		{"kubernetes.default.svc", dnscommonv3.DnsLookupFamily_V4_PREFERRED},
+		{"fd00:10:96::1", dnscommonv3.DnsLookupFamily_AUTO},
+	} {
+		t.Run(tc.host, func(t *testing.T) {
+			t.Setenv("KUBERNETES_SERVICE_HOST", tc.host)
+			assert.Equal(t, tc.want, getDNSLookupFamily())
+		})
+	}
+}
+
+func TestGetClustersHostname(t *testing.T) {
+	svcs := []*corev1.Service{
+		newIngressService("app", "default"),
+		newAPIServerService("default.octelium-api", "/octelium.api.main.core"),
+	}
+	clusters, err := GetClusters("example.com", svcs)
+	require.Nil(t, err)
+	for _, svc := range svcs {
+		idx := slices.IndexFunc(clusters, func(item types.Resource) bool {
+			return item.(*clusterv3.Cluster).Name == getClusterNameFromService(svc)
+		})
+		require.NotEqual(t, -1, idx)
+		endpoint := clusters[idx].(*clusterv3.Cluster).LoadAssignment.Endpoints[0].LbEndpoints[0].GetEndpoint()
+		assert.Equal(t, k8sutils.GetSvcHostname(svc), endpoint.Address.GetSocketAddress().Address)
+		assert.NotContains(t, endpoint.Address.GetSocketAddress().Address, ".")
+		assert.Equal(t, k8sutils.GetSvcFQDN(svc), endpoint.Hostname)
 	}
 }
 

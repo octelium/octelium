@@ -99,13 +99,18 @@ func (b *tstBackend) getCount() int {
 	return b.count
 }
 
-func newTstServer(b *tstBackend) *Server {
-	return &Server{
+func newTstServer(t *testing.T, b *tstBackend) *Server {
+	t.Helper()
+	ret := &Server{
 		domain:        "example.com",
 		octeliumC:     b,
 		triggerCh:     make(chan struct{}, 1),
 		snapshotCache: cache.NewSnapshotCache(false, hasher{}, logger{}),
 	}
+	var err error
+	ret.metrics, err = newMetrics(ret)
+	require.Nil(t, err)
+	return ret
 }
 
 func (s *Server) getTstClusters(t *testing.T) (string, []string) {
@@ -123,7 +128,7 @@ func TestResync(t *testing.T) {
 	t.Setenv("OCTELIUM_REGION_NAME", "region")
 	synctest.Test(t, func(t *testing.T) {
 		b := &tstBackend{}
-		s := newTstServer(b)
+		s := newTstServer(t, b)
 		require.Nil(t, s.doSnapshot(t.Context()))
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
@@ -192,7 +197,7 @@ func newTstCluster(name string, timeout int64) *clusterv3.Cluster {
 
 func TestSetSnapshotFailure(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		s := newTstServer(nil)
+		s := newTstServer(t, nil)
 		set := func(timeout time.Duration, name string) error {
 			ctx, cancel := context.WithTimeout(t.Context(), timeout)
 			defer cancel()

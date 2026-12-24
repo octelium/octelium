@@ -768,6 +768,19 @@ func testIngressOpenConnections(t *testing.T, h *harness.H) {
 		check(t)
 	})
 
+	t.Run("CertificateInvalid", func(t *testing.T) {
+		if h.State.CertPath == "" || h.State.KeyPath == "" {
+			t.Skip("The Cluster certificate is not available on this host")
+		}
+		other, err := utils_cert.GenerateSelfSignedCert("invalid.invalid", []string{"invalid.invalid"}, time.Hour)
+		require.Nil(t, err)
+		certPath := filepath.Join(t.TempDir(), "cert.pem")
+		require.Nil(t, os.WriteFile(certPath, other.MustGetCertPEM(), 0600))
+		assert.NotNil(t, h.Run(t.Context(), fmt.Sprintf("octops cert %s --key %s --cert %s --kubeconfig %s",
+			h.Domain, h.State.KeyPath, certPath, h.State.KubeconfigPath)))
+		check(t)
+	})
+
 	for name, c := range connections {
 		assert.Equal(t, int64(1), c.dials.Load(), "the %s client opened another connection", name)
 	}

@@ -18,6 +18,8 @@ package resources
 
 import (
 	"fmt"
+	"net/netip"
+	"os"
 	"slices"
 
 	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
@@ -28,6 +30,7 @@ import (
 	"github.com/octelium/octelium/pkg/utils/ldflags"
 
 	endpoint "github.com/envoyproxy/go-control-plane/envoy/config/endpoint/v3"
+	dnscommonv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/clusters/common/dns/v3"
 	dnsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/clusters/dns/v3"
 	tlsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
 	upstream_http_v3 "github.com/envoyproxy/go-control-plane/envoy/extensions/upstreams/http/v3"
@@ -83,10 +86,12 @@ func GetClusters(domain string, svcList []*corev1.Service) ([]types.Resource, er
 
 		isHTTP2 := ucorev1.ToService(svc).IsListenerHTTP2()
 		clstr, err := getCluster(getClusterNameFromService(svc),
-			isHTTP2, k8sutils.GetSvcFQDN(svc), int(port), isTLS, getSvcFQDNs(svc, domain)[0])
+			isHTTP2, k8sutils.GetSvcHostname(svc), int(port), isTLS, getSvcFQDNs(svc, domain)[0])
 		if err != nil {
 			return nil, err
 		}
+
+		clstr.LoadAssignment.Endpoints[0].LbEndpoints[0].GetEndpoint().Hostname = k8sutils.GetSvcFQDN(svc)
 
 		if isAPIServer(svc) {
 			clstr.CircuitBreakers.Thresholds = append(clstr.CircuitBreakers.Thresholds,
@@ -118,7 +123,9 @@ func GetClusters(domain string, svcList []*corev1.Service) ([]types.Resource, er
 
 func getCluster(name string, isHTTP2 bool, host string, port int, isTLS bool, sni string) (*clusterv3.Cluster, error) {
 
-	dnsConfig := &dnsv3.DnsCluster{}
+	dnsConfig := &dnsv3.DnsCluster{
+		DnsLookupFamily: getDNSLookupFamily(),
+	}
 	if ldflags.IsDev() {
 		dnsConfig.DnsRefreshRate = &durationpb.Duration{Seconds: 10}
 	}
@@ -162,6 +169,14 @@ func getCluster(name string, isHTTP2 bool, host string, port int, isTLS bool, sn
 	}
 
 	return cluster, nil
+}
+
+func getDNSLookupFamily() dnscommonv3.DnsLookupFamily {
+	if addr, err := netip.ParseAddr(os.Getenv("KUBERNETES_SERVICE_HOST")); err == nil && addr.Is6() {
+		return dnscommonv3.DnsLookupFamily_AUTO
+	}
+
+	return dnscommonv3.DnsLookupFamily_V4_PREFERRED
 }
 
 func getHTTP2ProtocolOptions(keepalive *core.KeepaliveSettings) (map[string]*anypb.Any, error) {
