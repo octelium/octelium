@@ -22,12 +22,16 @@ import (
 	"compress/gzip"
 	"context"
 	"crypto/tls"
+	"crypto/x509"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -42,6 +46,7 @@ import (
 	"github.com/octelium/octelium/cluster/e2e/harness"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/octelium/octelium/pkg/common/pbutils"
+	utils_cert "github.com/octelium/octelium/pkg/utils/cert"
 	"github.com/octelium/octelium/pkg/utils/utilrand"
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
@@ -355,6 +360,11 @@ func testIngressXDSTLS(t *testing.T, h *harness.H) {
 
 func getIngressEnvoySSLStats(t *testing.T, h *harness.H, cluster string) map[string]int {
 	t.Helper()
+	return getIngressEnvoyStats(t, h, fmt.Sprintf("cluster.%s.ssl.", cluster))
+}
+
+func getIngressEnvoyStats(t *testing.T, h *harness.H, prefix string) map[string]int {
+	t.Helper()
 	pods, err := h.ComponentPods(t.Context(), "ingress-dataplane")
 	require.Nil(t, err)
 	ret := make(map[string]int)
@@ -364,7 +374,7 @@ func getIngressEnvoySSLStats(t *testing.T, h *harness.H, cluster string) map[str
 			vutils.K8sNS, pod.Name, port))
 		h.Eventually(t, fmt.Sprintf("the Envoy stats of %s", pod.Name), harness.DecisionBudget,
 			func(ctx context.Context) error {
-				podStats, err := getEnvoyClusterSSLStats(ctx, h, port, cluster)
+				podStats, err := getEnvoyStats(ctx, h, port, prefix)
 				if err != nil {
 					return err
 				}
@@ -374,12 +384,11 @@ func getIngressEnvoySSLStats(t *testing.T, h *harness.H, cluster string) map[str
 				return nil
 			})
 	}
-	zap.L().Info("Envoy cluster TLS stats", zap.String("cluster", cluster), zap.Any("stats", ret))
+	zap.L().Info("Envoy stats", zap.String("prefix", prefix), zap.Any("stats", ret))
 	return ret
 }
 
-func getEnvoyClusterSSLStats(ctx context.Context, h *harness.H, port int, cluster string) (map[string]int, error) {
-	prefix := fmt.Sprintf("cluster.%s.ssl.", cluster)
+func getEnvoyStats(ctx context.Context, h *harness.H, port int, prefix string) (map[string]int, error) {
 	res, err := h.HTTPNoRetry().R().SetContext(ctx).
 		SetQueryParam("filter", "^"+regexp.QuoteMeta(prefix)).
 		Get(fmt.Sprintf("http://127.0.0.1:%d/stats", port))
@@ -553,6 +562,214 @@ func testIngressCertificateRotation(t *testing.T, h *harness.H) {
 			}
 			return nil
 		})
+}
+
+func testIngressOpenConnections(t *testing.T, h *harness.H) {
+	h.Require(t, capHostPortIngress)
+	v := newVigilCtx(t, h)
+	v.svc.Spec.IsAnonymous = true
+	v.svc = h.UpdateService(t, v.svc)
+	v.upstream.SetServeFn(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/stream" {
+			io.WriteString(w, "ok")
+			return
+		}
+		w.Header().Set("Content-Type", "text/event-stream")
+		ticker := time.NewTicker(200 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			if _, err := io.WriteString(w, "data: event\n\n"); err != nil {
+				return
+			}
+			w.(http.Flusher).Flush()
+			select {
+			case <-r.Context().Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	})
+	address := h.ServiceURL(v.svc)
+	h.WaitStatus(t, h.HTTPNoRetry(), address, http.StatusOK)
+	svc := h.CreateService(t, &corev1.Service{
+		Spec: &corev1.Service_Spec{
+			Mode: corev1.Service_Spec_HTTP,
+			Config: &corev1.Service_Spec_Config{
+				Upstream: &corev1.Service_Spec_Config_Upstream{
+					Type: &corev1.Service_Spec_Config_Upstream_Url{Url: "http://example.invalid"},
+				},
+			},
+		},
+	})
+	h.MustWaitService(t, svc.Metadata.Name)
+	roots, err := h.TLSRoots()
+	require.Nil(t, err)
+
+	type openConnection struct {
+		client *http.Client
+		dials  atomic.Int64
+		events atomic.Int64
+		err    atomic.Pointer[error]
+	}
+	connections := make(map[string]*openConnection)
+	for name, protos := range map[string][]string{"HTTP1": {"http/1.1"}, "HTTP2": {"h2"}} {
+		c := &openConnection{}
+		protocols := &http.Protocols{}
+		protocols.SetHTTP1(name == "HTTP1")
+		protocols.SetHTTP2(name == "HTTP2")
+		transport := &http.Transport{
+			Protocols:       protocols,
+			TLSClientConfig: &tls.Config{RootCAs: roots, NextProtos: protos},
+			DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+				c.dials.Add(1)
+				dialer := net.Dialer{Timeout: 5 * time.Second}
+				return dialer.DialContext(ctx, network, h.IngressAddr())
+			},
+		}
+		t.Cleanup(transport.CloseIdleConnections)
+		c.client = &http.Client{Transport: transport}
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, address+"/stream", nil)
+		require.Nil(t, err)
+		res, err := c.client.Do(req)
+		require.Nil(t, err)
+		t.Cleanup(func() { res.Body.Close() })
+		require.Equal(t, http.StatusOK, res.StatusCode)
+		go func() {
+			scanner := bufio.NewScanner(res.Body)
+			for scanner.Scan() {
+				if scanner.Text() != "" {
+					c.events.Add(1)
+				}
+			}
+			err := scanner.Err()
+			if err == nil {
+				err = io.EOF
+			}
+			c.err.Store(&err)
+		}()
+		connections[name] = c
+	}
+
+	listenerUpdates := func() map[string]int {
+		stats := getIngressEnvoyStats(t, h, "listener_manager.")
+		ret := make(map[string]int)
+		for _, name := range []string{"listener_modified", "listener_in_place_updated", "lds.update_rejected"} {
+			require.Contains(t, stats, name)
+			ret[name] = stats[name]
+		}
+		return ret
+	}
+	updates := listenerUpdates()
+	check := func(t *testing.T) {
+		t.Helper()
+		before := make(map[string]int64)
+		for name, c := range connections {
+			before[name] = c.events.Load()
+		}
+		h.Eventually(t, "every open stream to keep receiving events", harness.DecisionBudget,
+			func(ctx context.Context) error {
+				for name, c := range connections {
+					if err := c.err.Load(); err != nil {
+						return errors.Errorf("the %s stream was closed: %+v", name, *err)
+					}
+					if c.events.Load() < before[name]+2 {
+						return errors.Errorf("the %s stream has not received new events", name)
+					}
+				}
+				return nil
+			})
+		assert.Equal(t, updates, listenerUpdates(),
+			"Envoy updated its listener, so it drains and then cuts every open connection")
+	}
+	waitRoute := func(t *testing.T, want int) {
+		t.Helper()
+		c := connections["HTTP2"]
+		h.Eventually(t, fmt.Sprintf("the open HTTP/2 connection to get %d for the Service", want), propagationBudget,
+			func(ctx context.Context) error {
+				req, err := http.NewRequestWithContext(ctx, http.MethodGet, address, nil)
+				if err != nil {
+					return err
+				}
+				req.Host = vutils.GetServicePublicFQDN(svc, h.Domain)
+				res, err := c.client.Do(req)
+				if err != nil {
+					return err
+				}
+				defer res.Body.Close()
+				io.Copy(io.Discard, res.Body)
+				if res.StatusCode != want {
+					return errUnexpectedStatus(res.StatusCode, want)
+				}
+				return nil
+			})
+		assert.Equal(t, int64(1), c.dials.Load(), "the requests did not reuse the open HTTP/2 connection")
+	}
+
+	waitRoute(t, http.StatusNotFound)
+	for _, public := range []bool{true, false} {
+		t.Run(fmt.Sprintf("Public/%t", public), func(t *testing.T) {
+			svc.Spec.IsPublic = public
+			svc = h.UpdateService(t, svc)
+			if public {
+				waitRoute(t, http.StatusUnauthorized)
+			} else {
+				waitRoute(t, http.StatusNotFound)
+			}
+			check(t)
+		})
+	}
+
+	t.Run("CertificateRenewed", func(t *testing.T) {
+		if h.State.CertPath == "" || h.State.KeyPath == "" {
+			t.Skip("The Cluster certificate is not available on this host")
+		}
+		original, err := os.ReadFile(h.State.CertPath)
+		require.Nil(t, err)
+		extra, err := utils_cert.GenerateSelfSignedCert("renewed.invalid", []string{"renewed.invalid"}, time.Hour)
+		require.Nil(t, err)
+		extraPEM, err := extra.GetCertPEM()
+		require.Nil(t, err)
+		certPath := filepath.Join(t.TempDir(), "cert.pem")
+		require.Nil(t, os.WriteFile(certPath, []byte(strings.TrimSpace(string(original))+"\n"+extraPEM), 0600))
+		installCmd := func(path string) string {
+			return fmt.Sprintf("octops cert %s --key %s --cert %s --kubeconfig %s",
+				h.Domain, h.State.KeyPath, path, h.State.KubeconfigPath)
+		}
+		waitChain := func(want bool) {
+			h.Eventually(t, "new connections to get the installed certificate chain", propagationBudget,
+				func(ctx context.Context) error {
+					dialer := &tls.Dialer{Config: &tls.Config{RootCAs: roots, ServerName: vutils.GetServicePublicFQDN(v.svc, h.Domain)}}
+					conn, err := dialer.DialContext(ctx, "tcp", h.IngressAddr())
+					if err != nil {
+						return err
+					}
+					defer conn.Close()
+					got := slices.ContainsFunc(conn.(*tls.Conn).ConnectionState().PeerCertificates,
+						func(crt *x509.Certificate) bool { return crt.Equal(extra.Certificate) })
+					if got != want {
+						return errors.Errorf("the renewed certificate chain is served: %t, want %t", got, want)
+					}
+					return nil
+				})
+		}
+		t.Cleanup(func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			defer cancel()
+			if err := h.Run(ctx, installCmd(h.State.CertPath)); err != nil {
+				t.Errorf("Could not restore the Cluster certificate: %+v", err)
+			}
+		})
+		h.MustRun(t, installCmd(certPath))
+		waitChain(true)
+		check(t)
+		h.MustRun(t, installCmd(h.State.CertPath))
+		waitChain(false)
+		check(t)
+	})
+
+	for name, c := range connections {
+		assert.Equal(t, int64(1), c.dials.Load(), "the %s client opened another connection", name)
+	}
 }
 
 func testIngressSnapshotRetry(t *testing.T, h *harness.H) {

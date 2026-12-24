@@ -27,6 +27,7 @@ import (
 	corsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/cors/v3"
 	envoy_type_matcher "github.com/envoyproxy/go-control-plane/envoy/type/matcher/v3"
 	matcherv3 "github.com/envoyproxy/go-control-plane/envoy/type/matcher/v3"
+	types "github.com/envoyproxy/go-control-plane/pkg/cache/types"
 	"github.com/envoyproxy/go-control-plane/pkg/wellknown"
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/cluster/common/browserorigin"
@@ -38,9 +39,22 @@ import (
 	"google.golang.org/protobuf/types/known/wrapperspb"
 )
 
+const routeConfigNameMain = "main-route-config"
+
+func GetRoutes(ctx context.Context, r *GetListenersReq) ([]types.Resource, error) {
+	routeConfig, err := getRouteConfigMain(ctx, r)
+	if err != nil {
+		return nil, err
+	}
+
+	return []types.Resource{routeConfig}, nil
+}
+
 func getRouteConfigMain(ctx context.Context, r *GetListenersReq) (*routev3.RouteConfiguration, error) {
 
-	routeConfig := &routev3.RouteConfiguration{}
+	routeConfig := &routev3.RouteConfiguration{
+		Name: routeConfigNameMain,
+	}
 
 	{
 		vh, err := getVirtualHostAPI(ctx, r)

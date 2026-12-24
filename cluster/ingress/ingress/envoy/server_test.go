@@ -28,10 +28,14 @@ import (
 	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
 	core "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	listenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
+	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	envoyhcm "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
+	tlsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
 	clusterservice "github.com/envoyproxy/go-control-plane/envoy/service/cluster/v3"
 	discovery "github.com/envoyproxy/go-control-plane/envoy/service/discovery/v3"
 	listenerservice "github.com/envoyproxy/go-control-plane/envoy/service/listener/v3"
+	routeservice "github.com/envoyproxy/go-control-plane/envoy/service/route/v3"
+	secretservice "github.com/envoyproxy/go-control-plane/envoy/service/secret/v3"
 	"github.com/envoyproxy/go-control-plane/pkg/resource/v3"
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
@@ -44,6 +48,8 @@ import (
 	certcontroller "github.com/octelium/octelium/cluster/ingress/ingress/controllers/certificates"
 	svccontroller "github.com/octelium/octelium/cluster/ingress/ingress/controllers/services"
 	"github.com/octelium/octelium/cluster/ingress/ingress/envoy"
+	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
+	utils_cert "github.com/octelium/octelium/pkg/utils/cert"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
@@ -154,8 +160,23 @@ func getIngress(ctx context.Context, conn *grpc.ClientConn, typ string) (*discov
 		resp, err = clusterservice.NewClusterDiscoveryServiceClient(conn).FetchClusters(ctx, req)
 	case resource.ListenerType:
 		resp, err = listenerservice.NewListenerDiscoveryServiceClient(conn).FetchListeners(ctx, req)
+	case resource.RouteType:
+		req.ResourceNames = []string{"main-route-config"}
+		resp, err = routeservice.NewRouteDiscoveryServiceClient(conn).FetchRoutes(ctx, req)
+	case resource.SecretType:
+		resp, err = secretservice.NewSecretDiscoveryServiceClient(conn).FetchSecrets(ctx, req)
 	}
 	return resp, err
+}
+
+func fetchIngressRoutes(t *testing.T, conn *grpc.ClientConn) *routev3.RouteConfiguration {
+	t.Helper()
+	resp := fetchIngress(t, conn, resource.RouteType)
+	require.Len(t, resp.Resources, 1)
+	ret := &routev3.RouteConfiguration{}
+	require.Nil(t, resp.Resources[0].UnmarshalTo(ret))
+	assert.Nil(t, ret.ValidateAll())
+	return ret
 }
 
 func TestServerSnapshot(t *testing.T) {
@@ -186,9 +207,14 @@ func TestServerSnapshot(t *testing.T) {
 				if listener.Name == "main-listener" {
 					var hcm envoyhcm.HttpConnectionManager
 					require.Nil(t, listener.FilterChains[0].Filters[0].GetTypedConfig().UnmarshalTo(&hcm))
-					assert.Equal(t, frontProxy, hcm.GetRouteConfig().VirtualHosts[0].RequireTls == 0)
+					assert.Equal(t, "main-route-config", hcm.GetRds().GetRouteConfigName())
 				}
 			}
+			routes := fetchIngress(t, conn, resource.RouteType)
+			assert.Equal(t, clusters.VersionInfo, routes.VersionInfo)
+			routeConfig := fetchIngressRoutes(t, conn)
+			require.Len(t, routeConfig.VirtualHosts, 1)
+			assert.Equal(t, frontProxy, routeConfig.VirtualHosts[0].RequireTls == 0)
 			b.Lock()
 			assert.True(t, proto.Equal(&rmetav1.GetOptions{Name: "region"}, b.calls["GetRegion"][0]))
 			assert.True(t, proto.Equal(&rmetav1.ListOptions{Filters: []*rmetav1.ListOptions_Filter{
@@ -290,16 +316,7 @@ func TestServerSnapshotServiceLifecycle(t *testing.T) {
 			return err == nil && resp.VersionInfo != before.VersionInfo
 		}, 3*time.Second, 20*time.Millisecond)
 		assert.Len(t, fetchIngress(t, conn, resource.ClusterType).Resources, count+1)
-		listeners := fetchIngress(t, conn, resource.ListenerType)
-		for _, item := range listeners.Resources {
-			var listener listenerv3.Listener
-			require.Nil(t, item.UnmarshalTo(&listener))
-			if listener.Name == "main-listener" {
-				var hcm envoyhcm.HttpConnectionManager
-				require.Nil(t, listener.FilterChains[0].Filters[0].GetTypedConfig().UnmarshalTo(&hcm))
-				assert.Len(t, hcm.GetRouteConfig().VirtualHosts, count)
-			}
-		}
+		assert.Len(t, fetchIngressRoutes(t, conn).VirtualHosts, count)
 	}
 }
 
@@ -549,18 +566,11 @@ func TestServerSnapshotRetryLatestResources(t *testing.T) {
 		names = append(names, clstr.Name)
 	}
 	assert.ElementsMatch(t, []string{"svc-svc-latest-default", "octelium-health-check"}, names)
-	listeners := fetchIngress(t, conn, resource.ListenerType)
-	assert.Equal(t, clusters.VersionInfo, listeners.VersionInfo)
-	for _, item := range listeners.Resources {
-		var listener listenerv3.Listener
-		require.Nil(t, item.UnmarshalTo(&listener))
-		if listener.Name == "main-listener" {
-			var hcm envoyhcm.HttpConnectionManager
-			require.Nil(t, listener.FilterChains[0].Filters[0].GetTypedConfig().UnmarshalTo(&hcm))
-			require.Len(t, hcm.GetRouteConfig().VirtualHosts, 1)
-			assert.Equal(t, []string{"latest.default.example.com", "latest.example.com"}, hcm.GetRouteConfig().VirtualHosts[0].Domains)
-		}
-	}
+	assert.Equal(t, clusters.VersionInfo, fetchIngress(t, conn, resource.ListenerType).VersionInfo)
+	assert.Equal(t, clusters.VersionInfo, fetchIngress(t, conn, resource.RouteType).VersionInfo)
+	routeConfig := fetchIngressRoutes(t, conn)
+	require.Len(t, routeConfig.VirtualHosts, 1)
+	assert.Equal(t, []string{"latest.default.example.com", "latest.example.com"}, routeConfig.VirtualHosts[0].Domains)
 }
 
 func TestServerSnapshotRetryDuringEvents(t *testing.T) {
@@ -754,19 +764,12 @@ func TestServerSnapshotContinuousEvents(t *testing.T) {
 			expected = append(expected, "svc-svc-"+name+"-default")
 		}
 		assert.ElementsMatch(t, expected, names)
-		listeners := fetchIngress(t, conn, resource.ListenerType)
-		assert.Equal(t, clusters.VersionInfo, listeners.VersionInfo)
-		for _, item := range listeners.Resources {
-			var listener listenerv3.Listener
-			require.Nil(t, item.UnmarshalTo(&listener))
-			if listener.Name == "main-listener" {
-				var hcm envoyhcm.HttpConnectionManager
-				require.Nil(t, listener.FilterChains[0].Filters[0].GetTypedConfig().UnmarshalTo(&hcm))
-				require.Len(t, hcm.GetRouteConfig().VirtualHosts, len(services))
-				if name != "" {
-					assert.Equal(t, []string{name + ".default.example.com", name + ".example.com"}, hcm.GetRouteConfig().VirtualHosts[0].Domains)
-				}
-			}
+		assert.Equal(t, clusters.VersionInfo, fetchIngress(t, conn, resource.ListenerType).VersionInfo)
+		assert.Equal(t, clusters.VersionInfo, fetchIngress(t, conn, resource.RouteType).VersionInfo)
+		routeConfig := fetchIngressRoutes(t, conn)
+		require.Len(t, routeConfig.VirtualHosts, len(services))
+		if name != "" {
+			assert.Equal(t, []string{name + ".default.example.com", name + ".example.com"}, routeConfig.VirtualHosts[0].Domains)
 		}
 	}
 	cancel()
@@ -860,4 +863,150 @@ func TestServerSnapshotDebounceCancellation(t *testing.T) {
 	assert.Never(t, func() bool { return b.count("GetRegion") > 1 }, 1200*time.Millisecond, 20*time.Millisecond)
 	assert.Equal(t, before, fetchIngress(t, conn, resource.ClusterType).VersionInfo)
 	assert.Equal(t, before, fetchIngress(t, conn, resource.ListenerType).VersionInfo)
+}
+
+func newIngressCertificate(t *testing.T, name string) *corev1.Secret {
+	t.Helper()
+	crt, err := utils_cert.GenerateSelfSignedCert("example.com", []string{"example.com", "*.example.com"}, time.Hour)
+	require.Nil(t, err)
+	chain, err := crt.GetCertPEM()
+	require.Nil(t, err)
+	key, err := crt.GetPrivateKeyPEM()
+	require.Nil(t, err)
+	ret := &corev1.Secret{Metadata: &metav1.Metadata{Name: name}}
+	ucorev1.ToSecret(ret).SetCertificate(chain, key)
+	return ret
+}
+
+type tstDiscoveryStream struct {
+	stream interface {
+		Send(*discovery.DiscoveryRequest) error
+		Recv() (*discovery.DiscoveryResponse, error)
+	}
+	names []string
+	last  *discovery.DiscoveryResponse
+}
+
+func (s *tstDiscoveryStream) send(t *testing.T) {
+	t.Helper()
+	req := &discovery.DiscoveryRequest{Node: &core.Node{Id: "octelium-ingress"}, ResourceNames: s.names}
+	if s.last != nil {
+		req.VersionInfo = s.last.VersionInfo
+		req.ResponseNonce = s.last.Nonce
+	}
+	require.Nil(t, s.stream.Send(req))
+}
+
+func (s *tstDiscoveryStream) recv(t *testing.T) *discovery.DiscoveryResponse {
+	t.Helper()
+	resp, err := s.stream.Recv()
+	require.Nil(t, err)
+	s.last = resp
+	s.send(t)
+	return resp
+}
+
+func TestServerResourceStreams(t *testing.T) {
+	service := func(name string) *corev1.Service {
+		return &corev1.Service{
+			Metadata: &metav1.Metadata{Name: name + ".default"},
+			Spec:     &corev1.Service_Spec{Mode: corev1.Service_Spec_HTTP, IsPublic: true},
+			Status:   &corev1.Service_Status{Port: 8080, NamespaceRef: &metav1.ObjectReference{Name: "default"}},
+		}
+	}
+	first, second := newIngressCertificate(t, "first"), newIngressCertificate(t, "second")
+	b := &tstIngressBackend{services: []*corev1.Service{service("app")}, secrets: []*corev1.Secret{first, second}}
+	s, conn := newIngressServer(t, b, nil)
+	require.Nil(t, s.Run(t.Context()))
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	listenerC, err := listenerservice.NewListenerDiscoveryServiceClient(conn).StreamListeners(ctx)
+	require.Nil(t, err)
+	routeC, err := routeservice.NewRouteDiscoveryServiceClient(conn).StreamRoutes(ctx)
+	require.Nil(t, err)
+	listeners := &tstDiscoveryStream{stream: listenerC}
+	routes := &tstDiscoveryStream{stream: routeC, names: []string{"main-route-config"}}
+	secrets := make(map[string]*tstDiscoveryStream)
+	for _, name := range []string{"first", "second"} {
+		secretC, err := secretservice.NewSecretDiscoveryServiceClient(conn).StreamSecrets(ctx)
+		require.Nil(t, err)
+		secrets[name] = &tstDiscoveryStream{stream: secretC, names: []string{name}}
+	}
+	for _, stream := range []*tstDiscoveryStream{listeners, routes, secrets["first"], secrets["second"]} {
+		stream.send(t)
+	}
+	checkRoutes := func(want ...string) {
+		t.Helper()
+		resp := routes.recv(t)
+		require.Len(t, resp.Resources, 1)
+		var cfg routev3.RouteConfiguration
+		require.Nil(t, resp.Resources[0].UnmarshalTo(&cfg))
+		var names []string
+		for _, vh := range cfg.VirtualHosts {
+			names = append(names, vh.Name)
+		}
+		assert.ElementsMatch(t, want, names)
+	}
+	checkSecret := func(crt *corev1.Secret) {
+		t.Helper()
+		resp := secrets[crt.Metadata.Name].recv(t)
+		require.Len(t, resp.Resources, 1)
+		var secret tlsv3.Secret
+		require.Nil(t, resp.Resources[0].UnmarshalTo(&secret))
+		assert.Equal(t, crt.Metadata.Name, secret.Name)
+		chain, key, err := ucorev1.ToSecret(crt).GetCertificateChainAndKey()
+		require.Nil(t, err)
+		assert.Equal(t, chain, secret.GetTlsCertificate().CertificateChain.GetInlineBytes())
+		assert.Equal(t, key, secret.GetTlsCertificate().PrivateKey.GetInlineBytes())
+	}
+	resourcesOf := func(resp *discovery.DiscoveryResponse) []string {
+		var ret []string
+		for _, rsc := range resp.Resources {
+			ret = append(ret, string(rsc.Value))
+		}
+		return ret
+	}
+	initial := resourcesOf(listeners.recv(t))
+	require.Len(t, initial, 2)
+	checkRoutes("vh-svc-app-default")
+	checkSecret(first)
+	checkSecret(second)
+	for _, tc := range []struct {
+		name     string
+		services []*corev1.Service
+		first    *corev1.Secret
+		routes   []string
+	}{
+		{"ServiceAdded", []*corev1.Service{service("app"), service("new")}, first, []string{"vh-svc-app-default", "vh-svc-new-default"}},
+		{"ServiceRemoved", []*corev1.Service{service("new")}, first, []string{"vh-svc-new-default"}},
+		{"CertificateRenewed", []*corev1.Service{service("new")}, newIngressCertificate(t, "first"), []string{"vh-svc-new-default"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b.Lock()
+			b.services = tc.services
+			b.secrets = []*corev1.Secret{tc.first, second}
+			b.Unlock()
+			require.Nil(t, s.DoSnapshot(t.Context()))
+			assert.ElementsMatch(t, initial, resourcesOf(listeners.recv(t)))
+			checkRoutes(tc.routes...)
+			checkSecret(tc.first)
+			checkSecret(second)
+		})
+	}
+}
+
+func TestServerFrontProxySecrets(t *testing.T) {
+	for _, frontProxy := range []bool{false, true} {
+		t.Run(fmt.Sprint(frontProxy), func(t *testing.T) {
+			b := &tstIngressBackend{secrets: []*corev1.Secret{newIngressCertificate(t, "first"), {Metadata: &metav1.Metadata{Name: "missing"}}}}
+			s, conn := newIngressServer(t, b, &envoy.Opts{HasFrontProxy: frontProxy})
+			require.Nil(t, s.Run(t.Context()))
+			resp := fetchIngress(t, conn, resource.SecretType)
+			if frontProxy {
+				assert.Empty(t, resp.Resources)
+			} else {
+				assert.Len(t, resp.Resources, 1)
+			}
+		})
+	}
 }

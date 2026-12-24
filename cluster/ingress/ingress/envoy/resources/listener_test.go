@@ -22,18 +22,24 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	bootstrapv3 "github.com/envoyproxy/go-control-plane/envoy/config/bootstrap/v3"
 	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
+	core "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	listenerv3 "github.com/envoyproxy/go-control-plane/envoy/config/listener/v3"
+	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	gzipcompr "github.com/envoyproxy/go-control-plane/envoy/extensions/compression/gzip/compressor/v3"
 	compressv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/compressor/v3"
 	routerv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/router/v3"
 	envoyhcm "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
 	tlsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
+	types "github.com/envoyproxy/go-control-plane/pkg/cache/types"
+	cache "github.com/envoyproxy/go-control-plane/pkg/cache/v3"
+	"github.com/envoyproxy/go-control-plane/pkg/resource/v3"
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
@@ -46,6 +52,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestGetListeners(t *testing.T) {
@@ -187,32 +194,70 @@ func TestEnvoyResourceValidation(t *testing.T) {
 				if empty {
 					list = nil
 				}
-				listeners, err := GetListeners(t.Context(), &GetListenersReq{
+				req := &GetListenersReq{
 					Domain: "example.com", ClusterConfig: &corev1.ClusterConfig{Spec: &corev1.ClusterConfig_Spec{}},
 					ServiceList: list, CertList: []*corev1.Secret{crt}, HasFrontProxy: frontProxy,
-				})
+				}
+				listeners, err := GetListeners(t.Context(), req)
 				require.Nil(t, err)
 				clusters, err := GetClusters("example.com", list)
 				require.Nil(t, err)
-				cfg := &bootstrapv3.Bootstrap{StaticResources: &bootstrapv3.Bootstrap_StaticResources{}}
-				for _, item := range listeners {
-					cfg.StaticResources.Listeners = append(cfg.StaticResources.Listeners, item.(*listenerv3.Listener))
-				}
-				for _, item := range clusters {
-					cfg.StaticResources.Clusters = append(cfg.StaticResources.Clusters, item.(*clusterv3.Cluster))
-				}
-				data, err := protojson.Marshal(cfg)
+				xdsClstr, err := getCluster(xdsCluster, true, "127.0.0.1", 8080, false, "")
 				require.Nil(t, err)
-				file := filepath.Join(t.TempDir(), "envoy.json")
-				require.Nil(t, os.WriteFile(file, data, 0600))
-				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
-				defer cancel()
-				output, err := exec.CommandContext(ctx, binary, "--mode", "validate", "--disable-hot-restart", "-l", "warning", "-c", file).CombinedOutput()
-				assert.Nil(t, err, "%s", output)
-				assert.NotContains(t, strings.ToLower(string(output)), "deprecated", "%s", output)
+				clusters = append(clusters, xdsClstr)
+				routes, err := GetRoutes(t.Context(), req)
+				require.Nil(t, err)
+				secrets, err := GetSecrets(req)
+				require.Nil(t, err)
+				for _, inline := range []bool{false, true} {
+					cfg := &bootstrapv3.Bootstrap{
+						Node:            &core.Node{Id: "octelium-ingress", Cluster: "octelium"},
+						StaticResources: &bootstrapv3.Bootstrap_StaticResources{},
+					}
+					for _, item := range listeners {
+						listener := proto.Clone(item).(*listenerv3.Listener)
+						if inline && listener.Name == "main-listener" {
+							setInlineResources(t, listener, routes[0].(*routev3.RouteConfiguration))
+						}
+						cfg.StaticResources.Listeners = append(cfg.StaticResources.Listeners, listener)
+					}
+					for _, item := range clusters {
+						cfg.StaticResources.Clusters = append(cfg.StaticResources.Clusters, item.(*clusterv3.Cluster))
+					}
+					for _, item := range secrets {
+						cfg.StaticResources.Secrets = append(cfg.StaticResources.Secrets, item.(*tlsv3.Secret))
+					}
+					data, err := protojson.Marshal(cfg)
+					require.Nil(t, err)
+					file := filepath.Join(t.TempDir(), "envoy.json")
+					require.Nil(t, os.WriteFile(file, data, 0600))
+					ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+					defer cancel()
+					output, err := exec.CommandContext(ctx, binary, "--mode", "validate", "--disable-hot-restart", "-l", "warning", "-c", file).CombinedOutput()
+					assert.Nil(t, err, "%s", output)
+					assert.NotContains(t, strings.ToLower(string(output)), "deprecated", "%s", output)
+				}
 			})
 		}
 	}
+}
+
+func setInlineResources(t *testing.T, listener *listenerv3.Listener, routeConfig *routev3.RouteConfiguration) {
+	t.Helper()
+	chain := listener.FilterChains[0]
+	var hcm envoyhcm.HttpConnectionManager
+	require.Nil(t, chain.Filters[0].GetTypedConfig().UnmarshalTo(&hcm))
+	hcm.RouteSpecifier = &envoyhcm.HttpConnectionManager_RouteConfig{RouteConfig: routeConfig}
+	require.Nil(t, chain.Filters[0].GetTypedConfig().MarshalFrom(&hcm))
+	if chain.TransportSocket == nil {
+		return
+	}
+	var tlsContext tlsv3.DownstreamTlsContext
+	require.Nil(t, chain.TransportSocket.GetTypedConfig().UnmarshalTo(&tlsContext))
+	for _, secret := range tlsContext.CommonTlsContext.TlsCertificateSdsSecretConfigs {
+		secret.SdsConfig = nil
+	}
+	require.Nil(t, chain.TransportSocket.GetTypedConfig().MarshalFrom(&tlsContext))
 }
 
 func newIngressCertificate(t *testing.T, name string) *corev1.Secret {
@@ -254,17 +299,17 @@ func TestGetListenersModes(t *testing.T) {
 			require.Len(t, chain.Filters, 1)
 			var hcm envoyhcm.HttpConnectionManager
 			require.Nil(t, chain.Filters[0].GetTypedConfig().UnmarshalTo(&hcm))
-			require.Len(t, hcm.GetRouteConfig().VirtualHosts, 1)
+			assert.Nil(t, hcm.GetRouteConfig())
+			assert.Equal(t, routeConfigNameMain, hcm.GetRds().GetRouteConfigName())
+			assert.True(t, proto.Equal(getXDSConfigSource(), hcm.GetRds().GetConfigSource()))
 			if frontProxy {
 				assert.Equal(t, "envoy.filters.listener.http_inspector", main.ListenerFilters[0].Name)
 				assert.Empty(t, chain.FilterChainMatch.ServerNames)
 				assert.Nil(t, chain.TransportSocket)
-				assert.Zero(t, hcm.GetRouteConfig().VirtualHosts[0].RequireTls)
 			} else {
 				assert.Equal(t, "envoy.filters.listener.tls_inspector", main.ListenerFilters[0].Name)
 				assert.Equal(t, []string{"example.com", "*.example.com"}, chain.FilterChainMatch.ServerNames)
 				assert.NotNil(t, chain.TransportSocket)
-				assert.NotZero(t, hcm.GetRouteConfig().VirtualHosts[0].RequireTls)
 			}
 			health := rscs[1].(*listenerv3.Listener)
 			assert.Nil(t, health.ValidateAll())
@@ -292,6 +337,21 @@ func TestGetListenerCertificates(t *testing.T) {
 		{"Mixed", []*corev1.Secret{{Metadata: &metav1.Metadata{Name: "missing"}}, valid, second}, []*corev1.Secret{valid, second}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			secrets, err := GetSecrets(&GetListenersReq{CertList: tc.list})
+			require.Nil(t, err)
+			require.Len(t, secrets, len(tc.want))
+			for i, crt := range tc.want {
+				secret := secrets[i].(*tlsv3.Secret)
+				assert.Nil(t, secret.ValidateAll())
+				assert.Equal(t, crt.Metadata.Name, secret.Name)
+				chain, key, err := ucorev1.ToSecret(crt).GetCertificateChainAndKey()
+				require.Nil(t, err)
+				assert.Equal(t, chain, secret.GetTlsCertificate().CertificateChain.GetInlineBytes())
+				assert.Equal(t, key, secret.GetTlsCertificate().PrivateKey.GetInlineBytes())
+			}
+			secrets, err = GetSecrets(&GetListenersReq{CertList: tc.list, HasFrontProxy: true})
+			require.Nil(t, err)
+			assert.Empty(t, secrets)
 			ts, err := getListenerTransportSocket(tc.list, []string{"h2", "http/1.1"})
 			require.Nil(t, err)
 			if len(tc.want) == 0 {
@@ -307,12 +367,11 @@ func TestGetListenerCertificates(t *testing.T) {
 			assert.Equal(t, tlsv3.TlsParameters_TLSv1_2, cfg.CommonTlsContext.TlsParams.TlsMinimumProtocolVersion)
 			assert.Equal(t, tlsv3.TlsParameters_TLSv1_3, cfg.CommonTlsContext.TlsParams.TlsMaximumProtocolVersion)
 			assert.Len(t, cfg.CommonTlsContext.TlsParams.CipherSuites, 6)
-			require.Len(t, cfg.CommonTlsContext.TlsCertificates, len(tc.want))
-			for i, secret := range tc.want {
-				chain, key, err := ucorev1.ToSecret(secret).GetCertificateChainAndKey()
-				require.Nil(t, err)
-				assert.Equal(t, chain, cfg.CommonTlsContext.TlsCertificates[i].CertificateChain.GetInlineBytes())
-				assert.Equal(t, key, cfg.CommonTlsContext.TlsCertificates[i].PrivateKey.GetInlineBytes())
+			assert.Empty(t, cfg.CommonTlsContext.TlsCertificates)
+			require.Len(t, cfg.CommonTlsContext.TlsCertificateSdsSecretConfigs, len(tc.want))
+			for i, crt := range tc.want {
+				assert.Equal(t, crt.Metadata.Name, cfg.CommonTlsContext.TlsCertificateSdsSecretConfigs[i].Name)
+				assert.True(t, proto.Equal(getXDSConfigSource(), cfg.CommonTlsContext.TlsCertificateSdsSecretConfigs[i].SdsConfig))
 			}
 		})
 	}
@@ -417,17 +476,100 @@ func TestGetHealthCheckConfiguration(t *testing.T) {
 	assert.Equal(t, healthCheckCluster, vh.Routes[0].GetRoute().GetCluster())
 }
 
-func TestGetListenersInvalidDomain(t *testing.T) {
-	for _, api := range []bool{false, true} {
-		svc := newIngressService("app", "default")
-		if api {
-			svc = newAPIServerService("default.octelium-api", "/octelium.api.main.user")
-		}
-		rscs, err := GetListeners(t.Context(), &GetListenersReq{
-			Domain: "\xff.example.com", ServiceList: []*corev1.Service{svc},
+func TestGetXDSConfigSource(t *testing.T) {
+	cfg := getXDSConfigSource()
+	assert.Nil(t, cfg.ValidateAll())
+	assert.Equal(t, core.ApiVersion_V3, cfg.ResourceApiVersion)
+	require.NotNil(t, cfg.InitialFetchTimeout,
+		"without an explicit value, Envoy activates a listener without its routes and certificates after 15 seconds")
+	assert.Zero(t, cfg.InitialFetchTimeout.AsDuration())
+	source := cfg.GetApiConfigSource()
+	require.NotNil(t, source)
+	assert.Equal(t, core.ApiConfigSource_GRPC, source.ApiType)
+	assert.Equal(t, core.ApiVersion_V3, source.TransportApiVersion)
+	require.Len(t, source.GrpcServices, 1)
+	assert.Equal(t, "xds_cluster", source.GrpcServices[0].GetEnvoyGrpc().ClusterName)
+}
+
+func TestGetListenersStability(t *testing.T) {
+	newReq := func(frontProxy bool) *GetListenersReq {
+		return &GetListenersReq{
+			Domain: "example.com", HasFrontProxy: frontProxy,
 			ClusterConfig: &corev1.ClusterConfig{Spec: &corev1.ClusterConfig_Spec{}},
+			CertList:      []*corev1.Secret{newIngressCertificate(t, "cluster"), newIngressCertificate(t, "second")},
+			ServiceList: []*corev1.Service{
+				newAPIServerService("default.octelium-api", "/octelium.api.main.user, /octelium.api.main.core"),
+				newIngressService("app", "default"), newIngressService("web", "team"),
+			},
+		}
+	}
+	marshal := func(rscs []types.Resource) string {
+		var ret []byte
+		for _, rsc := range rscs {
+			data, err := proto.MarshalOptions{Deterministic: true}.Marshal(rsc)
+			require.Nil(t, err)
+			ret = append(ret, data...)
+		}
+		return string(ret)
+	}
+	build := func(r *GetListenersReq) (string, string, string) {
+		listeners, err := GetListeners(t.Context(), r)
+		require.Nil(t, err)
+		routes, err := GetRoutes(t.Context(), r)
+		require.Nil(t, err)
+		secrets, err := GetSecrets(r)
+		require.Nil(t, err)
+		snap, err := cache.NewSnapshot("1", map[string][]types.Resource{
+			resource.ListenerType: listeners, resource.RouteType: routes, resource.SecretType: secrets,
 		})
-		assert.NotNil(t, err)
-		assert.Nil(t, rscs)
+		require.Nil(t, err)
+		assert.Nil(t, snap.Consistent())
+		return marshal(listeners), marshal(routes), marshal(secrets)
+	}
+	for _, frontProxy := range []bool{false, true} {
+		for _, tc := range []struct {
+			name      string
+			fn        func(r *GetListenersReq)
+			listeners bool
+			routes    bool
+			secrets   bool
+		}{
+			{"Unchanged", func(r *GetListenersReq) {}, false, false, false},
+			{"ServiceAdded", func(r *GetListenersReq) {
+				r.ServiceList = append(r.ServiceList, newIngressService("new", "default"))
+			}, false, true, false},
+			{"ServiceRemoved", func(r *GetListenersReq) { r.ServiceList = r.ServiceList[:2] }, false, true, false},
+			{"ServiceRenamed", func(r *GetListenersReq) { r.ServiceList[1] = newIngressService("renamed", "default") }, false, true, false},
+			{"ServicesReordered", func(r *GetListenersReq) { slices.Reverse(r.ServiceList) }, false, true, false},
+			{"ServicesEmpty", func(r *GetListenersReq) { r.ServiceList = nil }, false, true, false},
+			{"APIServerPaths", func(r *GetListenersReq) {
+				r.ServiceList[0].Metadata.SystemLabels["apiserver-path"] = "/octelium.api.main.user"
+			}, false, true, false},
+			{"PortalAdded", func(r *GetListenersReq) {
+				svc := newIngressService("portal", "default")
+				svc.Metadata.IsSystem = true
+				svc.Status.ManagedService = &corev1.Service_Status_ManagedService{HasSubdomain: true}
+				r.ServiceList = append(r.ServiceList, svc)
+			}, false, true, false},
+			{"CertificateRenewed", func(r *GetListenersReq) { r.CertList[0] = newIngressCertificate(t, "cluster") }, false, false, !frontProxy},
+			{"CertificateAdded", func(r *GetListenersReq) {
+				r.CertList = append(r.CertList, newIngressCertificate(t, "third"))
+			}, !frontProxy, false, !frontProxy},
+			{"CertificateRemoved", func(r *GetListenersReq) { r.CertList = r.CertList[:1] }, !frontProxy, false, !frontProxy},
+			{"IngressConfig", func(r *GetListenersReq) {
+				r.ClusterConfig.Spec.Ingress = &corev1.ClusterConfig_Spec_Ingress{XffNumTrustedHops: 1}
+			}, true, false, false},
+		} {
+			t.Run(fmt.Sprintf("FrontProxy/%t/%s", frontProxy, tc.name), func(t *testing.T) {
+				req := newReq(frontProxy)
+				listeners, routes, secrets := build(req)
+				tc.fn(req)
+				newListeners, newRoutes, newSecrets := build(req)
+				assert.Equal(t, tc.listeners, listeners != newListeners,
+					"an unexpected listener change makes Envoy drain and then cut every open connection")
+				assert.Equal(t, tc.routes, routes != newRoutes)
+				assert.Equal(t, tc.secrets, secrets != newSecrets)
+			})
+		}
 	}
 }

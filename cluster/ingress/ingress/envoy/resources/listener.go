@@ -29,7 +29,6 @@ import (
 	matcherv3 "github.com/envoyproxy/go-control-plane/envoy/type/matcher/v3"
 	types "github.com/envoyproxy/go-control-plane/pkg/cache/types"
 	wellknown "github.com/envoyproxy/go-control-plane/pkg/wellknown"
-	"go.uber.org/zap"
 	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
@@ -42,7 +41,6 @@ import (
 	tls_inspector "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/listener/tls_inspector/v3"
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/cluster/common/vutils"
-	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 )
 
 type GetListenersReq struct {
@@ -210,36 +208,18 @@ func getListenerTransportSocket(crtList []*corev1.Secret, alpnProtocols []string
 
 	for _, crt := range crtList {
 		if !vutils.IsCertReady(crt) {
-			zap.L().Warn("Skipping the cert since it is not ready",
-				zap.String("name", crt.Metadata.Name))
 			continue
 		}
 
-		// zap.L().Debug("Adding certificate for Secret", zap.String("name", crt.Metadata.Name))
-
-		chain, key, err := ucorev1.ToSecret(crt).GetCertificateChainAndKey()
-		if err != nil {
-			zap.L().Warn("Could not find cert data. Skipping...",
-				zap.Error(err), zap.String("name", crt.Metadata.Name))
-			continue
-		}
-
-		tlsContext.CommonTlsContext.TlsCertificates = append(tlsContext.CommonTlsContext.TlsCertificates,
-			&tlsv3.TlsCertificate{
-				CertificateChain: &core.DataSource{
-					Specifier: &core.DataSource_InlineBytes{
-						InlineBytes: []byte(chain),
-					},
-				},
-				PrivateKey: &core.DataSource{
-					Specifier: &core.DataSource_InlineBytes{
-						InlineBytes: []byte(key),
-					},
-				},
+		tlsContext.CommonTlsContext.TlsCertificateSdsSecretConfigs = append(
+			tlsContext.CommonTlsContext.TlsCertificateSdsSecretConfigs,
+			&tlsv3.SdsSecretConfig{
+				Name:      crt.Metadata.Name,
+				SdsConfig: getXDSConfigSource(),
 			})
 	}
 
-	if len(tlsContext.CommonTlsContext.TlsCertificates) == 0 {
+	if len(tlsContext.CommonTlsContext.TlsCertificateSdsSecretConfigs) == 0 {
 		return nil, nil
 	}
 
@@ -256,12 +236,7 @@ func getListenerTransportSocket(crtList []*corev1.Secret, alpnProtocols []string
 	}, nil
 }
 
-func getHttpConnManagerFilterMain(ctx context.Context, r *GetListenersReq) (*listenerv3.Filter, error) {
-
-	routeConfig, err := getRouteConfigMain(ctx, r)
-	if err != nil {
-		return nil, err
-	}
+func getHttpConnManagerFilterMain(_ context.Context, r *GetListenersReq) (*listenerv3.Filter, error) {
 
 	cc := r.ClusterConfig
 
@@ -272,8 +247,11 @@ func getHttpConnManagerFilterMain(ctx context.Context, r *GetListenersReq) (*lis
 		StripPortMode: &envoyhcm.HttpConnectionManager_StripAnyHostPort{
 			StripAnyHostPort: true,
 		},
-		RouteSpecifier: &envoyhcm.HttpConnectionManager_RouteConfig{
-			RouteConfig: routeConfig,
+		RouteSpecifier: &envoyhcm.HttpConnectionManager_Rds{
+			Rds: &envoyhcm.Rds{
+				ConfigSource:    getXDSConfigSource(),
+				RouteConfigName: routeConfigNameMain,
+			},
 		},
 		MaxRequestHeadersKb: &wrapperspb.UInt32Value{Value: 32},
 

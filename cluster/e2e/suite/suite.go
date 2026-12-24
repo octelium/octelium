@@ -116,6 +116,7 @@ func Phases() []Phase {
 		{"IngressHTTPProtocolsLoad", testIngressHTTPProtocolsLoad},
 		{"IngressHTTPValidation", testIngressHTTPValidation},
 		{"IngressCertificateRotation", testIngressCertificateRotation},
+		{"IngressOpenConnections", testIngressOpenConnections},
 		{"IngressSnapshotRetry", testIngressSnapshotRetry},
 		{"IngressSnapshotContinuousEvents", testIngressSnapshotContinuousEvents},
 		{"GatewayResource", testGatewayResource},

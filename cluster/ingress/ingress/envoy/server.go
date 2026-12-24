@@ -45,6 +45,7 @@ import (
 	endpointservice "github.com/envoyproxy/go-control-plane/envoy/service/endpoint/v3"
 	listenerservice "github.com/envoyproxy/go-control-plane/envoy/service/listener/v3"
 	routeservice "github.com/envoyproxy/go-control-plane/envoy/service/route/v3"
+	secretservice "github.com/envoyproxy/go-control-plane/envoy/service/secret/v3"
 	"github.com/envoyproxy/go-control-plane/pkg/resource/v3"
 )
 
@@ -119,7 +120,7 @@ func NewServer(ctx context.Context, domain string, octeliumC octeliumc.ClientInt
 	}
 	server.listener = l
 
-	server.snapshotCache = cache.NewSnapshotCache(true, hasher{}, logger{})
+	server.snapshotCache = cache.NewSnapshotCache(false, hasher{}, logger{})
 
 	server.xdsServer = xds.NewServer(context.Background(), server.snapshotCache, xdscb.NewCallback())
 
@@ -132,6 +133,7 @@ func NewServer(ctx context.Context, domain string, octeliumC octeliumc.ClientInt
 	clusterservice.RegisterClusterDiscoveryServiceServer(server.grpcServer, server.xdsServer)
 	routeservice.RegisterRouteDiscoveryServiceServer(server.grpcServer, server.xdsServer)
 	listenerservice.RegisterListenerDiscoveryServiceServer(server.grpcServer, server.xdsServer)
+	secretservice.RegisterSecretDiscoveryServiceServer(server.grpcServer, server.xdsServer)
 
 	return server, nil
 }
@@ -274,13 +276,25 @@ func (s *Server) doSnapshot(ctx context.Context) error {
 		return err
 	}
 
-	rscListeners, err := resources.GetListeners(ctx, &resources.GetListenersReq{
+	req := &resources.GetListenersReq{
 		Domain:        s.domain,
 		ClusterConfig: cc,
 		ServiceList:   svcList.Items,
 		CertList:      crtList.Items,
 		HasFrontProxy: s.hasFrontProxy,
-	})
+	}
+
+	rscListeners, err := resources.GetListeners(ctx, req)
+	if err != nil {
+		return err
+	}
+
+	rscRoutes, err := resources.GetRoutes(ctx, req)
+	if err != nil {
+		return err
+	}
+
+	rscSecrets, err := resources.GetSecrets(req)
 	if err != nil {
 		return err
 	}
@@ -294,6 +308,8 @@ func (s *Server) doSnapshot(ctx context.Context) error {
 		map[string][]types.Resource{
 			resource.ClusterType:  rscClusters,
 			resource.ListenerType: rscListeners,
+			resource.RouteType:    rscRoutes,
+			resource.SecretType:   rscSecrets,
 		})
 	if err != nil {
 		return err
