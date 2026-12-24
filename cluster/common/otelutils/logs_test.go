@@ -21,6 +21,7 @@ import (
 	"errors"
 	"math"
 	"math/rand/v2"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -172,6 +173,99 @@ func TestLoggerProviderExportError(t *testing.T) {
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
 	assert.ErrorIs(t, provider.ForceFlush(canceled), context.Canceled)
+}
+
+func TestLogExporter(t *testing.T) {
+	newRecords := func(sizes ...int) []sdklog.Record {
+		ret := make([]sdklog.Record, len(sizes))
+		for i, size := range sizes {
+			ret[i].SetBody(attribute.MapValue(
+				attribute.Int("sequence", i),
+				attribute.String("data", strings.Repeat("a", size))))
+		}
+		return ret
+	}
+
+	const mib = 1024 * 1024
+
+	for _, tc := range []struct {
+		name    string
+		records []sdklog.Record
+		batches []int
+	}{
+		{"Empty", nil, nil},
+		{"Single", newRecords(10), []int{1}},
+		{"Small", newRecords(10, 10, 10), []int{3}},
+		{"Split", newRecords(mib, mib, mib, mib, mib), []int{2, 2, 1}},
+		{"TooLarge", newRecords(10, 5*mib, 10, 10), []int{1, 1, 2}},
+		{"TooLargeFirst", newRecords(5*mib, 5*mib, 10), []int{1, 1, 1}},
+		{"TooLargeLast", newRecords(10, 10, 5*mib), []int{2, 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			inner := &testLogExporter{
+				records:    make(chan sdklog.Record, 16),
+				batchSizes: make(chan int, 16),
+			}
+			exporter := &logExporter{Exporter: inner}
+			require.Nil(t, exporter.Export(t.Context(), tc.records))
+
+			close(inner.batchSizes)
+			var batches []int
+			for size := range inner.batchSizes {
+				batches = append(batches, size)
+			}
+			assert.Equal(t, tc.batches, batches)
+
+			require.Len(t, inner.records, len(tc.records))
+			for i := range tc.records {
+				record := <-inner.records
+				assert.Equal(t, tc.records[i].Body(), record.Body())
+			}
+		})
+	}
+
+	t.Run("Error", func(t *testing.T) {
+		want := errors.New("export failed")
+		exporter := &logExporter{Exporter: &testLogExporter{err: want}}
+		assert.ErrorIs(t, exporter.Export(t.Context(), newRecords(10)), want)
+		assert.ErrorIs(t, exporter.Export(t.Context(), newRecords(2*mib, 2*mib, 2*mib)), want)
+	})
+
+	t.Run("Shutdown", func(t *testing.T) {
+		inner := &testLogExporter{}
+		exporter := &logExporter{Exporter: inner}
+		assert.Nil(t, exporter.ForceFlush(t.Context()))
+		assert.Nil(t, exporter.Shutdown(t.Context()))
+		assert.True(t, inner.stopped.Load())
+		assert.ErrorIs(t, exporter.Export(t.Context(), newRecords(10)), sdklog.ErrExporterShutdown)
+	})
+}
+
+func TestGetValueSize(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		value attribute.Value
+		want  int
+	}{
+		{"Empty", attribute.Value{}, 0},
+		{"Bool", attribute.BoolValue(true), 0},
+		{"Int64", attribute.Int64Value(math.MaxInt64), 0},
+		{"Float64", attribute.Float64Value(1.5), 0},
+		{"String", attribute.StringValue("hello"), 5},
+		{"ByteSlice", attribute.ByteSliceValue([]byte("hello")), 5},
+		{"BoolSlice", attribute.BoolSliceValue([]bool{true, false}), 2 * exportValueOverhead},
+		{"Int64Slice", attribute.Int64SliceValue([]int64{1, 2}), 2 * exportValueOverhead},
+		{"Float64Slice", attribute.Float64SliceValue([]float64{1, 2}), 2 * exportValueOverhead},
+		{"StringSlice", attribute.StringSliceValue([]string{"a", "bc"}), 2*exportValueOverhead + 3},
+		{"Slice", attribute.SliceValue(attribute.StringValue("a"), attribute.BoolValue(true)),
+			2*exportValueOverhead + 1},
+		{"Map", attribute.MapValue(attribute.String("key", "value"),
+			attribute.Map("nested", attribute.String("a", "b"))), 3*exportValueOverhead + 16},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, exportValueOverhead+tc.want, getValueSize(tc.value))
+		})
+	}
 }
 
 func TestEmitAccessLogInvalidUTF8(t *testing.T) {

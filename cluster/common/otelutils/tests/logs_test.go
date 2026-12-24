@@ -20,6 +20,7 @@ import (
 	"context"
 	"math"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -43,6 +44,7 @@ import (
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/types/known/structpb"
 )
 
 const tstAddr = "localhost:34567"
@@ -301,4 +303,120 @@ func TestComponentLogExport(t *testing.T) {
 		assert.True(t, found, res.Entry.Message)
 	}
 	assert.Len(t, seen, len(levels)+1)
+}
+
+type accessLogSrv struct {
+	plogotlp.UnimplementedGRPCServer
+	mu       sync.Mutex
+	logs     []*corev1.AccessLog
+	requests int
+}
+
+func (s *accessLogSrv) Export(ctx context.Context, req plogotlp.ExportRequest) (plogotlp.ExportResponse, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.requests++
+
+	for _, resourceLogs := range req.Logs().ResourceLogs().All() {
+		for _, scopeLogs := range resourceLogs.ScopeLogs().All() {
+			for _, record := range scopeLogs.LogRecords().All() {
+				accessLog := &corev1.AccessLog{}
+				if err := pbutils.UnmarshalFromMap(record.Body().Map().AsRaw(), accessLog); err != nil {
+					return plogotlp.NewExportResponse(), err
+				}
+				s.logs = append(s.logs, accessLog)
+			}
+		}
+	}
+
+	return plogotlp.NewExportResponse(), nil
+}
+
+func TestAccessLogExportSize(t *testing.T) {
+	const count = 512
+
+	newInfo := map[string]func() *corev1.AccessLog_Entry_Info{
+		"SSHSessionRecording": func() *corev1.AccessLog_Entry_Info {
+			return &corev1.AccessLog_Entry_Info{
+				Type: &corev1.AccessLog_Entry_Info_Ssh{
+					Ssh: &corev1.AccessLog_Entry_Info_SSH{
+						Type: corev1.AccessLog_Entry_Info_SSH_SESSION_RECORDING,
+						Details: &corev1.AccessLog_Entry_Info_SSH_SessionRecording_{
+							SessionRecording: &corev1.AccessLog_Entry_Info_SSH_SessionRecording{
+								Type: corev1.AccessLog_Entry_Info_SSH_SessionRecording_STDOUT,
+								Data: utilrand.GetRandomBytesMust(32 * 1024),
+							},
+						},
+					},
+				},
+			}
+		},
+		"HTTPBodyMap": func() *corev1.AccessLog_Entry_Info {
+			items := make([]any, 200)
+			for i := range items {
+				items[i] = map[string]any{"a": true, "b": 1, "c": "d", "e": []any{nil, map[string]any{}}}
+			}
+			bodyMap, err := structpb.NewStruct(map[string]any{"items": items})
+			require.Nil(t, err)
+			return &corev1.AccessLog_Entry_Info{
+				Type: &corev1.AccessLog_Entry_Info_Http{
+					Http: &corev1.AccessLog_Entry_Info_HTTP{
+						Request: &corev1.AccessLog_Entry_Info_HTTP_Request{
+							BodyMap: bodyMap,
+						},
+					},
+				},
+			}
+		},
+	}
+
+	for name, getInfo := range newInfo {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+
+			lis, err := net.Listen("tcp", "localhost:0")
+			require.Nil(t, err)
+			grpcSrv := grpc.NewServer()
+			srv := &accessLogSrv{}
+			plogotlp.RegisterGRPCServer(grpcSrv, srv)
+			go grpcSrv.Serve(lis)
+			t.Cleanup(grpcSrv.Stop)
+
+			logProvider, err := otelutils.CreateLoggerProvider(ctx, lis.Addr().String())
+			require.Nil(t, err)
+			previous := otel.GetLoggerProvider()
+			otel.SetLoggerProvider(logProvider)
+			t.Cleanup(func() {
+				otel.SetLoggerProvider(previous)
+			})
+
+			info := getInfo()
+			for i := range count {
+				otelutils.EmitAccessLog(&corev1.AccessLog{
+					Metadata: &metav1.LogMetadata{
+						CreatedAt: pbutils.Now(),
+					},
+					Entry: &corev1.AccessLog_Entry{
+						Common: &corev1.AccessLog_Entry_Common{
+							Sequence: int64(i),
+						},
+						Info: info,
+					},
+				})
+			}
+
+			assert.Nil(t, logProvider.ForceFlush(ctx))
+			assert.Nil(t, logProvider.Shutdown(ctx))
+
+			srv.mu.Lock()
+			defer srv.mu.Unlock()
+			require.Len(t, srv.logs, count)
+			assert.Greater(t, srv.requests, 1)
+			for i, accessLog := range srv.logs {
+				assert.Equal(t, int64(i), accessLog.Entry.Common.Sequence)
+				assert.True(t, pbutils.IsEqual(info, accessLog.Entry.Info))
+			}
+		})
+	}
 }

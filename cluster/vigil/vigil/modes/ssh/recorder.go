@@ -17,7 +17,8 @@
 package ssh
 
 import (
-	"context"
+	"io"
+	"slices"
 	"sync"
 	"time"
 
@@ -28,24 +29,28 @@ import (
 	"go.uber.org/zap"
 )
 
+const (
+	maxSSHRecordingChunk = 32 * 1024
+	maxSSHRecordingQueue = 32
+)
+
 type recordingChunk struct {
-	createdAt time.Time
-	data      []byte
+	data []byte
+	typ  corev1.AccessLog_Entry_Info_SSH_SessionRecording_Type
 }
 
 type recorder struct {
-	stdinCh   chan *recordingChunk
-	stdoutCh  chan *recordingChunk
 	createdAt time.Time
 
 	dctx *dctx
 
 	sessionID string
+	sequence  int64
 
-	sequence struct {
-		sync.Mutex
-		val int64
-	}
+	mu       sync.RWMutex
+	isClosed bool
+	chunkCh  chan *recordingChunk
+	doneCh   chan struct{}
 }
 
 type recordOpts struct {
@@ -54,60 +59,58 @@ type recordOpts struct {
 }
 
 func newRecorder(dctx *dctx, sessionID string) *recorder {
-	return &recorder{
+	ret := &recorder{
 		createdAt: time.Now(),
-		stdinCh:   make(chan *recordingChunk, 10000),
-		stdoutCh:  make(chan *recordingChunk, 10000),
 		dctx:      dctx,
 		sessionID: sessionID,
 	}
+
+	if !dctx.recordOpts.skipRecording {
+		ret.chunkCh = make(chan *recordingChunk, maxSSHRecordingQueue)
+		ret.doneCh = make(chan struct{})
+	}
+
+	return ret
 }
 
-func (t *recorder) run(ctx context.Context) {
+func (t *recorder) run() {
 	if t.dctx.recordOpts.skipRecording {
-		zap.L().Debug("SSH Recoding is disabled", zap.String("id", t.dctx.id))
+		zap.L().Debug("SSH Recording is disabled", zap.String("id", t.dctx.id))
 		return
 	}
-	go t.doRun(ctx)
+	go t.doRun()
 }
 
-func (t *recorder) doRun(ctx context.Context) {
+func (t *recorder) doRun() {
+	defer close(t.doneCh)
+
+	for chunk := range t.chunkCh {
+		t.setRecordLog(chunk)
+	}
+
+	zap.L().Debug("Exiting recorder loop", zap.String("id", t.dctx.id))
+}
+
+func (t *recorder) close() {
+	if t.dctx.recordOpts.skipRecording {
+		return
+	}
+
+	t.mu.Lock()
+	if !t.isClosed {
+		t.isClosed = true
+		close(t.chunkCh)
+	}
+	t.mu.Unlock()
+
+	<-t.doneCh
+}
+
+func (t *recorder) setRecordLog(chunk *recordingChunk) {
 	defer modes.Recover()
 
-	defer func() {
-		zap.L().Debug("Exiting recorder loop", zap.String("id", t.dctx.id))
-	}()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case record, ok := <-t.stdinCh:
-			if !ok {
-				return
-			}
-			if !t.dctx.recordOpts.recordStdin {
-				continue
-			}
-
-			t.setRecordLog(record,
-				corev1.AccessLog_Entry_Info_SSH_SessionRecording_STDIN)
-		case record, ok := <-t.stdoutCh:
-			if !ok {
-				return
-			}
-			t.setRecordLog(record,
-				corev1.AccessLog_Entry_Info_SSH_SessionRecording_STDOUT)
-		}
-	}
-}
-
-func (t *recorder) setRecordLog(record *recordingChunk, typ corev1.AccessLog_Entry_Info_SSH_SessionRecording_Type) {
-
-	t.sequence.Lock()
-	seq := t.sequence.val
-	t.sequence.val++
-	t.sequence.Unlock()
+	seq := t.sequence
+	t.sequence++
 
 	logE := logentry.InitializeLogEntry(&logentry.InitializeLogEntryOpts{
 		StartTime:       t.createdAt,
@@ -125,8 +128,8 @@ func (t *recorder) setRecordLog(record *recordingChunk, typ corev1.AccessLog_Ent
 			Type: corev1.AccessLog_Entry_Info_SSH_SESSION_RECORDING,
 			Details: &corev1.AccessLog_Entry_Info_SSH_SessionRecording_{
 				SessionRecording: &corev1.AccessLog_Entry_Info_SSH_SessionRecording{
-					Data: record.data,
-					Type: typ,
+					Data: chunk.data,
+					Type: chunk.typ,
 				},
 			},
 		},
@@ -135,46 +138,46 @@ func (t *recorder) setRecordLog(record *recordingChunk, typ corev1.AccessLog_Ent
 	otelutils.EmitAccessLog(logE)
 }
 
-func (t *recorder) getStdinWriter() *recordWriter {
+func (t *recorder) getStdinWriter() io.Writer {
+	if t.dctx.recordOpts.skipRecording || !t.dctx.recordOpts.recordStdin {
+		return io.Discard
+	}
+
 	return &recordWriter{
-		chunkChan:     t.stdinCh,
-		skipRecording: t.dctx.recordOpts.skipRecording,
-		isStdin:       true,
+		recorder: t,
+		typ:      corev1.AccessLog_Entry_Info_SSH_SessionRecording_STDIN,
 	}
 }
 
-func (t *recorder) getStdoutWriter() *recordWriter {
+func (t *recorder) getOutputWriter() io.Writer {
+	if t.dctx.recordOpts.skipRecording {
+		return io.Discard
+	}
+
 	return &recordWriter{
-		chunkChan:     t.stdoutCh,
-		skipRecording: t.dctx.recordOpts.skipRecording,
+		recorder: t,
+		typ:      corev1.AccessLog_Entry_Info_SSH_SessionRecording_STDOUT,
 	}
 }
 
 type recordWriter struct {
-	chunkChan     chan<- *recordingChunk
-	skipRecording bool
-	isStdin       bool
+	recorder *recorder
+	typ      corev1.AccessLog_Entry_Info_SSH_SessionRecording_Type
 }
 
-const maxSSHRecordingChunk = 32 * 1024
-
 func (r *recordWriter) Write(b []byte) (int, error) {
-	if r.skipRecording {
-		return len(b), nil
+	r.recorder.mu.RLock()
+	defer r.recorder.mu.RUnlock()
+
+	if r.recorder.isClosed {
+		return 0, io.ErrClosedPipe
 	}
 
-	n := min(maxSSHRecordingChunk, len(b))
-
-	cp := make([]byte, n)
-	copy(cp, b[:n])
-
-	select {
-	case r.chunkChan <- &recordingChunk{
-		createdAt: time.Now(),
-		data:      cp,
-	}:
-	default:
-		zap.L().Warn("Recording channel full, dropping chunk")
+	for data := range slices.Chunk(b, maxSSHRecordingChunk) {
+		r.recorder.chunkCh <- &recordingChunk{
+			data: slices.Clone(data),
+			typ:  r.typ,
+		}
 	}
 
 	return len(b), nil

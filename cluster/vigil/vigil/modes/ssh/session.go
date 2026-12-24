@@ -41,14 +41,11 @@ func (c *dctx) runSessionLoop(ctx context.Context,
 	startTime := time.Now()
 	sessionID := fmt.Sprintf("%s-%s", c.id, utilrand.GetRandomStringLowercase(6))
 
-	sessionCtx, sessionCancel := context.WithCancel(ctx)
-	defer sessionCancel()
-
 	recorder := newRecorder(c, sessionID)
-	recorder.run(sessionCtx)
+	recorder.run()
 
 	stdinWriter := recorder.getStdinWriter()
-	stdoutWriter := recorder.getStdoutWriter()
+	outputWriter := recorder.getOutputWriter()
 
 	upCopyDone := make(chan struct{}, 1)
 	downCopyDone := make(chan struct{}, 1)
@@ -62,7 +59,7 @@ func (c *dctx) runSessionLoop(ctx context.Context,
 		defer modes.Recover()
 		defer upstreamOutput.Done()
 
-		mult := io.MultiWriter(downstreamCh, stdoutWriter)
+		mult := io.MultiWriter(outputWriter, downstreamCh)
 		n, err := io.Copy(mult, upstreamCh)
 		c.commonMetrics.AddBytesTransferred(n, 0)
 		stdoutDrained = err == nil || errors.Is(err, io.EOF)
@@ -75,7 +72,8 @@ func (c *dctx) runSessionLoop(ctx context.Context,
 		defer modes.Recover()
 		defer upstreamOutput.Done()
 
-		n, err := io.Copy(downstreamCh.Stderr(), upstreamCh.Stderr())
+		mult := io.MultiWriter(outputWriter, downstreamCh.Stderr())
+		n, err := io.Copy(mult, upstreamCh.Stderr())
 		c.commonMetrics.AddBytesTransferred(n, 0)
 		stderrDrained = err == nil || errors.Is(err, io.EOF)
 
@@ -116,7 +114,7 @@ func (c *dctx) runSessionLoop(ctx context.Context,
 			downCopyDone <- struct{}{}
 		}()
 
-		mult := io.MultiWriter(upstreamCh, stdinWriter)
+		mult := io.MultiWriter(stdinWriter, upstreamCh)
 		n, err := io.Copy(mult, downstreamCh)
 		c.commonMetrics.AddBytesTransferred(0, n)
 		if err == nil || errors.Is(err, io.EOF) {
@@ -148,6 +146,8 @@ func (c *dctx) runSessionLoop(ctx context.Context,
 	otelutils.EmitAccessLog(logE)
 
 	defer func() {
+		recorder.close()
+
 		logE := logentry.InitializeLogEntry(&logentry.InitializeLogEntryOpts{
 			StartTime:       startTime,
 			IsAuthenticated: true,

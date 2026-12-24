@@ -18,6 +18,7 @@ package otelutils
 
 import (
 	"context"
+	"errors"
 
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/cluster/common/components"
@@ -90,10 +91,78 @@ func CreateLoggerProvider(ctx context.Context, addr string) (*sdklog.LoggerProvi
 
 	loggerProvider := sdklog.NewLoggerProvider(
 		sdklog.WithResource(resource),
-		sdklog.WithProcessor(sdklog.NewBatchProcessor(exporter)),
+		sdklog.WithProcessor(sdklog.NewBatchProcessor(&logExporter{Exporter: exporter})),
 	)
 
 	return loggerProvider, nil
+}
+
+const (
+	maxExportSize       = 3 * 1024 * 1024
+	exportValueOverhead = 32
+)
+
+type logExporter struct {
+	sdklog.Exporter
+}
+
+func (e *logExporter) Export(ctx context.Context, records []sdklog.Record) error {
+	var err error
+	var start, size int
+
+	for i := range records {
+		recordSize := getRecordSize(&records[i])
+		if i > start && size+recordSize > maxExportSize {
+			err = errors.Join(err, e.Exporter.Export(ctx, records[start:i]))
+			start, size = i, 0
+		}
+		size += recordSize
+	}
+
+	return errors.Join(err, e.Exporter.Export(ctx, records[start:]))
+}
+
+func getRecordSize(record *sdklog.Record) int {
+	ret := 4*exportValueOverhead + len(record.EventName()) + len(record.SeverityText()) +
+		getValueSize(record.Body())
+
+	record.WalkAttributes(func(kv attribute.KeyValue) bool {
+		ret += len(kv.Key) + getValueSize(kv.Value)
+		return true
+	})
+
+	return ret
+}
+
+func getValueSize(v attribute.Value) int {
+	ret := exportValueOverhead
+
+	switch v.Type() {
+	case attribute.STRING:
+		ret += len(v.AsString())
+	case attribute.BYTESLICE:
+		ret += len(v.AsByteSlice())
+	case attribute.MAP:
+		for _, kv := range v.AsMap() {
+			ret += len(kv.Key) + getValueSize(kv.Value)
+		}
+	case attribute.SLICE:
+		for _, val := range v.AsSlice() {
+			ret += getValueSize(val)
+		}
+	case attribute.STRINGSLICE:
+		for _, val := range v.AsStringSlice() {
+			ret += exportValueOverhead + len(val)
+		}
+	case attribute.BOOLSLICE:
+		ret += exportValueOverhead * len(v.AsBoolSlice())
+	case attribute.INT64SLICE:
+		ret += exportValueOverhead * len(v.AsInt64Slice())
+	case attribute.FLOAT64SLICE:
+		ret += exportValueOverhead * len(v.AsFloat64Slice())
+	}
+
+	return ret
 }
 
 func GetLogger() log.Logger {
