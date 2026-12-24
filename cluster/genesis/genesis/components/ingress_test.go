@@ -99,6 +99,11 @@ func TestIngressEnvoyBootstrapDiscovery(t *testing.T) {
 				if cluster["name"] == "xds_cluster" {
 					assert.NotContains(t, cluster, "type")
 					assert.Equal(t, map[string]any{"name": "envoy.clusters.dns", "typed_config": map[string]any{"@type": "type.googleapis.com/envoy.extensions.clusters.dns.v3.DnsCluster"}}, cluster["cluster_type"])
+					assert.Equal(t, map[string]any{"tcp_keepalive": map[string]any{
+						"keepalive_time":     float64(30),
+						"keepalive_interval": float64(10),
+						"keepalive_probes":   float64(3),
+					}}, cluster["upstream_connection_options"])
 					if spiffe {
 						require.Contains(t, cluster, "transport_socket")
 						tls := cluster["transport_socket"].(map[string]any)["typed_config"].(map[string]any)["common_tls_context"].(map[string]any)

@@ -67,6 +67,11 @@ static_resources:
                   "@type": type.googleapis.com/envoy.extensions.clusters.dns.v3.DnsCluster
           connect_timeout: 3s
           lb_policy: round_robin
+          upstream_connection_options:
+              tcp_keepalive:
+                  keepalive_time: 30
+                  keepalive_interval: 10
+                  keepalive_probes: 3
           typed_extension_protocol_options:
               envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
                   "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions
@@ -135,6 +140,11 @@ static_resources:
                   "@type": type.googleapis.com/envoy.extensions.clusters.dns.v3.DnsCluster
           connect_timeout: 3s
           lb_policy: round_robin
+          upstream_connection_options:
+              tcp_keepalive:
+                  keepalive_time: 30
+                  keepalive_interval: 10
+                  keepalive_probes: 3
           typed_extension_protocol_options:
               envoy.extensions.upstreams.http.v3.HttpProtocolOptions:
                   "@type": type.googleapis.com/envoy.extensions.upstreams.http.v3.HttpProtocolOptions

@@ -27,6 +27,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -983,4 +984,51 @@ func testIngressSnapshotContinuousEvents(t *testing.T, h *harness.H) {
 	svc = h.UpdateService(t, svc)
 	h.WaitStatus(t, c, h.ServiceURL(svc), http.StatusNotFound)
 	h.GetStatus(t, c, h.ServiceURL(v.svc), http.StatusOK)
+}
+
+const xdsReconnectBudget = 2 * time.Minute
+
+func testIngressXDSBlackhole(t *testing.T, h *harness.H) {
+	h.Require(t, capHostPortIngress)
+	requireBlackhole(t, h)
+	cmd := "sudo -n nsenter --net=/proc/$(pgrep -xo envoy)/ns/net iptables -t mangle -S INPUT"
+	if out, err := h.Output(t.Context(), cmd); err != nil {
+		t.Skipf("this host cannot blackhole the connections of Envoy: %s: %+v: %s", cmd, err, out)
+	}
+	c := h.HTTPNoRetry()
+	t.Cleanup(c.GetClient().CloseIdleConnections)
+	svc := h.CreateService(t, &corev1.Service{
+		Spec: &corev1.Service_Spec{
+			Mode: corev1.Service_Spec_HTTP,
+			Config: &corev1.Service_Spec_Config{
+				Upstream: &corev1.Service_Spec_Config_Upstream{
+					Type: &corev1.Service_Spec_Config_Upstream_Url{Url: "http://example.invalid"},
+				},
+			},
+		},
+	})
+	h.MustWaitService(t, svc.Metadata.Name)
+	h.WaitStatus(t, c, h.ServiceURL(svc), http.StatusNotFound)
+	k8sSvc, err := h.K8sC().CoreV1().Services(vutils.K8sNS).Get(t.Context(), "octelium-ingress", k8smetav1.GetOptions{})
+	require.Nil(t, err)
+	addr, err := netip.ParseAddr(k8sSvc.Spec.ClusterIP)
+	require.Nil(t, err)
+
+	h.BlackholeProcessConnections(t, "envoy", netip.AddrPortFrom(addr, 8080))
+	svc.Spec.IsPublic = true
+	svc = h.UpdateService(t, svc)
+	recovered := h.Within(t, "Envoy to replace the silently dropped connection to its control plane", xdsReconnectBudget,
+		func(ctx context.Context) error {
+			got, err := h.StatusOf(ctx, c, h.ServiceURL(svc))
+			if err != nil {
+				return err
+			}
+			if got != http.StatusUnauthorized {
+				return errUnexpectedStatus(got, http.StatusUnauthorized)
+			}
+			return nil
+		})
+	assert.Greater(t, recovered, 2*propagationBudget, "the connection to the control plane was not blackholed")
+	zap.L().Info("Envoy recovery after its control plane connection was silently dropped",
+		zap.Duration("recovered", recovered))
 }

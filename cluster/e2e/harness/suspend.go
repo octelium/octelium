@@ -123,3 +123,44 @@ func (h *H) BlackholeConnections(t *testing.T, c *Conn, remotePort uint16) {
 		})
 	}
 }
+
+func (h *H) BlackholeProcessConnections(t *testing.T, process string, remote netip.AddrPort) {
+	t.Helper()
+
+	bin := "iptables"
+	if !remote.Addr().Is4() {
+		bin = "ip6tables"
+	}
+
+	count := 0
+	for _, field := range strings.Fields(string(h.MustOutput(t, fmt.Sprintf("pgrep -x %s", process)))) {
+		pid, err := strconv.Atoi(field)
+		if err != nil {
+			t.Fatalf("Could not parse the pid of %s: %+v", process, err)
+		}
+
+		nsenter := fmt.Sprintf("sudo -n nsenter --net=/proc/%d/ns/net", pid)
+		out := h.MustOutput(t, fmt.Sprintf("%s ss -Htnp state established '( dst %s )'", nsenter, remote))
+
+		for _, addr := range establishedLocalAddrs(string(out), []int{pid}, remote.Port()) {
+			rule := fmt.Sprintf("INPUT -p tcp -s %s --sport %d --dport %d -j DROP",
+				remote.Addr(), remote.Port(), addr.Port())
+
+			h.MustRun(t, fmt.Sprintf("%s %s -t mangle -I %s", nsenter, bin, rule))
+			count++
+			zap.L().Debug("Blackholed the connection",
+				zap.String("process", process), zap.String("local", addr.String()))
+
+			t.Cleanup(func() {
+				if err := h.Run(context.Background(), fmt.Sprintf("%s %s -t mangle -D %s", nsenter, bin, rule)); err != nil {
+					zap.L().Warn("Could not remove the blackhole rule",
+						zap.String("rule", rule), zap.Error(err))
+				}
+			})
+		}
+	}
+
+	if count == 0 {
+		t.Fatalf("%s has no established connection to %s", process, remote)
+	}
+}
