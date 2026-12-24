@@ -18,8 +18,10 @@ package suite
 
 import (
 	"context"
+	"crypto/tls"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -141,9 +143,15 @@ func (v *vigilCtx) waitStatusAt(t *testing.T, path string, want int) {
 func newVigilCtx(t *testing.T, h *harness.H) *vigilCtx {
 	t.Helper()
 
+	return newVigilCtxHTTP(t, h, nil)
+}
+
+func newVigilCtxHTTP(t *testing.T, h *harness.H, cfg *corev1.Service_Spec_Config_HTTP) *vigilCtx {
+	t.Helper()
+
 	upstream := h.StartHTTPUpstream(t, nil)
 
-	svc := h.CreateService(t, &corev1.Service{
+	req := &corev1.Service{
 		Metadata: &metav1.Metadata{
 			Name: fmt.Sprintf("%s.default", utilrand.GetRandomStringCanonical(8)),
 		},
@@ -159,7 +167,11 @@ func newVigilCtx(t *testing.T, h *harness.H) *vigilCtx {
 				},
 			},
 		},
-	})
+	}
+	if cfg != nil {
+		req.Spec.Config.Type = &corev1.Service_Spec_Config_Http{Http: cfg}
+	}
+	svc := h.CreateService(t, req)
 
 	h.MustWaitService(t, svc.Metadata.Name)
 
@@ -176,6 +188,7 @@ func VigilRegressionPhases() []Phase {
 		{"VigilRetryReplay", testVigilRetryReplay},
 		{"VigilCacheResponseSafety", testVigilCacheResponseSafety},
 		{"VigilEscapedPathRewrite", testVigilEscapedPathRewrite},
+		{"VigilHTTP2StalledUploads", testVigilHTTP2StalledUploads},
 	}
 }
 
@@ -249,6 +262,109 @@ func testVigilRetryReplay(t *testing.T, h *harness.H) {
 						assert.Equal(t, payload, body)
 					}
 				})
+			}
+		})
+	}
+}
+
+func testVigilHTTP2StalledUploads(t *testing.T, h *harness.H) {
+	h.Require(t, capHostPortIngress)
+	v := newVigilCtxHTTP(t, h, &corev1.Service_Spec_Config_HTTP{ListenHTTP2: true})
+	v.svc.Spec.IsAnonymous = true
+	v.svc = h.UpdateService(t, v.svc)
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	const stalledUploads = 3
+	var stalled atomic.Int64
+	v.upstream.SetServeFn(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/stalled" {
+			stalled.Add(1)
+			select {
+			case <-r.Context().Done():
+			case <-ctx.Done():
+			}
+			return
+		}
+		io.Copy(io.Discard, r.Body)
+		io.WriteString(w, "ok")
+	})
+	roots, err := h.TLSRoots()
+	require.Nil(t, err)
+
+	routes := []struct {
+		name      string
+		url       string
+		addr      string
+		protocols func(p *http.Protocols)
+	}{
+		{"Published", v.url(""), v.conn.Addr(v.svc.Metadata.Name), func(p *http.Protocols) { p.SetUnencryptedHTTP2(true) }},
+		{"Ingress", h.ServiceURL(v.svc), h.IngressAddr(), func(p *http.Protocols) { p.SetHTTP2(true) }},
+	}
+	for _, route := range routes {
+		h.WaitStatus(t, h.HTTPNoRetry(), route.url, http.StatusOK)
+	}
+	for _, route := range routes {
+		t.Run(route.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(ctx)
+			t.Cleanup(cancel)
+			stalled.Store(0)
+
+			newClient := func(dials *atomic.Int64) *http.Client {
+				transport := &http.Transport{
+					Protocols:       &http.Protocols{},
+					TLSClientConfig: &tls.Config{RootCAs: roots, NextProtos: []string{"h2"}},
+					DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+						dials.Add(1)
+						dialer := net.Dialer{Timeout: 5 * time.Second}
+						return dialer.DialContext(ctx, network, route.addr)
+					},
+				}
+				route.protocols(transport.Protocols)
+				t.Cleanup(transport.CloseIdleConnections)
+				return &http.Client{Transport: transport}
+			}
+			do := func(ctx context.Context, c *http.Client, path string, size int64) (*http.Response, error) {
+				req, err := http.NewRequestWithContext(ctx, http.MethodPost, route.url+path, io.LimitReader(zeroReader{}, size))
+				if err != nil {
+					return nil, err
+				}
+				req.ContentLength = size
+				return c.Do(req)
+			}
+			check := func(c *http.Client) {
+				t.Helper()
+				ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+				defer cancel()
+				res, err := do(ctx, c, "/", 512*1024)
+				require.Nil(t, err)
+				defer res.Body.Close()
+				assert.Equal(t, http.StatusOK, res.StatusCode)
+				assert.Equal(t, 2, res.ProtoMajor)
+				body, err := io.ReadAll(res.Body)
+				require.Nil(t, err)
+				assert.Equal(t, "ok", string(body))
+			}
+
+			var dials atomic.Int64
+			c := newClient(&dials)
+			check(c)
+			for range stalledUploads {
+				go func() {
+					res, err := do(ctx, c, "/stalled", 64*1024*1024)
+					if err == nil {
+						res.Body.Close()
+					}
+				}()
+			}
+			require.Eventually(t, func() bool {
+				return stalled.Load() == stalledUploads
+			}, 30*time.Second, 100*time.Millisecond)
+			time.Sleep(5 * time.Second)
+
+			check(c)
+			assert.Equal(t, int64(1), dials.Load(), "the requests did not reuse the open HTTP/2 connection")
+			for range 16 {
+				check(newClient(&dials))
 			}
 		})
 	}

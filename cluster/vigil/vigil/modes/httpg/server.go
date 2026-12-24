@@ -74,6 +74,11 @@ import (
 
 const maxHeaderBytes = 32 * 1024
 
+const (
+	http2StreamWindowSize     = 1024 * 1024
+	http2ConnectionWindowSize = 4*1024*1024 - 1
+)
+
 type Server struct {
 	octovigilC *octovigilc.Client
 	vCache     *vcache.Cache
@@ -559,6 +564,10 @@ func (s *Server) serve(ctx context.Context) error {
 		s.srv.Protocols.SetHTTP1(true)
 		s.srv.Protocols.SetHTTP2(true)
 		s.srv.Protocols.SetUnencryptedHTTP2(true)
+		s.srv.HTTP2 = &http.HTTP2Config{
+			MaxReceiveBufferPerStream:     http2StreamWindowSize,
+			MaxReceiveBufferPerConnection: http2ConnectionWindowSize,
+		}
 	}
 
 	if svc.Spec.IsTLS {
