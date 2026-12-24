@@ -1159,3 +1159,78 @@ func testIngressXDSBlackhole(t *testing.T, h *harness.H) {
 	zap.L().Info("Envoy recovery after its control plane connection was silently dropped",
 		zap.Duration("recovered", recovered))
 }
+
+func testIngressDataPlaneRollout(t *testing.T, h *harness.H) {
+	h.Require(t, capHostPortIngress)
+	svc := h.CreateService(t, &corev1.Service{
+		Spec: &corev1.Service_Spec{
+			Mode:     corev1.Service_Spec_HTTP,
+			IsPublic: true,
+			Config: &corev1.Service_Spec_Config{
+				Upstream: &corev1.Service_Spec_Config_Upstream{
+					Type: &corev1.Service_Spec_Config_Upstream_Url{Url: "http://example.invalid"},
+				},
+			},
+		},
+	})
+	h.MustWaitService(t, svc.Metadata.Name)
+	address := h.ServiceURL(svc)
+	h.WaitStatus(t, h.HTTPNoRetry(), address, http.StatusUnauthorized)
+
+	pods, err := h.ComponentPods(t.Context(), "ingress-dataplane")
+	require.Nil(t, err)
+	old := make(map[string]bool)
+	for _, pod := range pods {
+		old[pod.Name] = true
+	}
+
+	type load struct {
+		name   string
+		http2  bool
+		result *harness.HTTPLoadResult
+		err    error
+	}
+	loads := []*load{{name: "HTTP1"}, {name: "HTTP2", http2: true}}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	var wg sync.WaitGroup
+	for _, l := range loads {
+		wg.Go(func() {
+			l.result, l.err = h.HTTPLoad(ctx, harness.HTTPLoadOpts{
+				URL: address, Workers: 4, Duration: 2 * harness.DeploymentBudget, Timeout: 10 * time.Second, HTTP2: l.http2,
+				Request: func(worker, iteration int) harness.HTTPRequestSpec {
+					harness.Sleep(ctx, 20*time.Millisecond)
+					return harness.HTTPRequestSpec{Class: "default"}
+				},
+			})
+		})
+	}
+
+	rollout := rolloutDeployments(t, h, "octelium-ingress-dataplane")
+	h.Eventually(t, "the replaced Envoy pods to be gone", harness.DeploymentBudget, func(ctx context.Context) error {
+		pods, err := h.ComponentPods(ctx, "ingress-dataplane")
+		if err != nil {
+			return err
+		}
+		for _, pod := range pods {
+			if old[pod.Name] {
+				return errors.Errorf("the pod %s is still present", pod.Name)
+			}
+		}
+		return nil
+	})
+	harness.Sleep(t.Context(), 2*time.Second)
+	cancel()
+	wg.Wait()
+
+	for _, l := range loads {
+		t.Run(l.name, func(t *testing.T) {
+			require.Nil(t, l.err)
+			t.Log(l.result.String())
+			assert.Zero(t, l.result.Failed(), "requests failed while Envoy was being replaced")
+			assert.Positive(t, l.result.Count("default", http.StatusUnauthorized))
+			assert.Zero(t, l.result.CountOther("default", http.StatusUnauthorized))
+		})
+	}
+	zap.L().Info("Envoy was replaced under load", zap.Duration("rollout", rollout))
+}

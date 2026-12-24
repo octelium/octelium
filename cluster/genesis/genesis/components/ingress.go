@@ -231,6 +231,8 @@ static_resources:
 
 ` + envoyOverloadManagerConfig
 
+const envoyPreStopScript = `printf 'POST /healthcheck/fail HTTP/1.1\r\nHost: localhost\r\n\r\n' > /dev/tcp/127.0.0.1/11011; sleep 20`
+
 func getEnvoyIngressDataPlaneConfig(o *CommonOpts) string {
 	if IsSPIFFEEnabled(o) {
 		return envoyGatewayConfigTemplateSPIFFE
@@ -474,6 +476,29 @@ func getIngressDataPlaneDeployment(o *CommonOpts) *appsv1.Deployment {
 								return ret
 							}(),
 
+							StartupProbe: &k8scorev1.Probe{
+								TimeoutSeconds:   2,
+								PeriodSeconds:    1,
+								FailureThreshold: 150,
+								ProbeHandler: k8scorev1.ProbeHandler{
+									HTTPGet: &k8scorev1.HTTPGetAction{
+										Path: "/ready",
+										Port: intstr.FromInt32(11012),
+									},
+								},
+							},
+
+							ReadinessProbe: &k8scorev1.Probe{
+								TimeoutSeconds:   4,
+								PeriodSeconds:    3,
+								FailureThreshold: 10,
+								ProbeHandler: k8scorev1.ProbeHandler{
+									TCPSocket: &k8scorev1.TCPSocketAction{
+										Port: intstr.FromInt32(8080),
+									},
+								},
+							},
+
 							LivenessProbe: &k8scorev1.Probe{
 								InitialDelaySeconds: 60,
 								TimeoutSeconds:      4,
@@ -483,6 +508,14 @@ func getIngressDataPlaneDeployment(o *CommonOpts) *appsv1.Deployment {
 									HTTPGet: &k8scorev1.HTTPGetAction{
 										Path: "/ready",
 										Port: intstr.FromInt32(11012),
+									},
+								},
+							},
+
+							Lifecycle: &k8scorev1.Lifecycle{
+								PreStop: &k8scorev1.LifecycleHandler{
+									Exec: &k8scorev1.ExecAction{
+										Command: []string{"bash", "-c", envoyPreStopScript},
 									},
 								},
 							},

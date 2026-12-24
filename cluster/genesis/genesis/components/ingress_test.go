@@ -19,9 +19,13 @@ package components
 import (
 	"context"
 	"fmt"
+	"net"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -429,6 +433,96 @@ func TestIngressEnvoyOverloadManager(t *testing.T) {
 				"envoy.overload_actions.stop_accepting_requests":  0.9,
 				"envoy.load_shed_points.tcp_listener_accept":      0.95,
 			}, thresholds)
+		})
+	}
+}
+
+func TestIngressDataPlaneProbes(t *testing.T) {
+	o := optsWithInstallation(nil)
+	o.Region = &corev1.Region{Metadata: &metav1.Metadata{Name: "default"}}
+	container := getIngressDataPlaneDeployment(o).Spec.Template.Spec.Containers[0]
+
+	require.NotNil(t, container.StartupProbe)
+	require.NotNil(t, container.ReadinessProbe)
+	require.NotNil(t, container.LivenessProbe)
+
+	assert.Equal(t, container.LivenessProbe.ProbeHandler, container.StartupProbe.ProbeHandler,
+		"Envoy only answers its health check after it has received both its listeners and its clusters")
+	assert.GreaterOrEqual(t,
+		container.StartupProbe.PeriodSeconds*container.StartupProbe.FailureThreshold,
+		container.LivenessProbe.InitialDelaySeconds+
+			container.LivenessProbe.PeriodSeconds*container.LivenessProbe.FailureThreshold,
+		"Envoy must have at least as much time to receive its config as it had with only a liveness probe")
+
+	require.NotNil(t, container.ReadinessProbe.TCPSocket)
+	assert.Equal(t, getIngressDataPlaneService(o).Spec.Ports[0].TargetPort,
+		container.ReadinessProbe.TCPSocket.Port)
+}
+
+func TestIngressDataPlanePreStop(t *testing.T) {
+	for _, spiffe := range []bool{false, true} {
+		t.Run(fmt.Sprint(spiffe), func(t *testing.T) {
+			o := ingressOpts(optsWithInstallation(spiffeInstallation(spiffe, "", "")))
+			spec := getIngressDataPlaneDeployment(o).Spec.Template.Spec
+			require.NotNil(t, spec.Containers[0].Lifecycle)
+			command := spec.Containers[0].Lifecycle.PreStop.Exec.Command
+			require.Len(t, command, 3)
+
+			gracePeriod := int64(k8scorev1.DefaultTerminationGracePeriodSeconds)
+			if spec.TerminationGracePeriodSeconds != nil {
+				gracePeriod = *spec.TerminationGracePeriodSeconds
+			}
+			_, arg, ok := strings.Cut(command[2], "sleep ")
+			require.True(t, ok)
+			drain, err := strconv.ParseInt(arg, 10, 64)
+			require.Nil(t, err)
+			assert.LessOrEqual(t, drain+5, gracePeriod)
+
+			var cfg struct {
+				Admin struct {
+					Address struct {
+						SocketAddress struct {
+							Address   string `json:"address"`
+							PortValue int    `json:"port_value"`
+						} `json:"socket_address"`
+					} `json:"address"`
+				} `json:"admin"`
+			}
+			require.Nil(t, yaml.Unmarshal([]byte(getEnvoyIngressDataPlaneConfig(o)), &cfg))
+			admin := cfg.Admin.Address.SocketAddress
+			adminPath := fmt.Sprintf("/dev/tcp/%s/%d;", admin.Address, admin.PortValue)
+			require.Contains(t, command[2], adminPath)
+
+			if _, err := exec.LookPath(command[0]); err != nil {
+				t.Skipf("%s is not installed", command[0])
+			}
+
+			requests := make(chan string, 1)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requests <- fmt.Sprintf("%s %s", r.Method, r.URL.Path)
+			}))
+			defer srv.Close()
+
+			run := func(addr net.Addr) error {
+				script := strings.Replace(command[2], adminPath,
+					fmt.Sprintf("/dev/tcp/127.0.0.1/%d;", addr.(*net.TCPAddr).Port), 1)
+				script = strings.Replace(script, "sleep "+arg, "sleep 0", 1)
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				defer cancel()
+				return exec.CommandContext(ctx, command[0], command[1], script).Run()
+			}
+
+			require.Nil(t, run(srv.Listener.Addr()))
+			select {
+			case got := <-requests:
+				assert.Equal(t, "POST /healthcheck/fail", got)
+			case <-time.After(10 * time.Second):
+				t.Fatal("the Envoy admin server has not received the request")
+			}
+
+			srv.Close()
+			assert.Nil(t, run(srv.Listener.Addr()),
+				"Envoy must still wait for its clients to leave when its admin server does not answer")
 		})
 	}
 }
