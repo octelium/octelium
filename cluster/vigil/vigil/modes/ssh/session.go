@@ -167,7 +167,7 @@ func (c *dctx) runSessionLoop(ctx context.Context,
 		otelutils.EmitAccessLog(logE)
 	}()
 
-	var upIODone, downIODone, exitStatusSent bool
+	var upIODone, downIODone, exitSent bool
 
 	drainUpstreamReqs := func() {
 		for upstreamReqs != nil {
@@ -185,9 +185,10 @@ func (c *dctx) runSessionLoop(ctx context.Context,
 				if err := c.handleSessionUpstreamReq(req, downstreamCh); err != nil {
 					zap.L().Debug("Upstream req error", zap.String("id", c.id), zap.Error(err))
 				}
-				if req.Type == "exit-status" {
-					exitStatusSent = true
-					zap.L().Debug("exit-status successfully sent", zap.String("id", c.id))
+				if isSessionExitReq(req) {
+					exitSent = true
+					zap.L().Debug("Session exit req successfully sent",
+						zap.String("id", c.id), zap.String("type", req.Type))
 				}
 			default:
 				return
@@ -220,9 +221,10 @@ func (c *dctx) runSessionLoop(ctx context.Context,
 			if err := c.handleSessionUpstreamReq(req, downstreamCh); err != nil {
 				zap.L().Debug("Downstream req error", zap.String("id", c.id), zap.Error(err))
 			}
-			if req.Type == "exit-status" {
-				exitStatusSent = true
-				zap.L().Debug("exit-status successfully sent", zap.String("id", c.id))
+			if isSessionExitReq(req) {
+				exitSent = true
+				zap.L().Debug("Session exit req successfully sent",
+					zap.String("id", c.id), zap.String("type", req.Type))
 			}
 
 		case <-upCopyDone:
@@ -236,8 +238,8 @@ func (c *dctx) runSessionLoop(ctx context.Context,
 
 		drainUpstreamReqs()
 
-		if exitStatusSent && upIODone {
-			zap.L().Debug("Exiting runSessionLoop after exit-status and upstream EOF", zap.String("id", c.id))
+		if exitSent && upIODone {
+			zap.L().Debug("Exiting runSessionLoop after session exit req and upstream EOF", zap.String("id", c.id))
 			return
 		}
 
@@ -246,10 +248,19 @@ func (c *dctx) runSessionLoop(ctx context.Context,
 			return
 		}
 
-		if downstreamReqs == nil && upstreamReqs == nil && upIODone {
-			zap.L().Debug("No more downstreamReqs and upstreamReqs. Exiting runSessionLoop", zap.String("id", c.id))
+		if upstreamReqs == nil && upIODone {
+			zap.L().Debug("Upstream channel is closed. Exiting runSessionLoop", zap.String("id", c.id))
 			return
 		}
+	}
+}
+
+func isSessionExitReq(req *ssh.Request) bool {
+	switch req.Type {
+	case "exit-status", "exit-signal":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -302,7 +313,7 @@ func (c *dctx) handleSessionDownstreamReq(req *ssh.Request, ch ssh.Channel, sess
 func (c *dctx) handleSessionUpstreamReq(req *ssh.Request, ch ssh.Channel) error {
 	zap.L().Debug("New session req", zap.String("id", c.id), zap.String("type", req.Type))
 	switch req.Type {
-	case "pty-req", "shell", "exec", "window-change", "exit-status", "signal", "env", "subsystem":
+	case "pty-req", "shell", "exec", "window-change", "exit-status", "exit-signal", "signal", "env", "subsystem":
 		ok, err := ch.SendRequest(req.Type, req.WantReply, req.Payload)
 		if err != nil {
 			return err

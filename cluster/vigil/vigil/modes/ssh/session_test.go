@@ -42,6 +42,13 @@ type tstExitStatus struct {
 	Status uint32
 }
 
+type tstExitSignal struct {
+	Signal     string
+	CoreDumped bool
+	Error      string
+	Lang       string
+}
+
 func tstPayload(n int) []byte {
 	ret := make([]byte, n)
 	for i := range ret {
@@ -175,10 +182,11 @@ func tstAcceptChannel(chans <-chan ssh.NewChannel) <-chan *tstAcceptedChannel {
 }
 
 type tstSessionProxy struct {
-	sess    *ssh.Session
-	srvCh   ssh.Channel
-	srvReqs <-chan *ssh.Request
-	doneCh  chan struct{}
+	sess           *ssh.Session
+	upstreamClient *ssh.Client
+	srvCh          ssh.Channel
+	srvReqs        <-chan *ssh.Request
+	doneCh         chan struct{}
 }
 
 func newTstSessionProxy(t *testing.T, ctx context.Context, c *dctx) *tstSessionProxy {
@@ -202,10 +210,11 @@ func newTstSessionProxy(t *testing.T, ctx context.Context, c *dctx) *tstSessionP
 	require.Nil(t, upstream.err, "%+v", upstream.err)
 
 	ret := &tstSessionProxy{
-		sess:    sess,
-		srvCh:   upstream.ch,
-		srvReqs: upstream.reqs,
-		doneCh:  make(chan struct{}),
+		sess:           sess,
+		upstreamClient: upstreamClient,
+		srvCh:          upstream.ch,
+		srvReqs:        upstream.reqs,
+		doneCh:         make(chan struct{}),
 	}
 
 	go func() {
@@ -250,6 +259,13 @@ func tstSendExitStatus(ch ssh.Channel, status uint32) {
 	ch.SendRequest("exit-status", false, ssh.Marshal(&tstExitStatus{Status: status}))
 }
 
+func tstSendExitSignal(ch ssh.Channel, signal, msg string) {
+	ch.SendRequest("exit-signal", false, ssh.Marshal(&tstExitSignal{
+		Signal: signal,
+		Error:  msg,
+	}))
+}
+
 type tstSessionResult struct {
 	stdout []byte
 	stderr []byte
@@ -257,6 +273,23 @@ type tstSessionResult struct {
 }
 
 func tstRunSession(t *testing.T, c *dctx, stdin []byte,
+	fn func(ch ssh.Channel, cmd string)) *tstSessionResult {
+	return tstRunSessionProxy(t, c, func(proxy *tstSessionProxy) {
+		if stdin != nil {
+			proxy.sess.Stdin = bytes.NewReader(stdin)
+		}
+	}, fn)
+}
+
+func tstRunSessionOpenStdin(t *testing.T, c *dctx,
+	fn func(ch ssh.Channel, cmd string)) *tstSessionResult {
+	return tstRunSessionProxy(t, c, func(proxy *tstSessionProxy) {
+		_, err := proxy.sess.StdinPipe()
+		require.Nil(t, err, "%+v", err)
+	}, fn)
+}
+
+func tstRunSessionProxy(t *testing.T, c *dctx, setup func(proxy *tstSessionProxy),
 	fn func(ch ssh.Channel, cmd string)) *tstSessionResult {
 	ctx, cancelFn := context.WithCancel(context.Background())
 	defer cancelFn()
@@ -268,9 +301,7 @@ func tstRunSession(t *testing.T, c *dctx, stdin []byte,
 
 	proxy.sess.Stdout = &stdout
 	proxy.sess.Stderr = &stderr
-	if stdin != nil {
-		proxy.sess.Stdin = bytes.NewReader(stdin)
-	}
+	setup(proxy)
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -456,6 +487,172 @@ func TestRunSessionLoop(t *testing.T) {
 
 		assert.NotNil(t, res.err)
 		assert.Equal(t, stderr, res.stderr)
+	})
+}
+
+func TestRunSessionLoopExit(t *testing.T) {
+
+	requireExitSignal := func(t *testing.T, err error, signal, msg string) {
+		exitErr, ok := err.(*ssh.ExitError)
+		require.True(t, ok, "%+v", err)
+		assert.Equal(t, signal, exitErr.Signal())
+		assert.Equal(t, msg, exitErr.Msg())
+	}
+
+	requireExitMissing := func(t *testing.T, err error) {
+		_, ok := err.(*ssh.ExitMissingError)
+		require.True(t, ok, "%+v", err)
+	}
+
+	t.Run("ExitSignal", func(t *testing.T) {
+		stdout := []byte(utilrand.GetRandomStringCanonical(32))
+		stderr := []byte(utilrand.GetRandomStringCanonical(32))
+		msg := utilrand.GetRandomStringCanonical(12)
+
+		res := tstRunSession(t, newTstDctx(t, false), nil, func(ch ssh.Channel, cmd string) {
+			ch.Write(stdout)
+			ch.Stderr().Write(stderr)
+			tstSendExitSignal(ch, "TERM", msg)
+			ch.Close()
+		})
+
+		requireExitSignal(t, res.err, "TERM", msg)
+		assert.Equal(t, stdout, res.stdout)
+		assert.Equal(t, stderr, res.stderr)
+	})
+
+	t.Run("ExitSignalOpenStdin", func(t *testing.T) {
+		stdout := []byte(utilrand.GetRandomStringCanonical(32))
+		stderr := []byte(utilrand.GetRandomStringCanonical(32))
+		msg := utilrand.GetRandomStringCanonical(12)
+
+		res := tstRunSessionOpenStdin(t, newTstDctx(t, false), func(ch ssh.Channel, cmd string) {
+			ch.Write(stdout)
+			ch.Stderr().Write(stderr)
+			tstSendExitSignal(ch, "KILL", msg)
+			ch.Close()
+		})
+
+		requireExitSignal(t, res.err, "KILL", msg)
+		assert.Equal(t, stdout, res.stdout)
+		assert.Equal(t, stderr, res.stderr)
+	})
+
+	t.Run("ExitSignalWithoutClose", func(t *testing.T) {
+		res := tstRunSessionOpenStdin(t, newTstDctx(t, false), func(ch ssh.Channel, cmd string) {
+			tstSendExitSignal(ch, "KILL", "")
+			ch.CloseWrite()
+		})
+
+		requireExitSignal(t, res.err, "KILL", "")
+	})
+
+	t.Run("OutputAfterExitSignal", func(t *testing.T) {
+		stdout := tstPayload(4 * 1024 * 1024)
+
+		res := tstRunSessionOpenStdin(t, newTstDctx(t, true), func(ch ssh.Channel, cmd string) {
+			tstSendExitSignal(ch, "KILL", "")
+			ch.Write(stdout)
+			ch.Close()
+		})
+
+		requireExitSignal(t, res.err, "KILL", "")
+		assert.True(t, bytes.Equal(stdout, res.stdout))
+	})
+
+	t.Run("ExitStatusOpenStdin", func(t *testing.T) {
+		res := tstRunSessionOpenStdin(t, newTstDctx(t, false), func(ch ssh.Channel, cmd string) {
+			tstSendExitStatus(ch, 7)
+			ch.Close()
+		})
+
+		exitErr, ok := res.err.(*ssh.ExitError)
+		require.True(t, ok, "%+v", res.err)
+		assert.Equal(t, 7, exitErr.ExitStatus())
+	})
+
+	t.Run("UpstreamCloseWithoutExit", func(t *testing.T) {
+		stdout := tstPayload(2 * 1024 * 1024)
+		stderr := tstPayload(1024 * 1024)
+
+		res := tstRunSessionOpenStdin(t, newTstDctx(t, true), func(ch ssh.Channel, cmd string) {
+			ch.Write(stdout)
+			ch.Stderr().Write(stderr)
+			ch.Close()
+		})
+
+		requireExitMissing(t, res.err)
+		assert.True(t, bytes.Equal(stdout, res.stdout))
+		assert.True(t, bytes.Equal(stderr, res.stderr))
+	})
+
+	t.Run("UpstreamConnClose", func(t *testing.T) {
+		var upstreamClient *ssh.Client
+
+		res := tstRunSessionProxy(t, newTstDctx(t, false), func(proxy *tstSessionProxy) {
+			_, err := proxy.sess.StdinPipe()
+			require.Nil(t, err, "%+v", err)
+			upstreamClient = proxy.upstreamClient
+		}, func(ch ssh.Channel, cmd string) {
+			upstreamClient.Close()
+		})
+
+		require.NotNil(t, res.err)
+	})
+
+	t.Run("UpstreamEOFKeepsSession", func(t *testing.T) {
+		ctx, cancelFn := context.WithCancel(context.Background())
+		defer cancelFn()
+
+		stdin := tstPayload(64 * 1024)
+		receivedCh := make(chan []byte, 1)
+
+		proxy := newTstSessionProxy(t, ctx, newTstDctx(t, false))
+		proxy.handleExec(func(ch ssh.Channel, cmd string) {
+			ch.CloseWrite()
+			received := make([]byte, len(stdin))
+			io.ReadFull(ch, received)
+			receivedCh <- received
+			tstSendExitStatus(ch, 7)
+			ch.Close()
+		})
+
+		stdinPipe, err := proxy.sess.StdinPipe()
+		require.Nil(t, err, "%+v", err)
+		stdoutPipe, err := proxy.sess.StdoutPipe()
+		require.Nil(t, err, "%+v", err)
+
+		require.Nil(t, proxy.sess.Start(utilrand.GetRandomStringCanonical(6)))
+
+		stdout, err := io.ReadAll(stdoutPipe)
+		require.Nil(t, err, "%+v", err)
+		assert.Empty(t, stdout)
+
+		select {
+		case <-proxy.doneCh:
+			t.Fatalf("The session loop ended by the upstream EOF")
+		case <-time.After(300 * time.Millisecond):
+		}
+
+		_, err = stdinPipe.Write(stdin)
+		require.Nil(t, err, "%+v", err)
+
+		select {
+		case received := <-receivedCh:
+			assert.True(t, bytes.Equal(stdin, received))
+		case <-time.After(sshCommandTimeout):
+			t.Fatalf("Timed out while waiting for the upstream stdin")
+		}
+
+		exitErr, ok := proxy.sess.Wait().(*ssh.ExitError)
+		require.True(t, ok)
+		assert.Equal(t, 7, exitErr.ExitStatus())
+
+		select {
+		case <-proxy.doneCh:
+		case <-time.After(sshCommandTimeout):
+			t.Fatalf("Timed out while waiting for the session loop to exit")
+		}
 	})
 }
 
