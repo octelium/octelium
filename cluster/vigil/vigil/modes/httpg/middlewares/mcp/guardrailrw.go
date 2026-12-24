@@ -25,6 +25,7 @@ import (
 	"sync"
 
 	"github.com/octelium/octelium/apis/main/corev1"
+	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/httputils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares/commonguardrail"
 	"go.uber.org/zap"
@@ -44,6 +45,7 @@ type guardResponseWriter struct {
 	isPassthrough bool
 	isResolved    bool
 	isSSE         bool
+	isEncoded     bool
 	isOverflowed  bool
 
 	buf bytes.Buffer
@@ -95,6 +97,7 @@ func (rw *guardResponseWriter) resolve() {
 	mediaType := strings.TrimSpace(
 		strings.Split(rw.Header().Get("Content-Type"), ";")[0])
 	rw.isSSE = strings.EqualFold(mediaType, "text/event-stream")
+	rw.isEncoded = httputils.IsContentEncoded(rw.Header())
 
 	rw.Header().Del("Content-Length")
 }
@@ -163,6 +166,12 @@ func (rw *guardResponseWriter) finish() {
 
 	body := rw.buf.Bytes()
 
+	if rw.isEncoded && len(body) > 0 {
+		zap.L().Warn("The MCP response could not be decoded by a Guardrail")
+		rw.writeBlocked(rw.actives[0])
+		return
+	}
+
 	var messages [][]byte
 	if rw.isSSE {
 		messages = extractSSEMessages(body)
@@ -224,6 +233,7 @@ func (rw *guardResponseWriter) writeBlocked(active *activeGuardrail) {
 
 	hdr := rw.Header()
 	hdr.Del("Content-Length")
+	hdr.Del("Content-Encoding")
 	hdr.Del("Transfer-Encoding")
 
 	WriteError(rw.ResponseWriter, &WriteErrorOpts{

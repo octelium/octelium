@@ -228,6 +228,8 @@ func (s *Server) getProxy(ctx context.Context) (http.Handler, error) {
 				outReq.ProtoMinor = 1
 			}
 
+			removeAcceptEncoding(outReq, svc)
+
 			applyForwardedHeaders(
 				pr,
 				svc,
@@ -314,6 +316,19 @@ func (s *Server) getProxy(ctx context.Context) (http.Handler, error) {
 		},
 	}
 	return ret, nil
+}
+
+func removeAcceptEncoding(outReq *http.Request, svc *corev1.Service) {
+	if !ucorev1.ToService(svc).IsLLM() && !ucorev1.ToService(svc).IsMCP() {
+		return
+	}
+
+	if vals := outReq.Header.Values("Accept-Encoding"); len(vals) == 1 &&
+		strings.EqualFold(strings.TrimSpace(vals[0]), "identity") {
+		return
+	}
+
+	outReq.Header.Del("Accept-Encoding")
 }
 
 type downstreamBody struct {

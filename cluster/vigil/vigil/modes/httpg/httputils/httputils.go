@@ -36,6 +36,19 @@ func GetHeaders(arg map[string][]string) map[string]string {
 	return ret
 }
 
+func IsContentEncoded(hdr http.Header) bool {
+	for _, val := range hdr.Values("Content-Encoding") {
+		for _, encoding := range strings.Split(val, ",") {
+			encoding = strings.TrimSpace(encoding)
+			if encoding != "" && !strings.EqualFold(encoding, "identity") {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
 func IsHTMLPage(req *http.Request) bool {
 
 	return strings.Contains(req.Header.Get("Accept"), "text/html") && req.Method == "GET"

@@ -45,6 +45,7 @@ type guardResponseWriter struct {
 	isResolved    bool
 	isSSE         bool
 	isEventStream bool
+	isEncoded     bool
 	isOverflowed  bool
 
 	buf bytes.Buffer
@@ -97,6 +98,7 @@ func (rw *guardResponseWriter) resolve() {
 		strings.Split(rw.Header().Get("Content-Type"), ";")[0])
 	rw.isSSE = strings.EqualFold(mediaType, "text/event-stream")
 	rw.isEventStream = strings.EqualFold(mediaType, httputils.LLMEventStreamMediaType)
+	rw.isEncoded = httputils.IsContentEncoded(rw.Header())
 
 	rw.Header().Del("Content-Length")
 }
@@ -188,6 +190,8 @@ func (rw *guardResponseWriter) finish() {
 
 func (rw *guardResponseWriter) responseText(body []byte) (string, bool) {
 	switch {
+	case rw.isEncoded:
+		return "", len(body) == 0
 	case rw.isSSE:
 		return extractSSEText(body), true
 	case rw.isEventStream:
@@ -238,6 +242,7 @@ func (rw *guardResponseWriter) writeBlocked(active *activeGuardrail,
 
 	hdr := rw.Header()
 	hdr.Del("Content-Length")
+	hdr.Del("Content-Encoding")
 	hdr.Del("Transfer-Encoding")
 
 	WriteError(rw.ResponseWriter, &WriteErrorOpts{

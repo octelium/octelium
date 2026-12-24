@@ -363,10 +363,9 @@ func (m *semanticCache) store(ctx context.Context,
 	}
 
 	data, err := json.Marshal(&cacheEntry{
-		Status:          res.statusCode,
-		ContentType:     res.contentType,
-		ContentEncoding: res.contentEncoding,
-		Body:            res.body,
+		Status:      res.statusCode,
+		ContentType: res.contentType,
+		Body:        res.body,
 	})
 	if err != nil {
 		return
@@ -406,9 +405,6 @@ func (m *semanticCache) writeEntry(w http.ResponseWriter,
 	hdr := w.Header()
 	if entry.ContentType != "" {
 		hdr.Set("Content-Type", entry.ContentType)
-	}
-	if entry.ContentEncoding != "" {
-		hdr.Set("Content-Encoding", entry.ContentEncoding)
 	}
 	hdr.Del("Content-Length")
 
@@ -454,7 +450,7 @@ func decodeCacheEntry(data []byte) *cacheEntry {
 		return nil
 	}
 
-	if len(ret.Body) == 0 {
+	if len(ret.Body) == 0 || ret.ContentEncoding != "" {
 		return nil
 	}
 

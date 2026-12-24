@@ -1268,6 +1268,61 @@ func TestGuardrailResponseStream(t *testing.T) {
 	assert.NotContains(t, res.body, "AKIADEADBEEFDEADBEEF")
 }
 
+func TestGuardrailResponseEncoding(t *testing.T) {
+	newOpts := func(contentType, encoding, body string) *pluginOpts {
+		return &pluginOpts{
+			body: chatBody,
+			upstream: func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", contentType)
+				w.Header().Set("Content-Encoding", encoding)
+				if body != "" {
+					w.Write([]byte(body))
+				}
+			},
+			plugins: []*corev1.Service_Spec_Config_LLM_Plugin{
+				newGuardrailPlugin("leak",
+					corev1.Service_Spec_Config_LLM_Plugin_Guardrail_RESPONSE,
+					&corev1.Service_Spec_Config_LLM_Plugin_Guardrail_Pattern{
+						Match: &corev1.Service_Spec_Config_LLM_Plugin_Guardrail_Pattern_Secrets_{
+							Secrets: &corev1.Service_Spec_Config_LLM_Plugin_Guardrail_Pattern_Secrets{},
+						},
+					}),
+			},
+		}
+	}
+
+	for _, contentType := range []string{
+		"application/json", "text/event-stream", httputils.LLMEventStreamMediaType,
+	} {
+		for _, encoding := range []string{"gzip", "br", "zstd", "identity, gzip"} {
+			res := servePlugins(t, newOpts(contentType, encoding, "encoded"))
+
+			assert.True(t, res.isNext)
+			assert.Equal(t, http.StatusForbidden, res.code, contentType, encoding)
+			assert.NotContains(t, res.body, "encoded")
+			assert.Empty(t, res.header.Get("Content-Encoding"))
+			assert.Equal(t, corev1.AccessLog_Entry_Info_LLM_Guardrail_ERROR,
+				res.reqCtx.LLMGuardrails[0].Result)
+			assert.True(t, res.reqCtx.LLMResponseDenied)
+		}
+
+		res := servePlugins(t, newOpts(contentType, "gzip", ""))
+		assert.Equal(t, http.StatusOK, res.code)
+		assert.Equal(t, "gzip", res.header.Get("Content-Encoding"))
+	}
+
+	res := servePlugins(t, newOpts("application/json", "identity",
+		`{"choices":[{"message":{"role":"assistant","content":"all good"}}]}`))
+	assert.Equal(t, http.StatusOK, res.code)
+	assert.Contains(t, res.body, "all good")
+
+	res = servePlugins(t, newOpts("application/json", "identity",
+		`{"choices":[{"message":{"role":"assistant","content":"the key is AKIADEADBEEFDEADBEEF"}}]}`))
+	assert.Equal(t, http.StatusForbidden, res.code)
+	assert.Equal(t, corev1.AccessLog_Entry_Info_LLM_Guardrail_DENIED,
+		res.reqCtx.LLMGuardrails[0].Result)
+}
+
 func TestPluginConditionError(t *testing.T) {
 
 	plugin := newPlugin("sys", &corev1.Service_Spec_Config_LLM_Plugin_Prompt{

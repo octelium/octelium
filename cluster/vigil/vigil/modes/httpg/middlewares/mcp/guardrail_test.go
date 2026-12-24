@@ -43,6 +43,7 @@ type guardrailResult struct {
 	code     int
 	errCode  int
 	body     string
+	header   http.Header
 	upstream map[string]any
 	reqCtx   *middlewares.RequestContext
 }
@@ -173,6 +174,7 @@ func serveGuardrail(t *testing.T, o *guardrailOpts) *guardrailResult {
 
 	ret.code = rw.Result().StatusCode
 	ret.body = rw.Body.String()
+	ret.header = rw.Result().Header
 
 	if !ret.isNext || ret.code == http.StatusForbidden {
 		parsed := map[string]any{}
@@ -544,6 +546,51 @@ func TestGuardrailResponseStream(t *testing.T) {
 
 	assert.Equal(t, http.StatusForbidden, res.code)
 	assert.NotContains(t, res.body, githubToken)
+}
+
+func TestGuardrailResponseEncoding(t *testing.T) {
+	newOpts := func(contentType, encoding, body string) *guardrailOpts {
+		return &guardrailOpts{
+			body: newToolCallBody(`{"query":"clean"}`),
+			upstream: func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", contentType)
+				w.Header().Set("Content-Encoding", encoding)
+				if body != "" {
+					w.Write([]byte(body))
+				}
+			},
+			plugins: []*corev1.Service_Spec_Config_MCP_Plugin{
+				newGuardrailPlugin("g1", &corev1.Service_Spec_Config_MCP_Plugin_Guardrail{
+					Leg: corev1.Service_Spec_Config_MCP_Plugin_Guardrail_RESPONSE,
+					Patterns: []*corev1.Service_Spec_Config_LLM_Plugin_Guardrail_Pattern{
+						newSecretsPattern(
+							corev1.Service_Spec_Config_LLM_Plugin_Guardrail_Pattern_DENY),
+					},
+				}),
+			},
+		}
+	}
+
+	for _, contentType := range []string{"application/json", "text/event-stream"} {
+		for _, encoding := range []string{"gzip", "br", "zstd", "identity, gzip"} {
+			res := serveGuardrail(t, newOpts(contentType, encoding, "encoded"))
+
+			assert.True(t, res.isNext)
+			assert.Equal(t, http.StatusForbidden, res.code, contentType, encoding)
+			assert.Equal(t, ErrCodeGuardrail, res.errCode)
+			assert.NotContains(t, res.body, "encoded")
+			assert.Empty(t, res.header.Get("Content-Encoding"))
+		}
+
+		res := serveGuardrail(t, newOpts(contentType, "gzip", ""))
+		assert.Equal(t, http.StatusOK, res.code)
+		assert.Equal(t, "gzip", res.header.Get("Content-Encoding"))
+	}
+
+	res := serveGuardrail(t, newOpts("application/json", "identity",
+		`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"all good"}]}}`))
+	assert.Equal(t, http.StatusOK, res.code)
+	assert.Contains(t, res.body, "all good")
 }
 
 func TestGuardrailStructuredContent(t *testing.T) {

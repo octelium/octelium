@@ -20,6 +20,8 @@ import (
 	"bytes"
 	"net/http"
 	"sync"
+
+	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/httputils"
 )
 
 type cacheResponseWriter struct {
@@ -36,10 +38,9 @@ type cacheResponseWriter struct {
 }
 
 type storedResponse struct {
-	statusCode      int
-	contentType     string
-	contentEncoding string
-	body            []byte
+	statusCode  int
+	contentType string
+	body        []byte
 }
 
 func (rw *cacheResponseWriter) Unwrap() http.ResponseWriter {
@@ -57,8 +58,8 @@ func (rw *cacheResponseWriter) WriteHeader(statusCode int) {
 		rw.hdrWritten = true
 		rw.res.statusCode = statusCode
 		rw.res.contentType = rw.Header().Get("Content-Type")
-		rw.res.contentEncoding = rw.Header().Get("Content-Encoding")
-		rw.isStorable = rw.isStorable && statusCode >= 200 && statusCode <= 299
+		rw.isStorable = rw.isStorable && statusCode >= 200 && statusCode <= 299 &&
+			!httputils.IsContentEncoded(rw.Header())
 	}
 	rw.mu.Unlock()
 

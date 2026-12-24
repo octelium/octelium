@@ -34,6 +34,7 @@ import (
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares"
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 )
 
@@ -1034,16 +1035,12 @@ func TestSemanticCacheContentEncoding(t *testing.T) {
 	embedding := newFakeEmbeddings(nil)
 	vectorC := newFakeVector()
 
-	newOpts := func() *pluginOpts {
+	newOpts := func(upstream http.HandlerFunc) *pluginOpts {
 		return &pluginOpts{
 			body:      newChatBody("What is Octelium?"),
 			embedding: embedding,
 			vectorC:   vectorC,
-			upstream: func(w http.ResponseWriter, r *http.Request) {
-				w.Header().Set("Content-Type", "application/json")
-				w.Header().Set("Content-Encoding", "gzip")
-				w.Write([]byte("\x1f\x8b\x08\x00compressed"))
-			},
+			upstream:  upstream,
 			plugins: []*corev1.Service_Spec_Config_LLM_Plugin{
 				newSemanticCachePlugin(nil),
 			},
@@ -1051,14 +1048,42 @@ func TestSemanticCacheContentEncoding(t *testing.T) {
 		}
 	}
 
-	servePlugins(t, newOpts())
+	for range 2 {
+		res := servePlugins(t, newOpts(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Content-Encoding", "gzip")
+			w.Write([]byte("\x1f\x8b\x08\x00compressed"))
+		}))
 
-	res := servePlugins(t, newOpts())
+		assert.True(t, res.isNext)
+		assert.Equal(t, "gzip", res.header.Get("Content-Encoding"))
+		assert.Equal(t, "\x1f\x8b\x08\x00compressed", res.body)
+		assert.Equal(t, 0, vectorC.count())
+	}
 
+	servePlugins(t, newOpts(upstreamCompletion("An access platform")))
+	require.Equal(t, 1, vectorC.count())
+
+	for _, entries := range vectorC.entries {
+		legacy := map[string]any{}
+		require.Nil(t, json.Unmarshal(entries[0].data, &legacy))
+		legacy["contentEncoding"] = "gzip"
+		data, err := json.Marshal(legacy)
+		require.Nil(t, err)
+		entries[0].data = data
+	}
+
+	res := servePlugins(t, newOpts(upstreamCompletion("A zero trust platform")))
+	assert.True(t, res.isNext)
+	assert.Equal(t, "MISS", res.header.Get("X-Cache"))
+	assert.Contains(t, res.body, "A zero trust platform")
+	assert.Equal(t, 1, vectorC.count())
+
+	res = servePlugins(t, newOpts(nil))
 	assert.False(t, res.isNext)
-	assert.Equal(t, "gzip", res.header.Get("Content-Encoding"))
-	assert.Equal(t, "application/json", res.header.Get("Content-Type"))
-	assert.Equal(t, "\x1f\x8b\x08\x00compressed", res.body)
+	assert.Equal(t, "HIT", res.header.Get("X-Cache"))
+	assert.Empty(t, res.header.Get("Content-Encoding"))
+	assert.Contains(t, res.body, "A zero trust platform")
 }
 
 func TestSemanticCachePartialStream(t *testing.T) {

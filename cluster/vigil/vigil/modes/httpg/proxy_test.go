@@ -78,6 +78,42 @@ func TestEnvoyHeadersRemoved(t *testing.T) {
 	}
 }
 
+func TestRemoveAcceptEncoding(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode corev1.Service_Spec_Mode
+		in   []string
+		out  []string
+	}{
+		{"LLM", corev1.Service_Spec_LLM, []string{"gzip, br"}, nil},
+		{"MCP", corev1.Service_Spec_MCP, []string{"gzip, br"}, nil},
+		{"Unset", corev1.Service_Spec_LLM, nil, nil},
+		{"Identity", corev1.Service_Spec_LLM, []string{"identity"}, []string{"identity"}},
+		{"IdentityRefused", corev1.Service_Spec_LLM, []string{"identity;q=0"}, nil},
+		{"IdentityAndGzip", corev1.Service_Spec_LLM, []string{"identity, gzip"}, nil},
+		{"IdentityAndGzipLines", corev1.Service_Spec_MCP, []string{"identity", "gzip"}, nil},
+		{"HTTP", corev1.Service_Spec_HTTP, []string{"gzip, br"}, []string{"gzip, br"}},
+		{"WEB", corev1.Service_Spec_WEB, []string{"gzip", "br"}, []string{"gzip", "br"}},
+		{"KUBERNETES", corev1.Service_Spec_KUBERNETES, []string{"gzip"}, []string{"gzip"}},
+		{"GRPC", corev1.Service_Spec_GRPC, []string{"gzip"}, []string{"gzip"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pr := newForwardedProxyRequest(t, nil)
+			if tc.in != nil {
+				pr.In.Header["Accept-Encoding"] = tc.in
+				pr.Out.Header["Accept-Encoding"] = tc.in
+			}
+
+			svc := newForwardedSvc(false)
+			svc.Spec.Mode = tc.mode
+			removeAcceptEncoding(pr.Out, svc)
+
+			assert.Equal(t, tc.out, pr.Out.Header.Values("Accept-Encoding"))
+			assert.Equal(t, tc.in, pr.In.Header.Values("Accept-Encoding"))
+		})
+	}
+}
+
 func TestForwardedClientCertRemoved(t *testing.T) {
 	for _, mode := range []corev1.Service_Spec_Config_HTTP_Header_ForwardedMode{
 		corev1.Service_Spec_Config_HTTP_Header_UNSET,
