@@ -391,12 +391,42 @@ func (wg *Wg) doUpdateGatewayKey(ctx context.Context) error {
 	}
 
 	if time.Now().After(gw.Status.Wireguard.KeyRotatedAt.AsTime().Add(rotationDuration)) {
-		if err := wg.doRotateKey(ctx, gw); err != nil {
-			return err
+		err := wg.doRotateKey(ctx, gw)
+		if err == nil {
+			return nil
 		}
+
+		if err := wg.doSyncGatewayKey(ctx); err != nil {
+			zap.L().Warn("Could not doSyncGatewayKey",
+				zap.String("gw", gw.Metadata.Name), zap.Error(err))
+		}
+
+		return err
 	}
 
-	return nil
+	return wg.doSyncGatewayKey(ctx)
+}
+
+func (wg *Wg) doSyncGatewayKey(ctx context.Context) error {
+
+	gw, err := wg.octeliumC.CoreC().GetGateway(ctx, &rmetav1.GetOptions{Name: wg.gwName})
+	if err != nil {
+		return err
+	}
+
+	dev, err := wg.client.Device(devName)
+	if err != nil {
+		return err
+	}
+
+	if gw.Status.Wireguard.PublicKey == dev.PublicKey.String() {
+		return nil
+	}
+
+	zap.L().Warn("The Gateway public key does not match the wg dev. Rotating the wg key",
+		zap.String("gw", gw.Metadata.Name))
+
+	return wg.doRotateKey(ctx, gw)
 }
 
 func (wg *Wg) doRotateKey(ctx context.Context, gw *corev1.Gateway) error {

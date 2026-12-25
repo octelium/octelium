@@ -40,6 +40,7 @@ import (
 	"github.com/octelium/octelium/cluster/gwagent/gwagent/gw"
 	gwtests "github.com/octelium/octelium/cluster/gwagent/internal/tests"
 	"github.com/octelium/octelium/pkg/common/pbutils"
+	"github.com/octelium/octelium/pkg/grpcerr"
 	"github.com/octelium/octelium/pkg/utils/utilrand"
 	"github.com/octelium/octelium/pkg/utils/wgpsk"
 	"github.com/stretchr/testify/assert"
@@ -788,8 +789,9 @@ func (c *tstWGClient) CoreV1Utils() octeliumc.CoreV1Utils {
 
 type tstWGCoreClient struct {
 	rcorev1.ResourceServiceClient
-	getErr    error
-	updateErr error
+	getErr      error
+	updateErr   error
+	lostReplies int
 }
 
 func (c *tstWGCoreClient) GetGateway(ctx context.Context, opts *rmetav1.GetOptions,
@@ -802,7 +804,17 @@ func (c *tstWGCoreClient) GetGateway(ctx context.Context, opts *rmetav1.GetOptio
 
 func (c *tstWGCoreClient) UpdateGateway(ctx context.Context, gw *corev1.Gateway,
 	_ ...grpc.CallOption) (*corev1.Gateway, error) {
-	return nil, c.updateErr
+	if c.updateErr != nil {
+		return nil, c.updateErr
+	}
+
+	ret, err := c.ResourceServiceClient.UpdateGateway(ctx, gw)
+	if err != nil || c.lostReplies == 0 {
+		return ret, err
+	}
+
+	c.lostReplies--
+	return c.ResourceServiceClient.UpdateGateway(ctx, gw)
 }
 
 type tstWGUtils struct {
@@ -909,10 +921,62 @@ func TestWgKeyRotation(t *testing.T) {
 		assert.Equal(t, before.PublicKey.String(), stored.Status.Wireguard.PublicKey)
 	})
 
+	for _, tc := range []struct {
+		name        string
+		lostReplies int
+		isSynced    bool
+	}{
+		{name: "lostReply", lostReplies: 1, isSynced: true},
+		{name: "lostReplies", lostReplies: 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			gw, err := client.CoreC().GetGateway(ctx, &rmetav1.GetOptions{Name: ctl.gwName})
+			require.Nil(t, err)
+			gw.Status.Wireguard.KeyRotatedAt = pbutils.Timestamp(time.Now().Add(-13 * time.Hour))
+			_, err = client.CoreC().UpdateGateway(ctx, gw)
+			require.Nil(t, err)
+			before, err := ctl.client.Device(devName)
+			require.Nil(t, err)
+
+			getState := func() (*wgtypes.Device, *corev1.Gateway) {
+				dev, err := ctl.client.Device(devName)
+				require.Nil(t, err)
+				gw, err := client.CoreC().GetGateway(ctx, &rmetav1.GetOptions{Name: ctl.gwName})
+				require.Nil(t, err)
+				assert.Equal(t, before.ListenPort, dev.ListenPort)
+				assert.Equal(t, before.Peers, dev.Peers)
+				assert.NotEqual(t, before.PublicKey.String(), gw.Status.Wireguard.PublicKey)
+				assert.True(t, time.Since(gw.Status.Wireguard.KeyRotatedAt.AsTime()) < time.Minute)
+				return dev, gw
+			}
+
+			utils := &tstWGUtils{cc: cc}
+			ctl.octeliumC = &tstWGClient{
+				ClientInterface: client,
+				core: &tstWGCoreClient{
+					ResourceServiceClient: client.CoreC(),
+					lostReplies:           tc.lostReplies,
+				},
+				utils: utils,
+			}
+			assert.True(t, grpcerr.IsResourceChanged(ctl.doUpdateGatewayKey(ctx)))
+			dev, gw := getState()
+			assert.Equal(t, tc.isSynced, dev.PublicKey.String() == gw.Status.Wireguard.PublicKey)
+			assert.Equal(t, tc.isSynced, before.PrivateKey != dev.PrivateKey)
+
+			ctl.octeliumC = &tstWGClient{ClientInterface: client, core: client.CoreC(), utils: utils}
+			require.Nil(t, ctl.doUpdateGatewayKey(ctx))
+			synced, gw := getState()
+			assert.Equal(t, synced.PublicKey.String(), gw.Status.Wireguard.PublicKey)
+			assert.Equal(t, tc.isSynced, synced.PrivateKey == dev.PrivateKey)
+		})
+	}
+
 	t.Run("lookupErrors", func(t *testing.T) {
 		expected := fmt.Errorf("gateway unavailable")
 		ctl.octeliumC = &tstWGClient{core: &tstWGCoreClient{getErr: expected}}
 		assert.ErrorIs(t, ctl.doUpdateGatewayKey(ctx), expected)
+		assert.ErrorIs(t, ctl.doSyncGatewayKey(ctx), expected)
 		ctl.octeliumC = &tstWGClient{core: client.CoreC(), utils: &tstWGUtils{err: expected}}
 		assert.ErrorIs(t, ctl.doUpdateGatewayKey(ctx), expected)
 	})
