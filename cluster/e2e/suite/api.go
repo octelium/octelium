@@ -615,6 +615,9 @@ func testAPIContainerValidation(t *testing.T, h *harness.H) {
 		{"LivenessTiming", func(c *corev1.Service_Spec_Config_Upstream_Container) { c.LivenessProbe.InitialDelaySeconds = -1 }},
 		{"ReadinessThreshold", func(c *corev1.Service_Spec_Config_Upstream_Container) { c.ReadinessProbe.FailureThreshold = -1 }},
 		{"LivenessSuccessThreshold", func(c *corev1.Service_Spec_Config_Upstream_Container) { c.LivenessProbe.SuccessThreshold = 2 }},
+		{"EmptyCredentials", func(c *corev1.Service_Spec_Config_Upstream_Container) {
+			c.Credentials = &corev1.Service_Spec_Config_Upstream_Container_Credentials{}
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			req := proto.Clone(svc).(*corev1.Service)

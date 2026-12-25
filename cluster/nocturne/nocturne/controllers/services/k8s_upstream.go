@@ -467,7 +467,7 @@ func (c *Controller) getK8sUpstreamPod(ctx context.Context,
 		},
 
 		ImagePullSecrets: func() []k8scorev1.LocalObjectReference {
-			if spec.Credentials != nil {
+			if passwordSec != nil {
 				return []k8scorev1.LocalObjectReference{
 					{
 						Name: c.getK8sUpstreamCredSecretName(svc, cfg, passwordSec),

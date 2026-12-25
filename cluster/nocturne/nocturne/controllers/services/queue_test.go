@@ -230,6 +230,51 @@ func TestControllerRetry(t *testing.T) {
 	})
 }
 
+func TestControllerPanic(t *testing.T) {
+	t.Setenv("OCTELIUM_REGION_NAME", "default")
+
+	synctest.Test(t, func(t *testing.T) {
+		broken := newTstNamedService("broken.default", "broken-uid")
+		healthy := newTstNamedService("healthy.default", "healthy-uid")
+		svcs := newTstServices(broken, healthy)
+		var isFixed atomic.Bool
+		var attempts atomic.Int64
+		svcs.hook = func(name string) error {
+			if name == broken.Metadata.Name {
+				attempts.Add(1)
+				if !isFixed.Load() {
+					panic("could not reconcile")
+				}
+			}
+			return nil
+		}
+		k8sC := newTstK8sClient()
+		c := NewController(svcs.getOcteliumC(), k8sC)
+		assert.ErrorContains(t, c.doReconcile(t.Context(), broken.Metadata.Name), "could not reconcile")
+		go c.Run(t.Context(), 1)
+
+		isDeployed := func(svc *corev1.Service) bool {
+			_, err := k8sC.CoreV1().Services(ns).Get(t.Context(), k8sutils.GetSvcHostname(svc), k8smetav1.GetOptions{})
+			return err == nil
+		}
+
+		require.Nil(t, c.OnAdd(t.Context(), broken))
+		require.Nil(t, c.OnAdd(t.Context(), healthy))
+		time.Sleep(10 * retryMinInterval)
+		synctest.Wait()
+		assert.True(t, isDeployed(healthy))
+		assert.False(t, isDeployed(broken))
+		assert.Greater(t, attempts.Load(), int64(2))
+		assert.NotZero(t, c.queue.NumRequeues(broken.Metadata.Name))
+
+		isFixed.Store(true)
+		time.Sleep(retryMaxInterval)
+		synctest.Wait()
+		assert.True(t, isDeployed(broken))
+		assert.Zero(t, c.queue.NumRequeues(broken.Metadata.Name))
+	})
+}
+
 func TestControllerRecreatedService(t *testing.T) {
 	ctx := t.Context()
 	t.Setenv("OCTELIUM_REGION_NAME", "default")

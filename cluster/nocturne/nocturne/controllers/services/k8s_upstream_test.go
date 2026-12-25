@@ -39,6 +39,7 @@ import (
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	"github.com/octelium/octelium/pkg/utils/utilrand"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -623,6 +624,51 @@ func TestK8sUpstreamCredentialErrors(t *testing.T) {
 		deps, err := k8sC.AppsV1().Deployments(ns).List(ctx, k8smetav1.ListOptions{})
 		assert.Nil(t, err)
 		assert.Empty(t, deps.Items)
+	}
+}
+
+func TestK8sUpstreamEmptyCredentials(t *testing.T) {
+	ctx := context.Background()
+
+	getDeployment := func(t *testing.T, k8sC *fakek8s.Clientset, svc *corev1.Service, name string) *appsv1.Deployment {
+		dep, err := k8sC.AppsV1().Deployments(ns).Get(ctx, k8sutils.GetSvcK8sUpstreamHostname(svc, name), k8smetav1.GetOptions{})
+		require.Nil(t, err)
+		return dep
+	}
+
+	for _, hasCredentials := range []bool{false, true} {
+		t.Run(fmt.Sprintf("%t", hasCredentials), func(t *testing.T) {
+			c, svc, owner, k8sC := newTstUpstreamController(t)
+			svc.Spec.Config = newTstContainerConfig("")
+			named := newTstContainerConfig("named")
+			svc.Spec.DynamicConfig = &corev1.Service_Spec_DynamicConfig{Configs: []*corev1.Service_Spec_Config{named}}
+			configs := []*corev1.Service_Spec_Config{svc.Spec.Config, named}
+
+			if hasCredentials {
+				for _, cfg := range configs {
+					setTstUpstreamSecret(cfg, "registry")
+				}
+				require.Nil(t, c.setK8sUpstream(ctx, svc, owner))
+				for _, cfg := range configs {
+					assert.Len(t, getDeployment(t, k8sC, svc, cfg.Name).Spec.Template.Spec.ImagePullSecrets, 1)
+					cfg.Upstream.GetContainer().Env = nil
+				}
+			}
+
+			for _, cfg := range configs {
+				cfg.Upstream.GetContainer().Credentials = &corev1.Service_Spec_Config_Upstream_Container_Credentials{}
+			}
+			for range 2 {
+				require.Nil(t, c.setK8sUpstream(ctx, svc, owner))
+			}
+
+			for _, cfg := range configs {
+				assert.Empty(t, getDeployment(t, k8sC, svc, cfg.Name).Spec.Template.Spec.ImagePullSecrets)
+			}
+			secrets, err := k8sC.CoreV1().Secrets(ns).List(ctx, k8smetav1.ListOptions{})
+			assert.Nil(t, err)
+			assert.Empty(t, secrets.Items)
+		})
 	}
 }
 

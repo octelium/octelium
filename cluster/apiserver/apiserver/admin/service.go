@@ -783,8 +783,11 @@ func (s *Server) validateServiceConfig(ctx context.Context,
 				}
 			}
 
-			if typ.GetCredentials() != nil && typ.GetCredentials().GetUsernamePassword() != nil {
+			if typ.GetCredentials() != nil {
 				uP := typ.GetCredentials().GetUsernamePassword()
+				if uP == nil {
+					return grpcutils.InvalidArg("Credentials type must be set")
+				}
 				if uP.Username == "" || len(uP.Username) > 256 {
 					return grpcutils.InvalidArg("Invalid credentials username")
 				}

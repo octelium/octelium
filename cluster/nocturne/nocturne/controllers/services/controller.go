@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"runtime/debug"
 	"sync"
 	"time"
 
@@ -105,10 +106,7 @@ func (c *Controller) runWorker(ctx context.Context) {
 		func() {
 			defer c.queue.Done(svcName)
 
-			reconcileCtx, cancel := context.WithTimeout(ctx, reconcileTimeout)
-			defer cancel()
-
-			if err := c.reconcile(reconcileCtx, svcName); err != nil {
+			if err := c.doReconcile(ctx, svcName); err != nil {
 				zap.L().Warn("Could not reconcile Service. Trying again...",
 					zap.String("svc", svcName),
 					zap.Int("attempt", c.queue.NumRequeues(svcName)+1),
@@ -120,6 +118,23 @@ func (c *Controller) runWorker(ctx context.Context) {
 			c.queue.Forget(svcName)
 		}()
 	}
+}
+
+func (c *Controller) doReconcile(ctx context.Context, svcName string) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			zap.L().Error("Recovered from a panic while reconciling the Service",
+				zap.String("svc", svcName),
+				zap.Any("panic", r),
+				zap.ByteString("stack", debug.Stack()))
+			err = fmt.Errorf("Panic while reconciling the Service: %v", r)
+		}
+	}()
+
+	ctx, cancel := context.WithTimeout(ctx, reconcileTimeout)
+	defer cancel()
+
+	return c.reconcile(ctx, svcName)
 }
 
 func (c *Controller) OnAdd(ctx context.Context, svc *corev1.Service) error {

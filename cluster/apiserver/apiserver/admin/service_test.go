@@ -3210,6 +3210,7 @@ func TestServiceContainerLimits(t *testing.T) {
 		{"InvalidResourceKey", `"resourceLimit":{"ext":{"日本語":"1"}}`, false},
 		{"InvalidResourceValue", `"resourceLimit":{"ext":{"example.com/gpu":"日本語"}}`, false},
 		{"Credentials", `"credentials":{"usernamePassword":{"username":"user","password":{"fromSecret":"secret"},"server":"registry.example.com"}}`, true},
+		{"EmptyCredentials", `"credentials":{}`, false},
 		{"MissingUsername", `"credentials":{"usernamePassword":{"password":{"fromSecret":"secret"}}}`, false},
 		{"MissingPassword", `"credentials":{"usernamePassword":{"username":"user"}}`, false},
 		{"InvalidRegistry", `"credentials":{"usernamePassword":{"username":"user","password":{"fromSecret":"secret"},"server":"invalid registry"}}`, false},
