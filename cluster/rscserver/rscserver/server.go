@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"runtime"
 	"strconv"
 	"sync"
 	"time"
@@ -53,8 +54,11 @@ import (
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
+const minRedisPoolSize = 50
+
 type Server struct {
-	db *sql.DB
+	db        *sql.DB
+	dbLimiter *dbLimiter
 
 	redisC  *redis.Client
 	grpcSrv *grpc.Server
@@ -79,7 +83,7 @@ type startupDialer struct {
 }
 
 func (d *startupDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
-	conn, err := (&net.Dialer{}).DialContext(ctx, network, address)
+	conn, err := (&net.Dialer{Control: setDBSocketOpts}).DialContext(ctx, network, address)
 	if err != nil {
 		return nil, err
 	}
@@ -128,6 +132,9 @@ func NewServer(ctx context.Context, o *Opts) (_ *Server, retErr error) {
 	if err != nil {
 		return nil, errors.Errorf("Could not create a db client: %+v", err)
 	}
+	db.SetMaxIdleConns(dbMaxConns)
+	db.SetConnMaxIdleTime(dbConnMaxIdleTime)
+	db.SetConnMaxLifetime(dbConnMaxLifetime)
 	defer func() {
 		if retErr != nil {
 			db.Close()
@@ -155,7 +162,9 @@ func NewServer(ctx context.Context, o *Opts) (_ *Server, retErr error) {
 		}
 	}
 
-	redisC := redisutils.NewClient()
+	redisOpts := redisutils.NewOptions()
+	redisOpts.PoolSize = max(minRedisPoolSize, 10*runtime.GOMAXPROCS(0))
+	redisC := redis.NewClient(redisOpts)
 	defer func() {
 		if retErr != nil {
 			redisC.Close()
@@ -191,6 +200,7 @@ func NewServer(ctx context.Context, o *Opts) (_ *Server, retErr error) {
 
 	ret := &Server{
 		db:            db,
+		dbLimiter:     newDBLimiter(dbMaxConns),
 		redisC:        redisC,
 		eventHub:      newEventHub(redisC),
 		opts:          o,

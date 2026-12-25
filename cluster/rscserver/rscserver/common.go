@@ -137,9 +137,16 @@ func (s *Server) doGetWithCache(ctx context.Context, req *rmetav1.GetOptions, ap
 		return nil, rerr.InternalWithErr(err)
 	}
 
+	release, err := s.dbLimiter.acquire(ctx, dbOpGet)
+	if err != nil {
+		return nil, err
+	}
+
 	var attr []byte
 
-	if err := s.db.QueryRowContext(ctx, sqln, sqlargs...).Scan(&attr); err != nil {
+	err = s.db.QueryRowContext(ctx, sqln, sqlargs...).Scan(&attr)
+	release()
+	if err != nil {
 		if err == sql.ErrNoRows {
 			identifier := req.Name
 			if identifier == "" {
@@ -336,7 +343,7 @@ func (s *Server) doUpdate(ctx context.Context, req umetav1.ResourceObjectI, api,
 	mdNew.ActorRef = getActorRef(ctx)
 	mdNew.ActorOperation = getActorOp(ctx)
 
-	var tx *sql.Tx
+	var tx *dbTx
 	if s.hasSecretManager && s.isTypeSecret(kind) {
 		tx, err = s.lockResourceVersion(ctx, old, curResourceVersion, api, version, kind)
 		if err != nil {
@@ -396,6 +403,9 @@ func (s *Server) doUpdate(ctx context.Context, req umetav1.ResourceObjectI, api,
 	}
 
 	if rowsAffected == 0 {
+		if tx != nil {
+			tx.Rollback()
+		}
 		return nil, nil, s.getUpdateConflictErr(ctx, old, api, version, kind)
 	}
 
@@ -428,7 +438,7 @@ func (s *Server) doUpdate(ctx context.Context, req umetav1.ResourceObjectI, api,
 }
 
 func (s *Server) lockResourceVersion(ctx context.Context,
-	old umetav1.ResourceObjectI, resourceVersion, api, version, kind string) (*sql.Tx, error) {
+	old umetav1.ResourceObjectI, resourceVersion, api, version, kind string) (*dbTx, error) {
 	ds := goqu.From(tableName).Where(
 		goqu.C("uid").Eq(old.GetMetadata().Uid),
 		goqu.L(`COALESCE(resource->'metadata'->>'resourceVersion', '')`).Eq(resourceVersion),
@@ -439,10 +449,18 @@ func (s *Server) lockResourceVersion(ctx context.Context,
 		return nil, rerr.InternalWithErr(err)
 	}
 
-	tx, err := s.db.BeginTx(ctx, nil)
+	release, err := s.dbLimiter.acquire(ctx, dbOpSecretUpdate)
 	if err != nil {
+		return nil, err
+	}
+
+	sqlTx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		release()
 		return nil, getDBErr(ctx, err)
 	}
+
+	tx := &dbTx{Tx: sqlTx, release: release}
 
 	var one int
 	if err := tx.QueryRowContext(ctx, sqln, sqlargs...).Scan(&one); err != nil {
@@ -494,6 +512,12 @@ func (s *Server) doExistsByUID(ctx context.Context, uid string) (bool, error) {
 	if err != nil {
 		return false, err
 	}
+
+	release, err := s.dbLimiter.acquire(ctx, dbOpGet)
+	if err != nil {
+		return false, err
+	}
+	defer release()
 
 	var one int
 	if err := s.db.QueryRowContext(ctx, sqln, sqlargs...).Scan(&one); err != nil {
@@ -634,6 +658,12 @@ func (s *Server) doList(ctx context.Context,
 		return nil, nil, rerr.InternalWithErr(err)
 	}
 
+	release, err := s.dbLimiter.acquire(ctx, dbOpList)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer release()
+
 	rows, err := s.db.QueryContext(ctx, sqln, sqlargs...)
 	if err != nil {
 		return nil, nil, getDBErr(ctx, err)
@@ -666,6 +696,8 @@ func (s *Server) doList(ctx context.Context,
 	if err := rows.Err(); err != nil {
 		return nil, nil, getDBErr(ctx, err)
 	}
+
+	release()
 
 	if len(retItems) == 0 && req.Page > 0 {
 		return nil, nil, rerr.NotFound("Not Items found for that page")
@@ -709,6 +741,12 @@ func (s *Server) doListAfterID(ctx context.Context,
 		return nil, 0, false, rerr.InternalWithErr(err)
 	}
 
+	release, err := s.dbLimiter.acquire(ctx, dbOpWatch)
+	if err != nil {
+		return nil, 0, false, err
+	}
+	defer release()
+
 	rows, err := s.db.QueryContext(ctx, sqln, sqlargs...)
 	if err != nil {
 		return nil, 0, false, getDBErr(ctx, err)
@@ -745,6 +783,8 @@ func (s *Server) doListAfterID(ctx context.Context,
 	if err := rows.Err(); err != nil {
 		return nil, 0, false, getDBErr(ctx, err)
 	}
+
+	release()
 
 	retItems, err = s.handleSecretManagerList(ctx, retItems, api, version, kind)
 	if err != nil {

@@ -20,6 +20,8 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"sync"
+	"time"
 
 	"github.com/octelium/octelium/cluster/common/postgresutils"
 	"github.com/octelium/octelium/cluster/rscserver/rscserver/rerr"
@@ -28,6 +30,105 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
+
+const (
+	dbMaxConns        = 32
+	dbConnMaxIdleTime = 1 * time.Minute
+	dbConnMaxLifetime = 30 * time.Minute
+	dbConnWaitTimeout = 10 * time.Second
+	dbConnMaxHold     = 30 * time.Second
+	dbConnUserTimeout = 10 * time.Second
+)
+
+type dbOp int
+
+const (
+	dbOpGet dbOp = iota
+	dbOpList
+	dbOpWrite
+	dbOpSecretUpdate
+	dbOpWatch
+)
+
+type dbLimiter struct {
+	slots       map[dbOp][]chan struct{}
+	waitTimeout time.Duration
+	maxHold     time.Duration
+}
+
+func newDBLimiter(maxConns int) *dbLimiter {
+	connCh := make(chan struct{}, maxConns)
+
+	withLimit := func(limit int) []chan struct{} {
+		return []chan struct{}{make(chan struct{}, limit), connCh}
+	}
+
+	return &dbLimiter{
+		slots: map[dbOp][]chan struct{}{
+			dbOpGet:          {connCh},
+			dbOpList:         withLimit(maxConns / 2),
+			dbOpWrite:        withLimit(maxConns / 2),
+			dbOpSecretUpdate: withLimit(maxConns / 4),
+			dbOpWatch:        withLimit(maxConns / 4),
+		},
+		waitTimeout: dbConnWaitTimeout,
+		maxHold:     dbConnMaxHold,
+	}
+}
+
+func (l *dbLimiter) acquire(ctx context.Context, op dbOp) (func(), error) {
+	slots := l.slots[op]
+	acquired := 0
+
+	release := sync.OnceFunc(func() {
+		for _, slot := range slots[:acquired] {
+			<-slot
+		}
+	})
+
+	var timeoutCh <-chan time.Time
+	if op != dbOpWatch {
+		timer := time.NewTimer(l.waitTimeout)
+		defer timer.Stop()
+		timeoutCh = timer.C
+	}
+
+	for _, slot := range slots {
+		select {
+		case slot <- struct{}{}:
+			acquired++
+		case <-ctx.Done():
+			release()
+			return nil, status.FromContextError(ctx.Err()).Err()
+		case <-timeoutCh:
+			release()
+			return nil, rerr.UnavailableWithErr(
+				errors.Errorf("Timed out while waiting for a Postgres connection"))
+		}
+	}
+
+	holdTimer := time.AfterFunc(l.maxHold, release)
+
+	return func() {
+		holdTimer.Stop()
+		release()
+	}, nil
+}
+
+type dbTx struct {
+	*sql.Tx
+	release func()
+}
+
+func (t *dbTx) Commit() error {
+	defer t.release()
+	return t.Tx.Commit()
+}
+
+func (t *dbTx) Rollback() error {
+	defer t.release()
+	return t.Tx.Rollback()
+}
 
 func (s *Server) getDBConn(ctx context.Context) (*sql.Conn, error) {
 	for range s.db.Stats().Idle + 1 {
@@ -52,6 +153,12 @@ func (s *Server) getDBConn(ctx context.Context) (*sql.Conn, error) {
 }
 
 func (s *Server) doExec(ctx context.Context, sqln string, sqlargs ...any) (sql.Result, error) {
+	release, err := s.dbLimiter.acquire(ctx, dbOpWrite)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
 	conn, err := s.getDBConn(ctx)
 	if err != nil {
 		return nil, getDBErr(ctx, err)

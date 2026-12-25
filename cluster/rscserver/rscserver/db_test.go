@@ -22,9 +22,13 @@ import (
 	"database/sql/driver"
 	"fmt"
 	"io"
+	"maps"
 	"net"
+	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/lib/pq"
@@ -55,6 +59,7 @@ type tstDBProxy struct {
 	addr     string
 	lis      net.Listener
 	conns    map[net.Conn]struct{}
+	frozen   map[net.Conn]struct{}
 	loseResp []byte
 }
 
@@ -62,8 +67,9 @@ func newTstDBProxy(t *testing.T) *tstDBProxy {
 	t.Helper()
 
 	ret := &tstDBProxy{
-		addr:  "127.0.0.1:0",
-		conns: make(map[net.Conn]struct{}),
+		addr:   "127.0.0.1:0",
+		conns:  make(map[net.Conn]struct{}),
+		frozen: make(map[net.Conn]struct{}),
 	}
 	ret.start(t)
 	t.Cleanup(ret.stop)
@@ -106,6 +112,22 @@ func (p *tstDBProxy) stop() {
 		conn.Close()
 	}
 	clear(p.conns)
+	clear(p.frozen)
+}
+
+func (p *tstDBProxy) freeze() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	maps.Copy(p.frozen, p.conns)
+}
+
+func (p *tstDBProxy) isFrozen(conn net.Conn) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	_, ok := p.frozen[conn]
+	return ok
 }
 
 func (p *tstDBProxy) setLoseResponse(arg string) {
@@ -164,6 +186,9 @@ func (p *tstDBProxy) serve(conn net.Conn) {
 		n, err := conn.Read(buf)
 		if err != nil {
 			return
+		}
+		if p.isFrozen(conn) {
+			continue
 		}
 		if p.takeLoseResponse(buf[:n]) {
 			loseCh <- struct{}{}
@@ -607,4 +632,475 @@ func TestGetDBErr(t *testing.T) {
 	cancel()
 	assert.Equal(t, codes.Canceled, status.Code(getDBErr(ctx, driver.ErrBadConn)))
 	assert.Equal(t, codes.Canceled, status.Code(getDBWriteErr(ctx, driver.ErrBadConn)))
+}
+
+var tstDBOps = []dbOp{dbOpGet, dbOpList, dbOpWrite, dbOpSecretUpdate, dbOpWatch}
+
+func requireNoDBSlots(t *testing.T, l *dbLimiter) {
+	t.Helper()
+	for _, op := range tstDBOps {
+		for _, slot := range l.slots[op] {
+			require.Len(t, slot, 0, "op: %d", op)
+		}
+	}
+}
+
+func TestDBLimiter(t *testing.T) {
+	limits := map[dbOp]int{
+		dbOpGet:          32,
+		dbOpList:         16,
+		dbOpWrite:        16,
+		dbOpSecretUpdate: 8,
+		dbOpWatch:        8,
+	}
+
+	for _, op := range tstDBOps {
+		synctest.Test(t, func(t *testing.T) {
+			l := newDBLimiter(32)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			var releases []func()
+			for range limits[op] {
+				release, err := l.acquire(ctx, op)
+				require.Nil(t, err)
+				releases = append(releases, release)
+			}
+
+			for _, other := range tstDBOps {
+				if op == dbOpGet || other == op {
+					continue
+				}
+				release, err := l.acquire(ctx, other)
+				require.Nil(t, err)
+				release()
+			}
+
+			acquired := make(chan int, 3)
+			for i := range 3 {
+				go func() {
+					release, err := l.acquire(ctx, op)
+					assert.Nil(t, err)
+					acquired <- i
+					release()
+				}()
+				synctest.Wait()
+			}
+			require.Len(t, acquired, 0)
+
+			releases[0]()
+			releases[0]()
+			synctest.Wait()
+			require.Len(t, acquired, 3)
+			for i := range 3 {
+				assert.Equal(t, i, <-acquired)
+			}
+
+			release, err := l.acquire(ctx, op)
+			require.Nil(t, err)
+			releases[0] = release
+
+			errCh := make(chan error, 1)
+			go func() {
+				_, err := l.acquire(ctx, op)
+				errCh <- err
+			}()
+			time.Sleep(dbConnWaitTimeout + time.Second)
+			synctest.Wait()
+			if op == dbOpWatch {
+				require.Len(t, errCh, 0)
+				cancel()
+				assert.Equal(t, codes.Canceled, status.Code(<-errCh))
+			} else {
+				require.Len(t, errCh, 1)
+				assert.Equal(t, codes.Unavailable, status.Code(<-errCh))
+
+				go func() {
+					_, err := l.acquire(ctx, op)
+					errCh <- err
+				}()
+				synctest.Wait()
+				cancel()
+				assert.Equal(t, codes.Canceled, status.Code(<-errCh))
+			}
+
+			for _, release := range releases {
+				release()
+			}
+			requireNoDBSlots(t, l)
+		})
+	}
+}
+
+func TestDBLimiterMaxHold(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		l := newDBLimiter(32)
+		ctx := t.Context()
+
+		var releases []func()
+		for range 32 {
+			release, err := l.acquire(ctx, dbOpGet)
+			require.Nil(t, err)
+			releases = append(releases, release)
+		}
+
+		time.Sleep(dbConnMaxHold - time.Second)
+		synctest.Wait()
+		require.Len(t, l.slots[dbOpGet][0], 32)
+
+		time.Sleep(2 * time.Second)
+		synctest.Wait()
+		requireNoDBSlots(t, l)
+
+		release, err := l.acquire(ctx, dbOpGet)
+		require.Nil(t, err)
+		for _, release := range releases {
+			release()
+		}
+		require.Len(t, l.slots[dbOpGet][0], 1)
+		release()
+		requireNoDBSlots(t, l)
+	})
+}
+
+func TestDBMaxConns(t *testing.T) {
+	srv := newTestServer(t, nil)
+	ctx := t.Context()
+	const api, version, kind = ucorev1.API, ucorev1.Version, ucorev1.KindUser
+
+	assert.Equal(t, max(minRedisPoolSize, 10*runtime.GOMAXPROCS(0)), srv.redisC.Options().PoolSize)
+
+	var users []umetav1.ResourceObjectI
+	for i := range 40 {
+		usr, err := srv.doCreate(ctx, newTestUser(fmt.Sprintf("db-max-%d", i)), api, version, kind)
+		require.Nil(t, err)
+		users = append(users, usr)
+	}
+
+	run := func(count int) (int, int) {
+		var maxOpen, maxInUse int
+		doneCh := make(chan struct{})
+		var monitor sync.WaitGroup
+		monitor.Go(func() {
+			for {
+				stats := srv.db.Stats()
+				maxOpen = max(maxOpen, stats.OpenConnections)
+				maxInUse = max(maxInUse, stats.InUse)
+				select {
+				case <-doneCh:
+					return
+				case <-time.After(time.Millisecond):
+				}
+			}
+		})
+
+		var wg sync.WaitGroup
+		for i, usr := range users {
+			wg.Go(func() {
+				for range count {
+					req := pbutils.Clone(users[i]).(*corev1.User)
+					req.Metadata.DisplayName = utilrand.GetRandomStringCanonical(8)
+					updated, _, err := srv.doUpdate(ctx, req, api, version, kind)
+					if !assert.Nil(t, err, "%+v", err) {
+						return
+					}
+					users[i] = updated
+				}
+			})
+			for range 3 {
+				wg.Go(func() {
+					for range count {
+						_, err := srv.doGet(ctx, &rmetav1.GetOptions{Name: usr.GetMetadata().Name}, api, version, kind)
+						assert.Nil(t, err, "%+v", err)
+						items, _, err := srv.doList(ctx, &rmetav1.ListOptions{}, api, version, kind)
+						assert.Nil(t, err, "%+v", err)
+						assert.Len(t, items, len(users))
+						items, _, _, err = srv.doListAfterID(ctx, api, version, kind, 0, 500)
+						assert.Nil(t, err, "%+v", err)
+						assert.Len(t, items, len(users))
+					}
+				})
+			}
+		}
+		wg.Wait()
+		close(doneCh)
+		monitor.Wait()
+		requireNoDBSlots(t, srv.dbLimiter)
+
+		return maxOpen, maxInUse
+	}
+
+	maxOpen, maxInUse := run(5)
+	assert.LessOrEqual(t, maxInUse, dbMaxConns)
+	assert.LessOrEqual(t, maxOpen, dbMaxConns)
+
+	srv.db.SetConnMaxLifetime(10 * time.Millisecond)
+	run(2)
+}
+
+func TestDBBlockedWrites(t *testing.T) {
+	srv := newTestServer(t, nil)
+	ctx := t.Context()
+	const api, version, kind = ucorev1.API, ucorev1.Version, ucorev1.KindUser
+
+	usr, err := srv.doCreate(ctx, newTestUser("db-blocked"), api, version, kind)
+	require.Nil(t, err)
+
+	db, err := postgresutils.NewDB()
+	require.Nil(t, err)
+	t.Cleanup(func() { db.Close() })
+	tx, err := db.BeginTx(ctx, nil)
+	require.Nil(t, err)
+	defer tx.Rollback()
+	_, err = tx.ExecContext(ctx, "LOCK TABLE octelium_resources IN SHARE MODE")
+	require.Nil(t, err)
+
+	var wg sync.WaitGroup
+	for i := range 2 * dbMaxConns {
+		wg.Go(func() {
+			_, err := srv.doCreate(ctx, newTestUser(fmt.Sprintf("db-blocked-%d", i)), api, version, kind)
+			assert.Nil(t, err, "%+v", err)
+		})
+	}
+	require.Eventually(t, func() bool {
+		return len(srv.dbLimiter.slots[dbOpWrite][0]) == dbMaxConns/2
+	}, 10*time.Second, 10*time.Millisecond)
+
+	{
+		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		_, err := srv.doGet(ctx, &rmetav1.GetOptions{Uid: usr.GetMetadata().Uid}, api, version, kind)
+		assert.Nil(t, err, "%+v", err)
+		_, _, err = srv.doList(ctx, &rmetav1.ListOptions{}, api, version, kind)
+		assert.Nil(t, err, "%+v", err)
+		_, _, _, err = srv.doListAfterID(ctx, api, version, kind, 0, 500)
+		assert.Nil(t, err, "%+v", err)
+	}
+
+	require.Nil(t, tx.Rollback())
+	wg.Wait()
+	items, _, err := srv.doList(ctx, &rmetav1.ListOptions{}, api, version, kind)
+	require.Nil(t, err)
+	assert.Len(t, items, 1+2*dbMaxConns)
+	requireNoDBSlots(t, srv.dbLimiter)
+}
+
+func TestDBBlockedSecretManager(t *testing.T) {
+	srv := newTestServer(t, nil)
+	backend := newTstSecretMan(t)
+	blockCh := make(chan struct{})
+	var isReadBlocked, isWriteBlocked atomic.Bool
+	var blocked atomic.Int64
+	wait := func(ctx context.Context, isBlocked *atomic.Bool) error {
+		if !isBlocked.Load() {
+			return nil
+		}
+		blocked.Add(1)
+		select {
+		case <-blockCh:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	srv.hasSecretManager = true
+	srv.secretmanC = &testSecretManClient{
+		get: func(ctx context.Context, req *csecretmanv1.GetSecretRequest) (*csecretmanv1.GetSecretResponse, error) {
+			if err := wait(ctx, &isReadBlocked); err != nil {
+				return nil, err
+			}
+			return backend.GetSecret(ctx, req)
+		},
+		list: func(ctx context.Context, req *csecretmanv1.ListSecretRequest) (*csecretmanv1.ListSecretResponse, error) {
+			if err := wait(ctx, &isReadBlocked); err != nil {
+				return nil, err
+			}
+			return backend.ListSecret(ctx, req)
+		},
+		set: func(ctx context.Context, req *csecretmanv1.SetSecretRequest) (*csecretmanv1.SetSecretResponse, error) {
+			if err := wait(ctx, &isWriteBlocked); err != nil {
+				return nil, err
+			}
+			return backend.SetSecret(ctx, req)
+		},
+		delete: backend.DeleteSecret,
+	}
+	ctx := t.Context()
+	const api, version, kind = ucorev1.API, ucorev1.Version, ucorev1.KindSecret
+
+	usr, err := srv.doCreate(ctx, newTestUser("db-secret-manager"), api, version, ucorev1.KindUser)
+	require.Nil(t, err)
+	var secrets []umetav1.ResourceObjectI
+	for i := range 2 * dbMaxConns {
+		secret, err := srv.doCreate(ctx, newTstSecret(fmt.Sprintf("db-secret-%d", i)), api, version, kind)
+		require.Nil(t, err)
+		secrets = append(secrets, secret)
+	}
+
+	checkUser := func() {
+		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		req := pbutils.Clone(usr).(*corev1.User)
+		req.Metadata.DisplayName = utilrand.GetRandomStringCanonical(8)
+		usr, _, err = srv.doUpdate(ctx, req, api, version, ucorev1.KindUser)
+		require.Nil(t, err, "%+v", err)
+		_, _, err = srv.doList(ctx, &rmetav1.ListOptions{}, api, version, ucorev1.KindUser)
+		assert.Nil(t, err, "%+v", err)
+		_, _, _, err = srv.doListAfterID(ctx, api, version, ucorev1.KindUser, 0, 500)
+		assert.Nil(t, err, "%+v", err)
+	}
+
+	isReadBlocked.Store(true)
+	var wg sync.WaitGroup
+	for _, secret := range secrets {
+		wg.Go(func() {
+			_, err := srv.doGet(ctx, &rmetav1.GetOptions{Uid: secret.GetMetadata().Uid}, api, version, kind)
+			assert.Nil(t, err, "%+v", err)
+		})
+		wg.Go(func() {
+			_, _, err := srv.doList(ctx, &rmetav1.ListOptions{}, api, version, kind)
+			assert.Nil(t, err, "%+v", err)
+		})
+		wg.Go(func() {
+			_, _, _, err := srv.doListAfterID(ctx, api, version, kind, 0, 500)
+			assert.Nil(t, err, "%+v", err)
+		})
+	}
+	require.Eventually(t, func() bool {
+		return blocked.Load() == int64(3*len(secrets))
+	}, 5*time.Second, 10*time.Millisecond)
+	requireNoDBSlots(t, srv.dbLimiter)
+	checkUser()
+	isReadBlocked.Store(false)
+	close(blockCh)
+	wg.Wait()
+
+	blockCh = make(chan struct{})
+	isWriteBlocked.Store(true)
+	for _, secret := range secrets {
+		wg.Go(func() {
+			req := pbutils.Clone(secret).(*corev1.Secret)
+			req.Data = &corev1.Secret_Data{Type: &corev1.Secret_Data_Value{Value: "updated"}}
+			ret, _, err := srv.doUpdate(ctx, req, api, version, kind)
+			if assert.Nil(t, err, "%+v", err) {
+				assert.Equal(t, "updated", ret.(*corev1.Secret).Data.GetValue())
+			}
+		})
+	}
+	require.Eventually(t, func() bool {
+		return len(srv.dbLimiter.slots[dbOpSecretUpdate][0]) == dbMaxConns/4
+	}, 5*time.Second, 10*time.Millisecond)
+	checkUser()
+	isWriteBlocked.Store(false)
+	close(blockCh)
+	wg.Wait()
+
+	stale := pbutils.Clone(secrets[0]).(*corev1.Secret)
+	stale.Data = &corev1.Secret_Data{Type: &corev1.Secret_Data_Value{Value: "stale"}}
+	_, _, err = srv.doUpdate(ctx, stale, api, version, kind)
+	assert.Equal(t, codes.OutOfRange, status.Code(err), "%+v", err)
+	_, err = srv.lockResourceVersion(ctx, stale, "changed", api, version, kind)
+	assert.Equal(t, codes.OutOfRange, status.Code(err), "%+v", err)
+	requireNoDBSlots(t, srv.dbLimiter)
+}
+
+func TestDBSlotsReleased(t *testing.T) {
+	proxy := newTstDBProxy(t)
+	srv := newTestServer(t, nil)
+	ctx := t.Context()
+	const api, version, kind = ucorev1.API, ucorev1.Version, ucorev1.KindUser
+
+	usr, err := srv.doCreate(ctx, newTestUser("db-slots"), api, version, kind)
+	require.Nil(t, err)
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+
+	run := func() {
+		for _, ctx := range []context.Context{ctx, canceledCtx} {
+			srv.doGet(ctx, &rmetav1.GetOptions{Uid: usr.GetMetadata().Uid}, api, version, kind)
+			srv.doGet(ctx, &rmetav1.GetOptions{Name: "not-found"}, api, version, kind)
+			srv.doList(ctx, &rmetav1.ListOptions{}, api, version, kind)
+			srv.doList(ctx, &rmetav1.ListOptions{Paginate: true, Page: 9}, api, version, kind)
+			srv.doListAfterID(ctx, api, version, kind, 0, 1)
+			srv.doCreate(ctx, newTestUser("db-slots"), api, version, kind)
+			srv.doExec(ctx, "INVALID")
+			srv.doExec(ctx, "INSERT INTO octelium_resources (uid, created_at) VALUES ('uid', now()), ('uid', now())")
+			srv.doExistsByUID(ctx, usr.GetMetadata().Uid)
+			srv.lockResourceVersion(ctx, usr, "changed", api, version, kind)
+			if tx, err := srv.lockResourceVersion(ctx, usr, usr.GetMetadata().ResourceVersion, api, version, kind); err == nil {
+				require.Len(t, srv.dbLimiter.slots[dbOpSecretUpdate][0], 1)
+				tx.Commit()
+				requireNoDBSlots(t, srv.dbLimiter)
+				tx.Rollback()
+			}
+			requireNoDBSlots(t, srv.dbLimiter)
+		}
+	}
+
+	run()
+	_, err = srv.db.ExecContext(ctx, "INSERT INTO octelium_resources (uid, created_at, api, version, kind, resource) "+
+		`VALUES ('invalid', now(), 'core', 'v1', 'User', '{"metadata": []}')`)
+	require.Nil(t, err)
+	_, _, err = srv.doList(ctx, &rmetav1.ListOptions{}, api, version, kind)
+	assert.Equal(t, codes.Internal, status.Code(err))
+	_, _, _, err = srv.doListAfterID(ctx, api, version, kind, 0, 500)
+	assert.Equal(t, codes.Internal, status.Code(err))
+	requireNoDBSlots(t, srv.dbLimiter)
+
+	proxy.stop()
+	run()
+	proxy.start(t)
+}
+
+func TestDBHungConnections(t *testing.T) {
+	proxy := newTstDBProxy(t)
+	srv := newTestServer(t, nil)
+	ctx := t.Context()
+	const api, version, kind = ucorev1.API, ucorev1.Version, ucorev1.KindUser
+
+	usr, err := srv.doCreate(ctx, newTestUser("db-hung"), api, version, kind)
+	require.Nil(t, err)
+	getUser := func() error {
+		_, err := srv.doGet(ctx, &rmetav1.GetOptions{Uid: usr.GetMetadata().Uid}, api, version, kind)
+		return err
+	}
+
+	var wg sync.WaitGroup
+	for range dbMaxConns {
+		wg.Go(func() {
+			_, err := srv.db.ExecContext(ctx, "SELECT pg_sleep(0.5)")
+			assert.Nil(t, err)
+		})
+	}
+	wg.Wait()
+	require.Equal(t, dbMaxConns, srv.db.Stats().Idle)
+
+	srv.dbLimiter.maxHold = 2 * time.Second
+	proxy.freeze()
+
+	for range dbMaxConns {
+		wg.Go(func() {
+			if err := getUser(); err != nil {
+				assert.Equal(t, codes.Unavailable, status.Code(err), "%+v", err)
+			}
+		})
+	}
+	require.Eventually(t, func() bool {
+		return srv.db.Stats().InUse == dbMaxConns
+	}, 10*time.Second, 10*time.Millisecond)
+
+	startedAt := time.Now()
+	err = getUser()
+	assert.Nil(t, err, "%+v", err)
+	assert.Greater(t, time.Since(startedAt), time.Second)
+	assert.Less(t, time.Since(startedAt), 5*time.Second)
+
+	startedAt = time.Now()
+	assert.Nil(t, getUser())
+	assert.Less(t, time.Since(startedAt), time.Second)
+
+	proxy.stop()
+	proxy.start(t)
+	wg.Wait()
+	requireNoDBSlots(t, srv.dbLimiter)
 }
