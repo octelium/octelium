@@ -24,11 +24,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/pkg/utils/utilrand"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 	"golang.org/x/net/ipv4"
 	"golang.org/x/net/ipv6"
 	"golang.zx2c4.com/wireguard/tun"
@@ -150,6 +152,110 @@ func TestTunPacketRoutingConcurrent(t *testing.T) {
 			assert.Equal(t, addr, netip.AddrFrom4([4]byte(pkt[IPv4offsetDst:IPv4offsetDst+4])).String())
 		}
 	}
+}
+
+func TestMaxSendQueueLen(t *testing.T) {
+	for queuedPackets, expected := range map[int]int{
+		0:                              3200,
+		maxQueuedPackets - 64*1024:     1024,
+		maxQueuedPackets - 64*100:      100,
+		maxQueuedPackets - 64*33:       33,
+		maxQueuedPackets - 64*32:       32,
+		maxQueuedPackets:               32,
+		maxQueuedPackets + 1024*1024:   32,
+		maxQueuedPackets - 64*1024 - 1: 1024,
+		maxQueuedPackets - 64*1024 + 1: 1023,
+	} {
+		ctl := &QUICController{}
+		ctl.queuedPackets.Store(int64(queuedPackets))
+		assert.Equal(t, expected, ctl.getMaxSendQueueLen(), queuedPackets)
+	}
+}
+
+func TestSendQueueBudget(t *testing.T) {
+	t.Cleanup(zap.ReplaceGlobals(zap.NewNop()))
+
+	const count = 1000
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	ctl := &QUICController{
+		mtu:       1280,
+		tunReadCh: make(chan []byte),
+		dctxMap:   dctxMap{dctxMap: make(map[string]*dctx)},
+		lookupMap: lookupMap{lookupMap: make(map[string]*dctx)},
+	}
+	add := func(i int) (*dctx, []byte) {
+		sess := newTstQUICSession()
+		sess.Metadata.Uid = vutils.UUIDv4()
+		addr := netip.AddrFrom4([4]byte{100, 66, byte(i >> 8), byte(i)})
+		sess.Status.Connection.Addresses = []*metav1.DualStackNetwork{{V4: netip.PrefixFrom(addr, 32).String()}}
+		d := newDctx(sess, nil, nil, nil, 1280)
+		require.Nil(t, ctl.addDctx(d))
+		return d, genTstIPPacketV4(netip.MustParseAddr("100.64.1.16"), addr, 1280)
+	}
+	getQueued := func() int {
+		ret := 0
+		for _, d := range ctl.dctxMap.dctxMap {
+			ret += len(d.sendCh)
+		}
+		return ret
+	}
+
+	var dctxs []*dctx
+	var pkts [][]byte
+	for i := range count {
+		d, pkt := add(i)
+		dctxs = append(dctxs, d)
+		pkts = append(pkts, pkt)
+	}
+
+	done := make(chan struct{})
+	go func() {
+		ctl.startProcessPacketLoop(ctx)
+		close(done)
+	}()
+
+	for range cap(dctxs[0].sendCh) {
+		ctl.tunReadCh <- pkts[0]
+	}
+	ctl.tunReadCh <- nil
+	assert.Equal(t, cap(dctxs[0].sendCh), len(dctxs[0].sendCh))
+
+	for range 512 {
+		for _, pkt := range pkts {
+			ctl.tunReadCh <- pkt
+		}
+	}
+	assert.LessOrEqual(t, getQueued(), maxQueuedPackets+count*minSendQueueLen)
+	for _, d := range dctxs {
+		assert.GreaterOrEqual(t, len(d.sendCh), minSendQueueLen)
+	}
+
+	healthy, pkt := add(count)
+	for range minSendQueueLen {
+		ctl.tunReadCh <- pkt
+	}
+	ctl.tunReadCh <- nil
+	assert.Len(t, healthy.sendCh, minSendQueueLen)
+
+	for _, d := range dctxs {
+		ctl.removeDctx(d)
+	}
+	time.Sleep(2 * queuedPacketsPeriod)
+	for range cap(healthy.sendCh) {
+		ctl.tunReadCh <- pkt
+	}
+	ctl.tunReadCh <- nil
+	assert.Equal(t, cap(healthy.sendCh), len(healthy.sendCh))
+
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("The packet processor did not stop")
+	}
+	ctl.setQueuedPackets()
+	assert.Equal(t, int64(cap(healthy.sendCh)), ctl.queuedPackets.Load())
 }
 
 type tstTunDevice struct {

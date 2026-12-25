@@ -17,13 +17,17 @@
 package components
 
 import (
+	"slices"
+	"strconv"
 	"testing"
 
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	k8scorev1 "k8s.io/api/core/v1"
+	"k8s.io/client-go/kubernetes/fake"
 )
 
 func cniInstallation(confDir, multusConfDir string) *corev1.ClusterConfig_Status_Installation {
@@ -112,6 +116,24 @@ func TestGatewayAgentDaemonSetSecurityContext(t *testing.T) {
 		assert.Equal(t, "/lib/modules", initContainer.VolumeMounts[0].MountPath)
 		assert.True(t, initContainer.VolumeMounts[0].ReadOnly)
 	}
+}
+
+func TestGatewayAgentMemoryLimit(t *testing.T) {
+	podSpec := getGatewayAgentDaemonSet(newTstNocturneOpts(fake.NewClientset())).Spec.Template.Spec
+
+	isMemoryLimit := func(env k8scorev1.EnvVar) bool { return env.Name == "GOMEMLIMIT" }
+
+	container := podSpec.Containers[0]
+	idx := slices.IndexFunc(container.Env, isMemoryLimit)
+	require.GreaterOrEqual(t, idx, 0)
+	limit, err := strconv.ParseInt(container.Env[idx].Value, 10, 64)
+	require.NoError(t, err)
+	assert.Equal(t, container.Resources.Limits.Memory().Value()/10*9, limit)
+	assert.Equal(t, int64(1200*1024*1024), container.Resources.Limits.Memory().Value())
+	assert.Equal(t, int64(1500), container.Resources.Limits.Cpu().MilliValue())
+
+	assert.False(t, slices.ContainsFunc(podSpec.InitContainers[0].Env, isMemoryLimit))
+	assert.Equal(t, podSpec.InitContainers[0].Env, slices.Delete(slices.Clone(container.Env), idx, idx+1))
 }
 
 func TestGatewayAgentDaemonSetMultusConf(t *testing.T) {

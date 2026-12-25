@@ -21,6 +21,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"time"
 
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/cluster/common/vutils"
@@ -248,9 +249,35 @@ func (s *QUICController) startProcessPacketLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case pkt := <-s.tunReadCh:
+			if time.Since(s.queuedPacketsSetAt) >= queuedPacketsPeriod {
+				s.setQueuedPackets()
+			}
 			s.doProcessTunPacket(pkt)
 		}
 	}
+}
+
+const (
+	maxQueuedPackets    = 200 * 1024
+	minSendQueueLen     = 32
+	queuedPacketsPeriod = 50 * time.Millisecond
+)
+
+func (s *QUICController) setQueuedPackets() {
+	s.dctxMap.RLock()
+	defer s.dctxMap.RUnlock()
+
+	var queuedPackets int
+	for _, dctx := range s.dctxMap.dctxMap {
+		queuedPackets += len(dctx.sendCh)
+	}
+
+	s.queuedPackets.Store(int64(queuedPackets))
+	s.queuedPacketsSetAt = time.Now()
+}
+
+func (s *QUICController) getMaxSendQueueLen() int {
+	return max((maxQueuedPackets-int(s.queuedPackets.Load()))/64, minSendQueueLen)
 }
 
 func (s *QUICController) doProcessTunPacket(pkt []byte) {
@@ -263,11 +290,16 @@ func (s *QUICController) doProcessTunPacket(pkt []byte) {
 		return
 	}
 
-	select {
-	case dctx.sendCh <- pkt:
-	default:
-		zap.L().Warn("Could not send to QUIC sendCh")
+	if len(dctx.sendCh) < s.getMaxSendQueueLen() {
+		select {
+		case dctx.sendCh <- pkt:
+			s.queuedPackets.Add(1)
+			return
+		default:
+		}
 	}
+
+	zap.L().Warn("Could not send to QUIC sendCh")
 }
 
 func (s *QUICController) getDctxFromTunPacket(pkt []byte) *dctx {

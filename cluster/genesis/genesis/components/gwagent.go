@@ -144,13 +144,13 @@ func getGatewayAgentDaemonSet(o *CommonOpts) *appsv1.DaemonSet {
 							Image: components.GetImage(components.GWAgent, ""),
 							Resources: k8scorev1.ResourceRequirements{
 								Requests: getDefaultRequests(),
-								Limits: k8scorev1.ResourceList{
-									k8scorev1.ResourceMemory: resource.MustParse("1200Mi"),
-									k8scorev1.ResourceCPU:    resource.MustParse("1500m"),
-								},
+								Limits:   getGatewayAgentLimits(),
 							},
 							ImagePullPolicy: k8sutils.GetImagePullPolicy(),
-							Env:             envVars,
+							Env: append(getGatewayAgentEnvVars(o), k8scorev1.EnvVar{
+								Name:  "GOMEMLIMIT",
+								Value: getGoMemoryLimit(getGatewayAgentLimits()),
+							}),
 							VolumeMounts: func() []k8scorev1.VolumeMount {
 								ret := []k8scorev1.VolumeMount{
 									{
@@ -212,6 +212,13 @@ func getGatewayAgentDaemonSet(o *CommonOpts) *appsv1.DaemonSet {
 				},
 			},
 		},
+	}
+}
+
+func getGatewayAgentLimits() k8scorev1.ResourceList {
+	return k8scorev1.ResourceList{
+		k8scorev1.ResourceMemory: resource.MustParse("1200Mi"),
+		k8scorev1.ResourceCPU:    resource.MustParse("1500m"),
 	}
 }
 

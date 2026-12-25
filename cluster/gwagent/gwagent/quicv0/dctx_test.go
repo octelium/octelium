@@ -429,6 +429,24 @@ func TestRemoveQUICConnection(t *testing.T) {
 	}
 }
 
+func TestRemoveQUICConnectionConcurrentReaders(t *testing.T) {
+	server, _ := newTstQUICPair(t)
+	sess := newTstQUICSession()
+	d := newDctx(sess, server, nil, nil, 1280)
+	ctl := &QUICController{dctxMap: dctxMap{dctxMap: map[string]*dctx{d.id: d}}}
+	ctl.dctxMap.RLock()
+	defer ctl.dctxMap.RUnlock()
+	done := make(chan error, 1)
+	go func() { done <- ctl.RemoveConnection(sess) }()
+	select {
+	case err := <-done:
+		assert.Nil(t, err)
+		assert.True(t, d.isClosed)
+	case <-time.After(5 * time.Second):
+		t.Fatal("RemoveConnection is blocked by the readers of the dctxMap")
+	}
+}
+
 func TestDctxAddressReuseAcrossSessions(t *testing.T) {
 	ctl := &QUICController{
 		mtu:       1280,

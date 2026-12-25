@@ -24,6 +24,7 @@ import (
 	"io"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/octelium/octelium/apis/main/corev1"
@@ -68,6 +69,9 @@ type QUICController struct {
 	fwRules []fwRule
 
 	mtu int
+
+	queuedPackets      atomic.Int64
+	queuedPacketsSetAt time.Time
 }
 
 type lookupMap struct {
@@ -488,9 +492,6 @@ func (c *QUICController) SetClusterCertificate(crt *corev1.Secret) error {
 }
 
 func (c *QUICController) RemoveConnection(sess *corev1.Session) error {
-	c.dctxMap.Lock()
-	defer c.dctxMap.Unlock()
-
 	conn := sess.Status.Connection
 	if conn == nil {
 		return nil
@@ -502,7 +503,9 @@ func (c *QUICController) RemoveConnection(sess *corev1.Session) error {
 
 	zap.L().Debug("QUICv0: Removing Session", zap.String("uid", sess.Metadata.Uid))
 
+	c.dctxMap.RLock()
 	dctx, ok := c.dctxMap.dctxMap[sess.Metadata.Uid]
+	c.dctxMap.RUnlock()
 	if !ok {
 		zap.L().Debug("Session doesn't exist. Nothing to be done...", zap.String("id", sess.Metadata.Uid))
 		return nil
