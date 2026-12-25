@@ -86,10 +86,6 @@ func Run(ctx context.Context) error {
 		if err := watcher.Service(ctx, nil, svcCtl.OnAdd, svcCtl.OnUpdate, svcCtl.OnDelete); err != nil {
 			return err
 		}
-
-		if err := watcher.ClusterConfig(ctx, nil, cccontroller.NewController(octeliumC, k8sC).OnUpdate); err != nil {
-			return err
-		}
 	}
 
 	stopCh := make(chan struct{})
@@ -100,6 +96,10 @@ func Run(ctx context.Context) error {
 	go podCtl.Run(ctx, 2)
 	go nodeCtl.Run(ctx)
 	go svcCtl.Run(ctx, 8)
+
+	if err := runClusterConfigController(ctx, octeliumC); err != nil {
+		return err
+	}
 
 	if err := runUserAndDeviceControllers(ctx, octeliumC,
 		usrcontroller.NewController(octeliumC), devcontroller.NewController(octeliumC)); err != nil {
@@ -127,6 +127,19 @@ type resourceController[T any] interface {
 	OnAdd(ctx context.Context, itm T) error
 	OnUpdate(ctx context.Context, new, old T) error
 	OnDelete(ctx context.Context, itm T) error
+}
+
+func runClusterConfigController(ctx context.Context, octeliumC octeliumc.ClientInterface) error {
+	if !vutils.IsDefaultRegion() {
+		return nil
+	}
+
+	ctl, err := cccontroller.NewController(ctx, octeliumC)
+	if err != nil {
+		return err
+	}
+
+	return ctl.Run(ctx)
 }
 
 func runUserAndDeviceControllers(ctx context.Context, octeliumC octeliumc.ClientInterface,

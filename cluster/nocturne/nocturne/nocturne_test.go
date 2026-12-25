@@ -274,6 +274,54 @@ func (c *testController[T]) OnDelete(ctx context.Context, itm T) error {
 	return err
 }
 
+func TestRunClusterConfigControllerDefaultRegionOnly(t *testing.T) {
+	tst, err := tests.Initialize(nil)
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		tst.Destroy()
+	})
+	octeliumC := tst.C.OcteliumC
+
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+
+	getPolicies := func() []string {
+		pt, err := octeliumC.CoreC().GetPolicyTrigger(ctx, &rmetav1.GetOptions{Name: "cc-global"})
+		if grpcerr.IsNotFound(err) {
+			return nil
+		}
+		require.NoError(t, err)
+		return pt.Status.Policies
+	}
+
+	setPolicies := func(policies ...string) {
+		cc, err := octeliumC.CoreV1Utils().GetClusterConfig(ctx)
+		require.NoError(t, err)
+		cc.Spec.Authorization = &corev1.ClusterConfig_Spec_Authorization{Policies: policies}
+		_, err = octeliumC.CoreC().UpdateClusterConfig(ctx, cc)
+		require.NoError(t, err)
+	}
+
+	setPolicies("first")
+
+	t.Setenv("OCTELIUM_REGION_NAME", "west")
+	require.NoError(t, runClusterConfigController(ctx, octeliumC))
+	setPolicies("second")
+	time.Sleep(3 * time.Second)
+	assert.Empty(t, getPolicies(), "a non-default Region must not set the Cluster Policies")
+
+	t.Setenv("OCTELIUM_REGION_NAME", "default")
+	require.NoError(t, runClusterConfigController(ctx, octeliumC))
+	require.Eventually(t, func() bool {
+		return slices.Equal([]string{"second"}, getPolicies())
+	}, 10*time.Second, 20*time.Millisecond)
+
+	setPolicies("third")
+	require.Eventually(t, func() bool {
+		return slices.Equal([]string{"third"}, getPolicies())
+	}, 10*time.Second, 20*time.Millisecond)
+}
+
 func TestRunUserAndDeviceControllersDefaultRegionOnly(t *testing.T) {
 	tst, err := tests.Initialize(nil)
 	require.NoError(t, err)

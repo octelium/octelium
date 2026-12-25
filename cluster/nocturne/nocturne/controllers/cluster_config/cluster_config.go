@@ -18,103 +18,200 @@ package cluster_config
 
 import (
 	"context"
+	"time"
 
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
+	"github.com/octelium/octelium/cluster/common/ccctl"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/octelium/octelium/pkg/grpcerr"
 	"go.uber.org/zap"
-	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/util/workqueue"
+)
+
+const (
+	policyTriggerName = "cc-global"
+
+	resyncInterval   = 5 * time.Minute
+	reconcileTimeout = 2 * time.Minute
+	retryMinInterval = 200 * time.Millisecond
+	retryMaxInterval = 30 * time.Second
 )
 
 type Controller struct {
 	octeliumC octeliumc.ClientInterface
-	k8sC      kubernetes.Interface
+	ccCtl     *ccctl.Controller
+	queue     workqueue.TypedRateLimitingInterface[string]
 }
 
-func NewController(
-	octeliumC octeliumc.ClientInterface,
-	k8sC kubernetes.Interface,
-) *Controller {
-	return &Controller{
+func NewController(ctx context.Context, octeliumC octeliumc.ClientInterface) (*Controller, error) {
+	ret := &Controller{
 		octeliumC: octeliumC,
-		k8sC:      k8sC,
+		queue: workqueue.NewTypedRateLimitingQueue(
+			workqueue.NewTypedItemExponentialFailureRateLimiter[string](retryMinInterval, retryMaxInterval)),
 	}
+
+	var err error
+	ret.ccCtl, err = ccctl.New(ctx, octeliumC, &ccctl.Opts{
+		OnUpdate: ret.onUpdate,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return ret, nil
 }
 
-func (c *Controller) OnUpdate(ctx context.Context, new, old *corev1.ClusterConfig) error {
-
-	if err := c.setPolicyTrigger(ctx, new, old); err != nil {
+func (c *Controller) Run(ctx context.Context) error {
+	if err := c.ccCtl.Run(ctx); err != nil {
 		return err
 	}
+
+	go c.runWorker(ctx)
+	go c.runResync(ctx)
 
 	return nil
 }
 
-func (c *Controller) setPolicyTrigger(ctx context.Context, new, old *corev1.ClusterConfig) error {
+func (c *Controller) onUpdate(ctx context.Context, new, old *corev1.ClusterConfig) error {
+	c.queue.Add(policyTriggerName)
 
-	if pbutils.IsEqual(new.Spec.Authorization, old.Spec.Authorization) {
-		return nil
+	return nil
+}
+
+func (c *Controller) runResync(ctx context.Context) {
+	defer c.queue.ShutDown()
+
+	ticker := time.NewTicker(resyncInterval)
+	defer ticker.Stop()
+
+	for {
+		c.queue.Add(policyTriggerName)
+
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
 	}
-	name := "cc-global"
-	pt, err := c.octeliumC.CoreC().GetPolicyTrigger(ctx, &rmetav1.GetOptions{
-		Name: name,
-	})
-	if err == nil {
-		if new.Spec.Authorization == nil {
-			pt.Status.InlinePolicies = nil
-			pt.Status.Policies = nil
-		} else {
-			pt.Status.InlinePolicies = new.Spec.Authorization.InlinePolicies
-			pt.Status.Policies = new.Spec.Authorization.Policies
+}
+
+func (c *Controller) runWorker(ctx context.Context) {
+	for {
+		name, shutdown := c.queue.Get()
+		if shutdown {
+			return
 		}
 
-		pt.Status.OwnerRef = umetav1.GetObjectReference(new)
+		func() {
+			defer c.queue.Done(name)
 
-		pt, err = c.octeliumC.CoreC().UpdatePolicyTrigger(ctx, pt)
-		if err != nil {
-			return err
-		}
-		zap.L().Debug("Successfully update cc-global PolicyTrigger", zap.Any("policyTrigger", pt))
-		return nil
-	} else if !grpcerr.IsNotFound(err) {
-		return err
+			if err := c.reconcile(ctx); err != nil {
+				zap.L().Warn("Could not set the ClusterConfig PolicyTrigger. Trying again...",
+					zap.Int("attempt", c.queue.NumRequeues(name)+1),
+					zap.Error(err))
+				c.queue.AddRateLimited(name)
+				return
+			}
+
+			c.queue.Forget(name)
+		}()
 	}
+}
 
-	zap.L().Debug("Creating cc-global PolicyTrigger")
-	_, err = c.octeliumC.CoreC().CreatePolicyTrigger(ctx, &corev1.PolicyTrigger{
-		Metadata: &metav1.Metadata{
-			Name: name,
-		},
-		Spec: &corev1.PolicyTrigger_Spec{},
-		Status: &corev1.PolicyTrigger_Status{
-			OwnerRef: umetav1.GetObjectReference(new),
-			PreCondition: &corev1.PolicyTrigger_Status_PreCondition{
-				Type: &corev1.PolicyTrigger_Status_PreCondition_MatchAny{
-					MatchAny: true,
-				},
-			},
-			Policies: func() []string {
-				if new.Spec.Authorization == nil {
-					return nil
-				}
-				return new.Spec.Authorization.Policies
-			}(),
-			InlinePolicies: func() []*corev1.InlinePolicy {
-				if new.Spec.Authorization == nil {
-					return nil
-				}
+func (c *Controller) reconcile(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, reconcileTimeout)
+	defer cancel()
 
-				return new.Spec.Authorization.InlinePolicies
-			}(),
-		},
-	})
+	cc, err := c.getClusterConfig(ctx)
 	if err != nil {
 		return err
 	}
+
+	return c.setPolicyTrigger(ctx, cc)
+}
+
+func (c *Controller) getClusterConfig(ctx context.Context) (*corev1.ClusterConfig, error) {
+	ret, err := c.octeliumC.CoreV1Utils().GetClusterConfig(ctx)
+	if err != nil {
+		return nil, err
+	}
+
+	if cc := c.ccCtl.Get(); cc.Metadata.Uid == ret.Metadata.Uid &&
+		cc.Metadata.ResourceVersion > ret.Metadata.ResourceVersion {
+		return cc, nil
+	}
+
+	return ret, nil
+}
+
+func (c *Controller) setPolicyTrigger(ctx context.Context, cc *corev1.ClusterConfig) error {
+	authorization := &corev1.ClusterConfig_Spec_Authorization{
+		Policies:       cc.Spec.Authorization.GetPolicies(),
+		InlinePolicies: cc.Spec.Authorization.GetInlinePolicies(),
+	}
+	preCondition := &corev1.PolicyTrigger_Status_PreCondition{
+		Type: &corev1.PolicyTrigger_Status_PreCondition_MatchAny{
+			MatchAny: true,
+		},
+	}
+
+	pt, err := c.octeliumC.CoreC().GetPolicyTrigger(ctx, &rmetav1.GetOptions{
+		Name: policyTriggerName,
+	})
+	if err != nil {
+		if !grpcerr.IsNotFound(err) {
+			return err
+		}
+		if len(authorization.Policies) == 0 && len(authorization.InlinePolicies) == 0 {
+			return nil
+		}
+
+		_, err = c.octeliumC.CoreC().CreatePolicyTrigger(ctx, &corev1.PolicyTrigger{
+			Metadata: &metav1.Metadata{
+				Name: policyTriggerName,
+			},
+			Spec: &corev1.PolicyTrigger_Spec{},
+			Status: &corev1.PolicyTrigger_Status{
+				OwnerRef:       umetav1.GetObjectReference(cc),
+				PreCondition:   preCondition,
+				Policies:       authorization.Policies,
+				InlinePolicies: authorization.InlinePolicies,
+			},
+		})
+		if err != nil {
+			return err
+		}
+
+		zap.L().Info("Created the ClusterConfig PolicyTrigger",
+			zap.Strings("policies", authorization.Policies),
+			zap.Int("inlinePolicies", len(authorization.InlinePolicies)))
+		return nil
+	}
+
+	if pbutils.IsEqual(pt.Status.PreCondition, preCondition) &&
+		pbutils.IsEqual(authorization, &corev1.ClusterConfig_Spec_Authorization{
+			Policies:       pt.Status.Policies,
+			InlinePolicies: pt.Status.InlinePolicies,
+		}) {
+		return nil
+	}
+
+	pt.Status.OwnerRef = umetav1.GetObjectReference(cc)
+	pt.Status.PreCondition = preCondition
+	pt.Status.Policies = authorization.Policies
+	pt.Status.InlinePolicies = authorization.InlinePolicies
+
+	if _, err := c.octeliumC.CoreC().UpdatePolicyTrigger(ctx, pt); err != nil {
+		return err
+	}
+
+	zap.L().Info("Updated the ClusterConfig PolicyTrigger",
+		zap.Strings("policies", authorization.Policies),
+		zap.Int("inlinePolicies", len(authorization.InlinePolicies)))
 
 	return nil
 }
