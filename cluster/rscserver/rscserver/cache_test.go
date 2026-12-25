@@ -242,5 +242,5 @@ func TestCacheErrors(t *testing.T) {
 	assert.Equal(t, codes.Internal, status.Code(err))
 	res, err = srv.SetCache(ctx, &rcachev1.SetCacheRequest{Key: []byte("key")})
 	assert.Nil(t, res)
-	assert.NotNil(t, err)
+	assert.Equal(t, codes.Internal, status.Code(err))
 }

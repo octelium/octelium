@@ -43,11 +43,14 @@ import (
 	"github.com/octelium/octelium/cluster/rscserver/rscserver"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	"github.com/octelium/octelium/pkg/common/pbutils"
+	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
 	"golang.org/x/net/http2"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 	"google.golang.org/grpc/test/bufconn"
 )
 
@@ -191,7 +194,16 @@ func testStopDisconnectsConnections(t *testing.T, delay time.Duration) {
 
 type shutdownTestServer struct {
 	userv1.UnimplementedMainServiceServer
-	connectFn func(userv1.MainService_ConnectServer) error
+	connectFn   func(userv1.MainService_ConnectServer) error
+	getStatusFn func(context.Context) (*userv1.GetStatusResponse, error)
+}
+
+func (s *shutdownTestServer) GetStatus(ctx context.Context,
+	req *userv1.GetStatusRequest) (*userv1.GetStatusResponse, error) {
+	if s.getStatusFn == nil {
+		return s.UnimplementedMainServiceServer.GetStatus(ctx, req)
+	}
+	return s.getStatusFn(ctx)
 }
 
 func (s *shutdownTestServer) Connect(stream userv1.MainService_ConnectServer) error {
@@ -241,6 +253,48 @@ func TestStopGRPCServer(t *testing.T) {
 	startedAt := time.Now()
 	assert.Nil(t, stopGRPCServer(s, shutdownTimeout))
 	assert.True(t, time.Since(startedAt) < time.Second)
+}
+
+func TestGRPCServerErrors(t *testing.T) {
+	for _, tc := range []struct {
+		err  error
+		code codes.Code
+		msg  string
+	}{
+		{nil, codes.OK, ""},
+		{status.Error(codes.Unavailable, "dial tcp 10.0.0.1:8080"), codes.Internal, "Internal error"},
+		{errors.Wrap(status.Error(codes.Unavailable, "dial tcp 10.0.0.1:8080"), "wrapped"), codes.Internal, "Internal error"},
+		{status.Error(codes.Internal, "Internal error"), codes.Internal, "Internal error"},
+		{status.Error(codes.NotFound, "missing"), codes.NotFound, "missing"},
+		{status.Error(codes.InvalidArgument, "invalid"), codes.InvalidArgument, "invalid"},
+		{status.Error(codes.OutOfRange, "changed"), codes.OutOfRange, "changed"},
+		{status.Error(codes.PermissionDenied, "denied"), codes.PermissionDenied, "denied"},
+		{status.Error(codes.DeadlineExceeded, "deadline"), codes.DeadlineExceeded, "deadline"},
+	} {
+		t.Run(tc.code.String(), func(t *testing.T) {
+			_, client := newShutdownTestServer(t, &shutdownTestServer{
+				connectFn: func(stream userv1.MainService_ConnectServer) error {
+					if tc.err == nil {
+						return stream.Send(&userv1.ConnectResponse{})
+					}
+					return tc.err
+				},
+				getStatusFn: func(ctx context.Context) (*userv1.GetStatusResponse, error) {
+					return &userv1.GetStatusResponse{}, tc.err
+				},
+			})
+
+			_, err := client.GetStatus(t.Context(), &userv1.GetStatusRequest{})
+			assert.Equal(t, tc.code, status.Code(err), "%+v", err)
+			assert.Equal(t, tc.msg, status.Convert(err).Message())
+
+			stream, err := client.Connect(t.Context())
+			assert.Nil(t, err, "%+v", err)
+			_, err = stream.Recv()
+			assert.Equal(t, tc.code, status.Code(err), "%+v", err)
+			assert.Equal(t, tc.msg, status.Convert(err).Message())
+		})
+	}
 }
 
 func TestStopGRPCServerWaitsForCleanup(t *testing.T) {

@@ -22,6 +22,7 @@ import (
 
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/common/vutils"
+	"github.com/octelium/octelium/cluster/rscserver/rscserver/rerr"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/pkg/errors"
@@ -168,7 +169,7 @@ func (s *Server) sendInitialState(ctx context.Context,
 		itmList, lastID, hasMore, err := s.doListAfterID(ctx,
 			api, version, kind, afterID, watchInitialItemsPerPag)
 		if err != nil {
-			return err
+			return rerr.WithoutRetry(err)
 		}
 
 		for _, itm := range itmList {

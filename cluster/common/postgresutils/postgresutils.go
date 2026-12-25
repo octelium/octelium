@@ -20,15 +20,20 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"fmt"
+	"io"
 	"net"
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"text/template"
+	"time"
 
 	"github.com/lib/pq"
 	"github.com/lib/pq/pqerror"
+	"github.com/pkg/errors"
 	"go.uber.org/zap"
 )
 
@@ -113,6 +118,37 @@ func migrateUniqueNameIndex(ctx context.Context, db *sql.DB, table string) error
 
 func IsUniqueViolation(err error) bool {
 	return pq.As(err, pqerror.UniqueViolation) != nil
+}
+
+func IsReadOnly(err error) bool {
+	return pq.As(err, pqerror.ReadOnlySQLTransaction) != nil
+}
+
+func IsTransientRejection(err error) bool {
+	return pq.As(err,
+		pqerror.ReadOnlySQLTransaction,
+		pqerror.TRSerializationFailure,
+		pqerror.TRDeadlockDetected,
+		pqerror.TooManyConnections,
+		pqerror.AdminShutdown,
+		pqerror.CrashShutdown,
+		pqerror.CannotConnectNow,
+	) != nil
+}
+
+func IsUnavailable(err error) bool {
+	if pqErr := pq.As(err); pqErr != nil {
+		return IsTransientRejection(err) ||
+			strings.HasPrefix(string(pqErr.Code), string(pqerror.ClassConnectionException))
+	}
+
+	if errors.Is(err, driver.ErrBadConn) ||
+		errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		return true
+	}
+
+	var netErr net.Error
+	return errors.As(err, &netErr)
 }
 
 func getPostgresURL(noDB bool) string {
@@ -216,8 +252,19 @@ func NewDB() (*sql.DB, error) {
 	return sql.Open("postgres", getPostgresURL(false))
 }
 
+const connectTimeout = 10 * time.Second
+
 func NewDBWithDialer(dialer pq.Dialer) (*sql.DB, error) {
-	connector, err := pq.NewConnector(getPostgresURL(false))
+	cfg, err := pq.NewConfig(getPostgresURL(false))
+	if err != nil {
+		return nil, err
+	}
+
+	if cfg.ConnectTimeout == 0 {
+		cfg.ConnectTimeout = connectTimeout
+	}
+
+	connector, err := pq.NewConnectorConfig(cfg)
 	if err != nil {
 		return nil, err
 	}

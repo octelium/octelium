@@ -883,7 +883,7 @@ func TestGetSecretWatchEvent(t *testing.T) {
 	getErr = status.Error(codes.Unavailable, "unavailable")
 	_, err = srv.getSecretWatchEvent(ctx, newSecretWatchEvent(eventTypeCreate, stripped),
 		ucorev1.API, ucorev1.Version, ucorev1.KindSecret)
-	assert.Equal(t, codes.Unavailable, status.Code(err))
+	assert.Equal(t, codes.Internal, status.Code(err))
 
 	streamKey := getRscStreamKey(ucorev1.API, ucorev1.Version, ucorev1.KindSecret)
 	stream := newFakeStream(ctx)
@@ -900,7 +900,7 @@ func TestGetSecretWatchEvent(t *testing.T) {
 	srv.eventHub.dispatch(streamKey, streamID, newSecretWatchEvent(eventTypeCreate, stripped))
 	select {
 	case err := <-errCh:
-		assert.Equal(t, codes.Unavailable, status.Code(err))
+		assert.Equal(t, codes.Internal, status.Code(err))
 	case <-time.After(10 * time.Second):
 		require.FailNow(t, "Timed out waiting for the Watch to fail")
 	}

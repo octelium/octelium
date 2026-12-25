@@ -17,6 +17,7 @@
 package rerr
 
 import (
+	"github.com/octelium/octelium/pkg/grpcerr"
 	"github.com/pkg/errors"
 	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
@@ -35,6 +36,19 @@ func Internal(format string, a ...any) error {
 func InternalWithErr(err error) error {
 	zap.L().Warn("internal error", zap.Error(err))
 	return status.Errorf(codes.Internal, "%s", err.Error())
+}
+
+func UnavailableWithErr(err error) error {
+	zap.L().Warn("Transient Postgres error", zap.Error(err))
+	return status.Error(codes.Unavailable, "The database is temporarily unavailable")
+}
+
+func WithoutRetry(err error) error {
+	if !grpcerr.IsUnavailable(err) {
+		return err
+	}
+
+	return status.Error(codes.Internal, status.Convert(err).Message())
 }
 
 func InvalidWithErr(err error) error {

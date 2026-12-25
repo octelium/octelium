@@ -147,7 +147,7 @@ func (s *Server) doGetWithCache(ctx context.Context, req *rmetav1.GetOptions, ap
 			}
 			return nil, rerr.NotFound("%s.%s.%s %s does not exist", api, version, kind, identifier)
 		}
-		return nil, rerr.InternalWithErr(err)
+		return nil, getDBErr(ctx, err)
 	}
 
 	ret, err := s.opts.NewResourceObject(api, version, kind)
@@ -267,10 +267,10 @@ func (s *Server) doCreate(ctx context.Context, req umetav1.ResourceObjectI, api,
 		}
 	}
 
-	_, err = s.db.ExecContext(ctx, sqln, sqlargs...)
+	_, err = s.doExec(ctx, sqln, sqlargs...)
 	if err != nil {
 		if !postgresutils.IsUniqueViolation(err) {
-			return nil, rerr.InternalWithErr(err)
+			return nil, err
 		}
 
 		ctx, cancel := getPostCommitContext(ctx)
@@ -288,7 +288,7 @@ func (s *Server) doCreate(ctx context.Context, req umetav1.ResourceObjectI, api,
 			Uid: md.Uid,
 		}, api, version, kind)
 		if err != nil {
-			return nil, err
+			return nil, rerr.WithoutRetry(err)
 		}
 	}
 
@@ -376,15 +376,18 @@ func (s *Server) doUpdate(ctx context.Context, req umetav1.ResourceObjectI, api,
 	var res sql.Result
 	if tx != nil {
 		res, err = tx.ExecContext(ctx, sqln, sqlargs...)
+		if err != nil && !postgresutils.IsUniqueViolation(err) {
+			err = getDBErr(ctx, err)
+		}
 	} else {
-		res, err = s.db.ExecContext(ctx, sqln, sqlargs...)
+		res, err = s.doExec(ctx, sqln, sqlargs...)
 	}
 	if err != nil {
 		if postgresutils.IsUniqueViolation(err) {
 			return nil, nil, rerr.AlreadyExistsWithErr(
 				errors.Errorf("%s.%s.%s %s already exists", api, version, kind, mdNew.Name))
 		}
-		return nil, nil, rerr.InternalWithErr(err)
+		return nil, nil, err
 	}
 
 	rowsAffected, err := res.RowsAffected()
@@ -398,7 +401,7 @@ func (s *Server) doUpdate(ctx context.Context, req umetav1.ResourceObjectI, api,
 
 	if tx != nil {
 		if err := tx.Commit(); err != nil {
-			return nil, nil, rerr.InternalWithErr(err)
+			return nil, nil, getDBWriteErr(ctx, err)
 		}
 	}
 
@@ -407,7 +410,7 @@ func (s *Server) doUpdate(ctx context.Context, req umetav1.ResourceObjectI, api,
 			Uid: mdNew.Uid,
 		}, api, version, kind)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, rerr.WithoutRetry(err)
 		}
 	}
 
@@ -438,7 +441,7 @@ func (s *Server) lockResourceVersion(ctx context.Context,
 
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
-		return nil, rerr.InternalWithErr(err)
+		return nil, getDBErr(ctx, err)
 	}
 
 	var one int
@@ -447,7 +450,7 @@ func (s *Server) lockResourceVersion(ctx context.Context,
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, s.getUpdateConflictErr(ctx, old, api, version, kind)
 		}
-		return nil, rerr.InternalWithErr(err)
+		return nil, getDBErr(ctx, err)
 	}
 
 	return tx, nil
@@ -633,7 +636,7 @@ func (s *Server) doList(ctx context.Context,
 
 	rows, err := s.db.QueryContext(ctx, sqln, sqlargs...)
 	if err != nil {
-		return nil, nil, rerr.InternalWithErr(err)
+		return nil, nil, getDBErr(ctx, err)
 	}
 
 	defer rows.Close()
@@ -642,7 +645,7 @@ func (s *Server) doList(ctx context.Context,
 		var data []byte
 		var count int
 		if err := rows.Scan(&data, &count); err != nil {
-			return nil, nil, rerr.InternalWithErr(err)
+			return nil, nil, getDBErr(ctx, err)
 		}
 
 		listMeta.TotalCount = uint32(count)
@@ -660,12 +663,12 @@ func (s *Server) doList(ctx context.Context,
 		retItems = append(retItems, obj)
 	}
 
-	if len(retItems) == 0 && req.Page > 0 {
-		return nil, nil, rerr.NotFound("Not Items found for that page")
+	if err := rows.Err(); err != nil {
+		return nil, nil, getDBErr(ctx, err)
 	}
 
-	if err := rows.Err(); err != nil {
-		return nil, nil, rerr.InternalWithErr(err)
+	if len(retItems) == 0 && req.Page > 0 {
+		return nil, nil, rerr.NotFound("Not Items found for that page")
 	}
 
 	retItems, err = s.handleSecretManagerList(ctx, retItems, api, version, kind)
@@ -708,7 +711,7 @@ func (s *Server) doListAfterID(ctx context.Context,
 
 	rows, err := s.db.QueryContext(ctx, sqln, sqlargs...)
 	if err != nil {
-		return nil, 0, false, rerr.InternalWithErr(err)
+		return nil, 0, false, getDBErr(ctx, err)
 	}
 
 	defer rows.Close()
@@ -720,7 +723,7 @@ func (s *Server) doListAfterID(ctx context.Context,
 		var id int64
 		var data []byte
 		if err := rows.Scan(&id, &data); err != nil {
-			return nil, 0, false, rerr.InternalWithErr(err)
+			return nil, 0, false, getDBErr(ctx, err)
 		}
 
 		lastID = id
@@ -740,7 +743,7 @@ func (s *Server) doListAfterID(ctx context.Context,
 	}
 
 	if err := rows.Err(); err != nil {
-		return nil, 0, false, rerr.InternalWithErr(err)
+		return nil, 0, false, getDBErr(ctx, err)
 	}
 
 	retItems, err = s.handleSecretManagerList(ctx, retItems, api, version, kind)
@@ -794,9 +797,12 @@ func (s *Server) doDelete(ctx context.Context, req *rmetav1.DeleteOptions, api, 
 		}
 	}
 
-	_, err = s.db.ExecContext(ctx, sqln, sqlargs...)
+	_, err = s.doExec(ctx, sqln, sqlargs...)
 	if err != nil {
-		return nil, rerr.InternalWithErr(err)
+		if s.hasSecretManager && s.isTypeSecret(kind) {
+			return nil, rerr.WithoutRetry(err)
+		}
+		return nil, err
 	}
 
 	md := itm.GetMetadata()

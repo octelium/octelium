@@ -24,6 +24,7 @@ import (
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/userv1"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/admin"
+	"github.com/octelium/octelium/cluster/apiserver/apiserver/serr"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/user"
 	"github.com/octelium/octelium/cluster/common/commoninit"
 	"github.com/octelium/octelium/cluster/common/healthcheck"
@@ -31,6 +32,7 @@ import (
 	"github.com/octelium/octelium/cluster/common/userctx"
 	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/cluster/common/watchers"
+	"github.com/octelium/octelium/pkg/grpcerr"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 
@@ -122,7 +124,28 @@ func newGRPCServer(opts ...grpc.ServerOption) *grpc.Server {
 	return grpc.NewServer(append([]grpc.ServerOption{
 		grpc.ReadBufferSize(32 * 1024),
 		grpc.WaitForHandlers(true),
+		grpc.ChainUnaryInterceptor(unaryErrInterceptor),
+		grpc.ChainStreamInterceptor(streamErrInterceptor),
 	}, opts...)...)
+}
+
+func unaryErrInterceptor(ctx context.Context, req any,
+	info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+	ret, err := handler(ctx, req)
+	return ret, getPublicErr(err)
+}
+
+func streamErrInterceptor(srv any, stream grpc.ServerStream,
+	info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+	return getPublicErr(handler(srv, stream))
+}
+
+func getPublicErr(err error) error {
+	if grpcerr.IsUnavailable(err) {
+		return serr.InternalWithErr(err)
+	}
+
+	return err
 }
 
 func stopGRPCServer(s *grpc.Server, timeout time.Duration) error {

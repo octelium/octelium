@@ -24,7 +24,6 @@ import (
 	"github.com/octelium/octelium/cluster/common/grpcutils"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	"github.com/redis/go-redis/v9"
-	"go.uber.org/zap"
 )
 
 type srvCache struct {
@@ -42,8 +41,7 @@ func (s *srvCache) SetCache(ctx context.Context, req *rcachev1.SetCacheRequest) 
 	}
 
 	if err := s.redisC.Set(ctx, s.getRedisCacheKey(req.Key), req.Data, umetav1.ToDuration(req.Duration).ToGo()).Err(); err != nil {
-		zap.L().Warn("setCache err", zap.Error(err))
-		return nil, grpcutils.InvalidArgWithErr(err)
+		return nil, grpcutils.InternalWithErr(err)
 	}
 	return &rcachev1.SetCacheResponse{}, nil
 }

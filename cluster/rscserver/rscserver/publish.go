@@ -22,6 +22,7 @@ import (
 	"strings"
 
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
+	"github.com/octelium/octelium/cluster/rscserver/rscserver/rerr"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/octelium/octelium/pkg/grpcerr"
@@ -147,7 +148,7 @@ func (s *Server) getSecretWatchEvent(ctx context.Context,
 		if grpcerr.IsNotFound(err) {
 			return nil, nil
 		}
-		return nil, err
+		return nil, rerr.WithoutRetry(err)
 	}
 
 	ret := pbutils.Clone(ev).(*rmetav1.WatchEvent)

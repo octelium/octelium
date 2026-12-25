@@ -118,6 +118,16 @@ func TestUnaryServerInterceptor(t *testing.T) {
 		assert.NotNil(t, resp)
 		assert.NotNil(t, err)
 	}
+
+	{
+		resp, err := srv.unaryServerInterceptor(ctx, &authv1.AuthenticateWithRefreshTokenRequest{},
+			info, func(ctx context.Context, req any) (any, error) {
+				return nil, status.Error(codes.Unavailable, "dial tcp 10.0.0.1:8080")
+			})
+		assert.Nil(t, resp)
+		assert.Equal(t, codes.Internal, status.Code(err))
+		assert.NotContains(t, err.Error(), "10.0.0.1")
+	}
 }
 
 func TestUnaryServerInterceptorCookieOrigin(t *testing.T) {

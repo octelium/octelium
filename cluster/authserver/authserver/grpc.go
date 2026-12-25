@@ -30,6 +30,7 @@ import (
 	"github.com/octelium/octelium/cluster/common/cache"
 	"github.com/octelium/octelium/cluster/common/grpcutils"
 	"github.com/octelium/octelium/cluster/common/urscsrv"
+	"github.com/octelium/octelium/pkg/grpcerr"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 )
@@ -57,7 +58,12 @@ func (s *server) unaryServerInterceptor(ctx context.Context, req any,
 		return nil, err
 	}
 
-	return handler(ctx, req)
+	resp, err = handler(ctx, req)
+	if grpcerr.IsUnavailable(err) {
+		return nil, s.errInternalErr(err)
+	}
+
+	return resp, err
 }
 
 const systemServiceHostsCacheKey = "system-service-browser-hosts"
