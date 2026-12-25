@@ -63,7 +63,7 @@ func TestMiddleware(t *testing.T) {
 
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 	})
-	mdlwr, err := New(ctx, next, tst.C.OcteliumC, "example.com")
+	mdlwr, err := New(ctx, next, tst.C.OcteliumC, nil, "example.com")
 	assert.Nil(t, err)
 
 	{
@@ -251,7 +251,7 @@ func TestBodySizeBoundaries(t *testing.T) {
 				}
 				req = req.WithContext(context.WithValue(req.Context(), middlewares.CtxRequestContext, reqCtx))
 				var reached bool
-				m := &middleware{next: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				m := &middleware{bodyMemory: middlewares.NewBodyMemory(), next: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					reached = true
 					got, err := io.ReadAll(r.Body)
 					require.Nil(t, err)
@@ -287,7 +287,7 @@ func TestBodyReadError(t *testing.T) {
 			},
 		}}}))
 	var reached bool
-	m := &middleware{next: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { reached = true })}
+	m := &middleware{bodyMemory: middlewares.NewBodyMemory(), next: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { reached = true })}
 	w := httptest.NewRecorder()
 	m.ServeHTTP(w, req)
 	assert.False(t, reached)
@@ -312,7 +312,7 @@ func TestJSONBodyMalformed(t *testing.T) {
 					},
 				}}}))
 			var reached bool
-			m := &middleware{next: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { reached = true })}
+			m := &middleware{bodyMemory: middlewares.NewBodyMemory(), next: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { reached = true })}
 			w := httptest.NewRecorder()
 			m.ServeHTTP(w, req)
 			assert.Equal(t, http.StatusBadRequest, w.Code)
@@ -337,7 +337,7 @@ func TestJSONBodyAccepted(t *testing.T) {
 					},
 				}}}))
 			var reached bool
-			m := &middleware{next: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			m := &middleware{bodyMemory: middlewares.NewBodyMemory(), next: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				reached = true
 				reqCtx := middlewares.GetCtxRequestContext(r.Context())
 				assert.NotNil(t, reqCtx.BodyJSONMap)
@@ -353,7 +353,7 @@ func TestJSONBodyAccepted(t *testing.T) {
 }
 
 func TestConcurrentBodyIsolation(t *testing.T) {
-	m := &middleware{next: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	m := &middleware{bodyMemory: middlewares.NewBodyMemory(), next: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		reqCtx := middlewares.GetCtxRequestContext(r.Context())
 		assert.Equal(t, r.URL.Query().Get("id"), string(reqCtx.Body))
 		assert.Equal(t, string(reqCtx.Body), string(reqCtx.DownstreamRequest.Request.GetHttp().Body))

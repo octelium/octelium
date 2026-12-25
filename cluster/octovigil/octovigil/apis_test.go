@@ -41,6 +41,7 @@ import (
 	"github.com/octelium/octelium/cluster/octovigil/octovigil/acache"
 	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/stretchr/testify/assert"
+	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -485,6 +486,92 @@ func TestAuthenticateAndAuthorizeRPCUnauthenticated(t *testing.T) {
 		assert.Nil(t, resp.Config)
 		assert.Empty(t, resp.ServiceConfigName)
 		assert.Empty(t, coreC.calls)
+	}
+}
+
+func TestAuthenticateOnlyRPC(t *testing.T) {
+	newRequest := func(address string) *coctovigilv1.AuthenticateAndAuthorizeRequest {
+		return &coctovigilv1.AuthenticateAndAuthorizeRequest{
+			ServiceUID:       "service",
+			AuthenticateOnly: true,
+			OmitRequest:      true,
+			Request: &coctovigilv1.DownstreamRequest{
+				Source: &coctovigilv1.DownstreamRequest_Source{Address: address},
+				Request: &corev1.RequestContext_Request{Type: &corev1.RequestContext_Request_Http{
+					Http: &corev1.RequestContext_Request_HTTP{Path: "/private", Method: "POST", IsBodyOmitted: true},
+				}},
+			},
+		}
+	}
+
+	for _, tc := range []struct {
+		name            string
+		address         string
+		isAuthenticated bool
+		set             func(srv *internalService, coreC *authorizationCoreC)
+	}{
+		{name: "Allowed", address: "100.64.0.2", isAuthenticated: true},
+		{name: "Denied", address: "100.64.0.2", isAuthenticated: true, set: func(srv *internalService, coreC *authorizationCoreC) {
+			coreC.service.Spec.Authorization = nil
+		}},
+		{name: "BodyPolicy", address: "100.64.0.2", isAuthenticated: true, set: func(srv *internalService, coreC *authorizationCoreC) {
+			coreC.service.Spec.Authorization.InlinePolicies[0].Spec.Rules[0].Condition = &corev1.Condition{
+				Type: &corev1.Condition_Match{Match: `ctx.request.http.bodyMap.model == "gpt"`},
+			}
+		}},
+		{name: "InvalidPolicy", address: "100.64.0.2", isAuthenticated: true, set: func(srv *internalService, coreC *authorizationCoreC) {
+			coreC.service.Spec.Authorization.Policies = []string{"invalid..name"}
+		}},
+		{name: "BodyDynamicConfig", address: "100.64.0.2", isAuthenticated: true, set: func(srv *internalService, coreC *authorizationCoreC) {
+			coreC.service.Spec.DynamicConfig = &corev1.Service_Spec_DynamicConfig{
+				Rules: []*corev1.Service_Spec_DynamicConfig_Rule{{
+					Condition: &corev1.Condition{Type: &corev1.Condition_Match{Match: `ctx.request.http.bodyMap.model == "gpt"`}},
+					Type:      &corev1.Service_Spec_DynamicConfig_Rule_ConfigName{ConfigName: "named"},
+				}},
+			}
+		}},
+		{name: "UnknownAddress", address: "100.64.0.99"},
+		{name: "ExternalAddress", address: "192.0.2.1"},
+		{name: "RejectedSession", address: "100.64.0.2", isAuthenticated: true, set: func(srv *internalService, coreC *authorizationCoreC) {
+			sess, err := srv.s.cache.GetSession("100.64.0.2")
+			assert.Nil(t, err)
+			sess = pbutils.Clone(sess).(*corev1.Session)
+			sess.Spec.State = corev1.Session_Spec_REJECTED
+			assert.Nil(t, srv.s.cache.SetSession(sess))
+		}},
+		{name: "ExpiredSession", address: "100.64.0.2", set: func(srv *internalService, coreC *authorizationCoreC) {
+			sess, err := srv.s.cache.GetSession("100.64.0.2")
+			assert.Nil(t, err)
+			sess = pbutils.Clone(sess).(*corev1.Session)
+			sess.Spec.ExpiresAt = pbutils.Timestamp(time.Now().Add(-time.Minute))
+			assert.Nil(t, srv.s.cache.SetSession(sess))
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := setTestMeterProvider(t)
+			srv, coreC := newAuthorizationService(t)
+			if tc.set != nil {
+				tc.set(srv, coreC)
+				assert.Nil(t, srv.s.cache.SetService(coreC.service))
+			}
+
+			resp, err := srv.AuthenticateAndAuthorize(t.Context(), newRequest(tc.address))
+			assert.Nil(t, err, "%+v", err)
+			assert.Equal(t, tc.isAuthenticated, resp.IsAuthenticated)
+			assert.Equal(t, tc.isAuthenticated, resp.RequestContext != nil)
+			assert.False(t, resp.IsAuthorized)
+			assert.Nil(t, resp.AuthorizationDecisionReason)
+			assert.Nil(t, resp.Config)
+			assert.Empty(t, resp.ServiceConfigName)
+
+			var metrics metricdata.ResourceMetrics
+			assert.Nil(t, reader.Collect(t.Context(), &metrics))
+			for _, scope := range metrics.ScopeMetrics {
+				for _, m := range scope.Metrics {
+					assert.NotEqual(t, "authorization.req.total", m.Name)
+				}
+			}
+		})
 	}
 }
 

@@ -432,6 +432,7 @@ func TestVigilPodSpec(t *testing.T) {
 			assert.Equal(t, svc.Metadata.Name, env["OCTELIUM_SVC_NAME"].Value)
 			assert.Equal(t, "default", env["OCTELIUM_REGION_NAME"].Value)
 			assert.Equal(t, "region-uid", env["OCTELIUM_REGION_UID"].Value)
+			assert.Equal(t, "660602880", env["GOMEMLIMIT"].Value)
 			assert.Equal(t, "metadata.uid", env["OCTELIUM_POD_UID"].ValueFrom.FieldRef.FieldPath)
 			assert.Equal(t, "metadata.name", env["OCTELIUM_POD_NAME"].ValueFrom.FieldRef.FieldPath)
 			if tc.enable == "true" {

@@ -91,6 +91,7 @@ type RequestContext struct {
 
 	IsAuthorized       bool
 	IsAuthenticated    bool
+	IsPreAuthDenied    bool
 	IsUpstreamResponse bool
 	DownstreamInfo     *corev1.RequestContext
 	DownstreamRequest  *coctovigilv1.DownstreamRequest
@@ -101,6 +102,8 @@ type RequestContext struct {
 
 	Body        []byte
 	BodyJSONMap map[string]any
+
+	BodyReservation *BodyReservation
 
 	UpstreamBody []byte
 

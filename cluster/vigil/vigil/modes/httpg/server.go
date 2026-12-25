@@ -393,7 +393,7 @@ func (s *Server) getHTTPHandler(ctx context.Context, svc *corev1.Service) (http.
 	})
 
 	chain = chain.Append(func(next http.Handler) (http.Handler, error) {
-		return preauth.New(ctx, next, s.octeliumC, s.domain)
+		return preauth.New(ctx, next, s.octeliumC, s.octovigilC, s.domain)
 	})
 
 	chain = chain.Append(func(next http.Handler) (http.Handler, error) {

@@ -101,10 +101,7 @@ func (m *middleware) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		}
 	}
 
-	auth, err := m.octovigilC.AuthenticateAndAuthorize(ctx, &octovigilc.AuthenticateAndAuthorizeRequest{
-		Request: reqCtx.DownstreamRequest,
-		Service: reqCtx.Service,
-	})
+	auth, err := m.authenticateAndAuthorize(ctx, reqCtx)
 	if err != nil {
 		if ctx.Err() != nil || grpcerr.IsCanceled(err) ||
 			grpcerr.IsResourceChanged(err) {
@@ -132,12 +129,28 @@ func (m *middleware) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 
 	reqCtx.SetReqCtxMap()
 
+	if reqCtx.IsAuthenticated {
+		reqCtx.BodyReservation.SetAuthenticated()
+	}
+
 	if !reqCtx.IsAuthorized {
 		m.handleUnauthorized(w, req, reqCtx)
 		return
 	}
 
 	m.next.ServeHTTP(w, req)
+}
+
+func (m *middleware) authenticateAndAuthorize(ctx context.Context,
+	reqCtx *middlewares.RequestContext) (*coctovigilv1.AuthenticateAndAuthorizeResponse, error) {
+	if reqCtx.IsPreAuthDenied {
+		return &coctovigilv1.AuthenticateAndAuthorizeResponse{}, nil
+	}
+
+	return m.octovigilC.AuthenticateAndAuthorize(ctx, &octovigilc.AuthenticateAndAuthorizeRequest{
+		Request: reqCtx.DownstreamRequest,
+		Service: reqCtx.Service,
+	})
 }
 
 func (s *middleware) setServiceConfig(ctx context.Context, req *middlewares.RequestContext) error {

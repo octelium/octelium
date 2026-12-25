@@ -79,9 +79,10 @@ func (s *internalService) AuthenticateAndAuthorize(
 	}
 
 	resp, err := s.s.AuthenticateAndAuthorize(ctx, &coctovigilv1.DoAuthenticateAndAuthorizeRequest{
-		Service:    svc,
-		Request:    req.Request,
-		Additional: req.Additional,
+		Service:          svc,
+		Request:          req.Request,
+		Additional:       req.Additional,
+		AuthenticateOnly: req.AuthenticateOnly,
 	})
 	if err != nil {
 		return nil, grpcutils.InternalWithErr(err)

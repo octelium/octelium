@@ -189,6 +189,7 @@ func VigilRegressionPhases() []Phase {
 		{"VigilCacheResponseSafety", testVigilCacheResponseSafety},
 		{"VigilEscapedPathRewrite", testVigilEscapedPathRewrite},
 		{"VigilHTTP2StalledUploads", testVigilHTTP2StalledUploads},
+		{"VigilPreAuthBody", testVigilPreAuthBody},
 	}
 }
 

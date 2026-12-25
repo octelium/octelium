@@ -69,8 +69,9 @@ func TestDownstreamNetwork(t *testing.T) {
 					req = req.WithContext(context.WithValue(req.Context(), middlewares.CtxRequestContext, reqCtx))
 					called := false
 					m := &middleware{
-						v4Prefix: &v4,
-						v6Prefix: &v6,
+						bodyMemory: middlewares.NewBodyMemory(),
+						v4Prefix:   &v4,
+						v6Prefix:   &v6,
 						next: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 							called = true
 						}),

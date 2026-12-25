@@ -489,6 +489,66 @@ func TestRemoteOmittedRequestContext(t *testing.T) {
 	}
 }
 
+func TestRemoteAuthenticate(t *testing.T) {
+	svc := &corev1.Service{Metadata: &metav1.Metadata{Uid: "service", ResourceVersion: "rv"}, Spec: &corev1.Service_Spec{}}
+	request := &corev1.RequestContext_Request{Type: &corev1.RequestContext_Request_Http{Http: &corev1.RequestContext_Request_HTTP{
+		Path: "/private", IsBodyOmitted: true,
+	}}}
+	reqCtx := &corev1.RequestContext{User: &corev1.User{Metadata: &metav1.Metadata{Uid: "user"}}}
+
+	for _, tc := range []struct {
+		name            string
+		resp            *coctovigilv1.AuthenticateAndAuthorizeResponse
+		err             error
+		isAuthenticated bool
+	}{
+		{name: "Authenticated", isAuthenticated: true,
+			resp: &coctovigilv1.AuthenticateAndAuthorizeResponse{IsAuthenticated: true, RequestContext: reqCtx}},
+		{name: "Unauthenticated", resp: &coctovigilv1.AuthenticateAndAuthorizeResponse{}},
+		{name: "LegacyAuthorized", isAuthenticated: true,
+			resp: &coctovigilv1.AuthenticateAndAuthorizeResponse{IsAuthenticated: true, IsAuthorized: true, RequestContext: reqCtx}},
+		{name: "LegacyDenied", isAuthenticated: true,
+			resp: &coctovigilv1.AuthenticateAndAuthorizeResponse{IsAuthenticated: true, RequestContext: reqCtx,
+				AuthorizationDecisionReason: &corev1.AccessLog_Entry_Common_Reason{}}},
+		{name: "Unavailable", err: status.Error(codes.Unavailable, "unavailable")},
+		{name: "Internal", err: status.Error(codes.Internal, "internal")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var sent []*coctovigilv1.AuthenticateAndAuthorizeRequest
+			internal := &tstInternalErrC{authenticate: func(ctx context.Context, in *coctovigilv1.AuthenticateAndAuthorizeRequest) (*coctovigilv1.AuthenticateAndAuthorizeResponse, error) {
+				sent = append(sent, pbutils.Clone(in).(*coctovigilv1.AuthenticateAndAuthorizeRequest))
+				if tc.err != nil {
+					return nil, tc.err
+				}
+				return pbutils.Clone(tc.resp).(*coctovigilv1.AuthenticateAndAuthorizeResponse), nil
+			}}
+			c := &Client{svcUID: "service", remoteC: &tstRemoteC{internalC: internal}}
+			req := &AuthenticateAndAuthorizeRequest{
+				Request: &coctovigilv1.DownstreamRequest{Request: request},
+				Service: svc,
+			}
+
+			isAuthenticated, err := c.Authenticate(t.Context(), req)
+			assert.Equal(t, tc.err, err)
+			assert.Equal(t, tc.isAuthenticated, isAuthenticated)
+
+			_, err = c.AuthenticateAndAuthorize(t.Context(), req)
+			assert.Equal(t, tc.err, err)
+
+			require.Len(t, sent, 2)
+			assert.True(t, sent[0].AuthenticateOnly)
+			assert.False(t, sent[1].AuthenticateOnly)
+			for _, itm := range sent {
+				assert.True(t, itm.OmitRequest)
+				assert.True(t, itm.OmitUnchangedIdentity)
+				assert.Equal(t, "service", itm.ServiceUID)
+				assert.Equal(t, "rv", itm.ServiceResourceVersion)
+				assert.True(t, pbutils.IsEqual(request, itm.Request.Request))
+			}
+		})
+	}
+}
+
 func TestEmbeddedRequestContext(t *testing.T) {
 	ctx := t.Context()
 

@@ -651,6 +651,10 @@ type responseWriter struct {
 	sseResolved sync.Once
 }
 
+func (r *responseWriter) Unwrap() http.ResponseWriter {
+	return r.ResponseWriter
+}
+
 func (r *responseWriter) setFirstByteAt() {
 	if r.firstByteAt.Load() != nil {
 		return

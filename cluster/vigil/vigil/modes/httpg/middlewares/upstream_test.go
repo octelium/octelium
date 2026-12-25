@@ -394,6 +394,7 @@ func TestRequestContextAttemptFields(t *testing.T) {
 	kept := []string{
 		"Service", "CreatedAt", "IsAuthorized", "IsAuthenticated", "ServiceConfig",
 		"DecisionReason", "AuthResponse", "Upstream", "OnResponse", "onResponseRan",
+		"IsPreAuthDenied", "BodyReservation",
 	}
 
 	typ := reflect.TypeFor[RequestContext]()

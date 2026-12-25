@@ -56,6 +56,11 @@ func (m *guard) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	if reqCtx.IsPreAuthDenied {
+		m.next.ServeHTTP(w, req)
+		return
+	}
+
 	if o := m.check(req, reqCtx); o != nil {
 		WriteError(w, o)
 		return

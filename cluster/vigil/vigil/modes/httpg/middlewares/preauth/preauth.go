@@ -36,6 +36,7 @@ import (
 	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/httputils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares"
+	"github.com/octelium/octelium/cluster/vigil/vigil/octovigilc"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/pkg/errors"
 	"go.uber.org/zap"
@@ -43,20 +44,25 @@ import (
 )
 
 type middleware struct {
-	octeliumC octeliumc.ClientInterface
-	next      http.Handler
-	domain    string
+	octeliumC     octeliumc.ClientInterface
+	authenticator authenticator
+	bodyMemory    *middlewares.BodyMemory
+	next          http.Handler
+	domain        string
 
 	v4Prefix *netip.Prefix
 	v6Prefix *netip.Prefix
 }
 
-func New(ctx context.Context, next http.Handler, octeliumC octeliumc.ClientInterface, domain string) (http.Handler, error) {
+func New(ctx context.Context, next http.Handler, octeliumC octeliumc.ClientInterface,
+	octovigilC *octovigilc.Client, domain string) (http.Handler, error) {
 
 	ret := &middleware{
-		next:      next,
-		octeliumC: octeliumC,
-		domain:    domain,
+		next:          next,
+		octeliumC:     octeliumC,
+		authenticator: octovigilC,
+		bodyMemory:    middlewares.NewBodyMemory(),
+		domain:        domain,
 	}
 
 	cc, err := octeliumC.CoreV1Utils().GetClusterConfig(ctx)
@@ -133,6 +139,8 @@ func (m *middleware) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 
 	additional := &additionalInfo{}
 
+	var bodyReader *bodyReader
+
 	cfg := svc.Spec.Config
 
 	isMCP := ucorev1.ToService(svc).IsMCP()
@@ -157,17 +165,25 @@ func (m *middleware) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 				return getMaxBodySize(cfg)
 			}
 		}()
-		body, err := io.ReadAll(io.LimitReader(req.Body, limit+1))
-		if err != nil {
-			w.WriteHeader(http.StatusInternalServerError)
+
+		isJSON := isMCP || isLLM ||
+			cfg.GetHttp().GetBody().GetMode() == corev1.Service_Spec_Config_HTTP_Body_JSON
+
+		bodyReader = m.newBodyReader(w, req, limit, isJSON, isMCP || isLLM, source)
+		reqCtx.BodyReservation = bodyReader.reservation
+		defer reqCtx.BodyReservation.Release()
+
+		body, err := bodyReader.read(ctx)
+		switch {
+		case errors.Is(err, errUnauthenticated):
+			reqCtx.IsPreAuthDenied = true
+		case err != nil:
+			writeBodyError(ctx, w, err)
 			return
+		default:
+			additional.Body = body
+			reqCtx.Body = additional.Body
 		}
-		if int64(len(body)) > limit {
-			w.WriteHeader(http.StatusRequestEntityTooLarge)
-			return
-		}
-		additional.Body = body
-		reqCtx.Body = additional.Body
 
 		if cfg != nil && cfg.GetHttp() != nil && cfg.GetHttp().Body != nil {
 			buffer := cfg.GetHttp().Body
@@ -235,6 +251,10 @@ func (m *middleware) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	vutils.ReplaceInvalidUTF8(downstreamReq)
 
 	reqCtx.DownstreamRequest = downstreamReq
+
+	if bodyReader != nil {
+		bodyReader.setParsed()
+	}
 
 	if middlewares.IsAnonymousMode(req) {
 

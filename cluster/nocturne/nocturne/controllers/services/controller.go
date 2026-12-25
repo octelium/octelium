@@ -311,6 +311,10 @@ func (c *Controller) newPodSpecVigil(svc *corev1.Service) k8scorev1.PodSpec {
 						Value: vutils.GetMyRegionUID(),
 					},
 					{
+						Name:  "GOMEMLIMIT",
+						Value: getGoMemoryLimit(getDefaultLimits()),
+					},
+					{
 						Name: "OCTELIUM_POD_UID",
 						ValueFrom: &k8scorev1.EnvVarSource{
 							FieldRef: &k8scorev1.ObjectFieldSelector{
@@ -654,4 +658,8 @@ func getDefaultLimits() k8scorev1.ResourceList {
 		k8scorev1.ResourceMemory: resource.MustParse("700Mi"),
 		k8scorev1.ResourceCPU:    resource.MustParse("1200m"),
 	}
+}
+
+func getGoMemoryLimit(limits k8scorev1.ResourceList) string {
+	return fmt.Sprintf("%d", limits.Memory().Value()/10*9)
 }

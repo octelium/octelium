@@ -525,6 +525,10 @@ func (s *Server) AuthenticateAndAuthorize(ctx context.Context, req *coctovigilv1
 		ret.RequestContext = s.getReqCtx(downstreamInfo, req.Request.Request, req.Service)
 	}
 
+	if req.AuthenticateOnly {
+		return ret, nil
+	}
+
 	isAuthorized, reason, err := s.isAuthorizedWithMetrics(ctx, ret.RequestContext, req.Additional)
 	if err != nil {
 		return nil, err

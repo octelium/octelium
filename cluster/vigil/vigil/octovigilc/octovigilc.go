@@ -112,11 +112,26 @@ func NewClient(ctx context.Context, opts *Opts) (*Client, error) {
 }
 
 func (c *Client) AuthenticateAndAuthorize(ctx context.Context, req *AuthenticateAndAuthorizeRequest) (*coctovigilv1.AuthenticateAndAuthorizeResponse, error) {
+	return c.doAuthenticateAndAuthorize(ctx, req, false)
+}
+
+func (c *Client) Authenticate(ctx context.Context, req *AuthenticateAndAuthorizeRequest) (bool, error) {
+	resp, err := c.doAuthenticateAndAuthorize(ctx, req, true)
+	if err != nil {
+		return false, err
+	}
+
+	return resp.IsAuthenticated, nil
+}
+
+func (c *Client) doAuthenticateAndAuthorize(ctx context.Context,
+	req *AuthenticateAndAuthorizeRequest, authenticateOnly bool) (*coctovigilv1.AuthenticateAndAuthorizeResponse, error) {
 	if c.isEmbedded {
 		svc := c.vCache.GetService()
 		resp, err := c.embeddedSrv.AuthenticateAndAuthorize(ctx, &coctovigilv1.DoAuthenticateAndAuthorizeRequest{
-			Service: svc,
-			Request: req.Request,
+			Service:          svc,
+			Request:          req.Request,
+			AuthenticateOnly: authenticateOnly,
 		})
 		if err != nil {
 			return nil, err
@@ -147,6 +162,7 @@ func (c *Client) AuthenticateAndAuthorize(ctx context.Context, req *Authenticate
 			ServiceResourceVersion: req.Service.GetMetadata().GetResourceVersion(),
 			OmitUnchangedIdentity:  true,
 			IdentityFingerprint:    cached.getFingerprint(),
+			AuthenticateOnly:       authenticateOnly,
 		})
 		if err != nil {
 			return nil, err

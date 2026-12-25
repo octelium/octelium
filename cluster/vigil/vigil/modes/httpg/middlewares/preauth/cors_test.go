@@ -118,8 +118,9 @@ func serveCORS(t *testing.T, svc *corev1.Service, method, origin string,
 	}
 
 	mdlwr := &middleware{
-		next:   next,
-		domain: "example.com",
+		next:       next,
+		bodyMemory: middlewares.NewBodyMemory(),
+		domain:     "example.com",
 	}
 
 	req := httptest.NewRequest(method,
