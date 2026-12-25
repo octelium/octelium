@@ -199,13 +199,13 @@ func TestItemStore(t *testing.T) {
 		assert.True(t, ok)
 
 		s.forget(uid, rv2)
-		assert.Equal(t, 1, len(s.items))
+		assert.False(t, s.items[uid].isFailed)
 
 		s.forget(vutils.UUIDv4(), rv1)
 		assert.Equal(t, 1, len(s.items))
 
 		s.forget(uid, rv1)
-		assert.Equal(t, 0, len(s.items))
+		assert.True(t, s.items[uid].isFailed)
 
 		prev, ok := s.set(md1, pbutils.MessageToAnyMust(svc1))
 		assert.True(t, ok)
@@ -269,9 +269,9 @@ func TestItemStoreConcurrentVersions(t *testing.T) {
 	assert.Equal(t, latest, stored.Metadata.ResourceVersion)
 	assert.Equal(t, latest, stored.Metadata.Name)
 	s.forget(uid, versions[0])
-	assert.Len(t, s.items, 1)
+	assert.False(t, s.items[uid].isFailed)
 	s.forget(uid, latest)
-	assert.Empty(t, s.items)
+	assert.True(t, s.items[uid].isFailed)
 }
 
 func TestItemStoreConcurrentDelete(t *testing.T) {

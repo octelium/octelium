@@ -191,3 +191,76 @@ func TestKeyedQueueCancel(t *testing.T) {
 	assert.Equal(t, 0, ran)
 	mu.Unlock()
 }
+
+func TestKeyedQueueBarrier(t *testing.T) {
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	q := &keyedQueue{}
+
+	var mu sync.Mutex
+	var res []string
+
+	add := func(val string) func(ctx context.Context) {
+		return func(ctx context.Context) {
+			mu.Lock()
+			res = append(res, val)
+			mu.Unlock()
+		}
+	}
+
+	get := func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return append([]string{}, res...)
+	}
+
+	releaseCh := make(chan struct{})
+	q.enqueue(ctx, "a", func(ctx context.Context) {
+		<-releaseCh
+	})
+	q.enqueue(ctx, "a", add("a"))
+	q.enqueueBarrier(ctx, "a", "name")
+
+	q.enqueueWait(ctx, "b", "name")
+	q.enqueue(ctx, "b", add("b"))
+	q.enqueueBarrier(ctx, "b", "name")
+
+	q.enqueueWait(ctx, "c", "name")
+	q.enqueue(ctx, "c", add("c"))
+	q.enqueueWait(ctx, "a", "name")
+	q.enqueue(ctx, "a", add("a2"))
+
+	q.enqueueWait(ctx, "d", "other")
+	q.enqueue(ctx, "d", add("d"))
+
+	assert.Eventually(t, func() bool {
+		return len(get()) == 1
+	}, 10*time.Second, 10*time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
+	assert.Equal(t, []string{"d"}, get())
+
+	close(releaseCh)
+	assert.Eventually(t, func() bool {
+		return isTstQueueEmpty(q)
+	}, 10*time.Second, 10*time.Millisecond)
+	assert.Equal(t, []string{"d", "a", "b"}, get()[:3])
+	assert.ElementsMatch(t, []string{"c", "a2"}, get()[3:])
+	assert.Empty(t, q.barriers)
+
+	q.enqueue(ctx, "a", func(ctx context.Context) {
+		<-ctx.Done()
+	})
+	q.enqueueBarrier(ctx, "a", "name")
+	q.enqueueWait(ctx, "b", "name")
+	q.enqueue(ctx, "b", add("b2"))
+	time.Sleep(50 * time.Millisecond)
+	assert.False(t, isTstQueueEmpty(q))
+
+	cancel()
+	assert.Eventually(t, func() bool {
+		return isTstQueueEmpty(q)
+	}, 10*time.Second, 10*time.Millisecond)
+	assert.Len(t, get(), 5)
+}

@@ -22,8 +22,9 @@ import (
 )
 
 type keyedQueue struct {
-	mu     sync.Mutex
-	queues map[string][]func(ctx context.Context)
+	mu       sync.Mutex
+	queues   map[string][]func(ctx context.Context)
+	barriers map[string]chan struct{}
 }
 
 func (q *keyedQueue) enqueue(ctx context.Context, key string, fn func(ctx context.Context)) {
@@ -39,6 +40,54 @@ func (q *keyedQueue) enqueue(ctx context.Context, key string, fn func(ctx contex
 	if !isRunning {
 		go q.run(ctx, key)
 	}
+}
+
+func (q *keyedQueue) hasBarrier(name string) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	_, ok := q.barriers[name]
+
+	return ok
+}
+
+func (q *keyedQueue) enqueueBarrier(ctx context.Context, key, name string) {
+	doneCh := make(chan struct{})
+
+	q.mu.Lock()
+	if q.barriers == nil {
+		q.barriers = make(map[string]chan struct{})
+	}
+	q.barriers[name] = doneCh
+	q.mu.Unlock()
+
+	q.enqueue(ctx, key, func(ctx context.Context) {
+		close(doneCh)
+
+		q.mu.Lock()
+		defer q.mu.Unlock()
+
+		if q.barriers[name] == doneCh {
+			delete(q.barriers, name)
+		}
+	})
+}
+
+func (q *keyedQueue) enqueueWait(ctx context.Context, key, name string) {
+	q.mu.Lock()
+	doneCh, ok := q.barriers[name]
+	q.mu.Unlock()
+
+	if !ok {
+		return
+	}
+
+	q.enqueue(ctx, key, func(ctx context.Context) {
+		select {
+		case <-ctx.Done():
+		case <-doneCh:
+		}
+	})
 }
 
 func (q *keyedQueue) next(key string) (func(ctx context.Context), bool) {

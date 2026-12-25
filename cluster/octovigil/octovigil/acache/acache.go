@@ -31,7 +31,10 @@ import (
 var ErrNotFound = errors.New("Resource not found")
 var SessionNotFound = errors.New("Session not found")
 
-const mapTTL = 1 * time.Minute
+const (
+	mapTTL     = 1 * time.Minute
+	fetchedTTL = 1 * time.Minute
+)
 
 type Cache struct {
 	users      keyedStore[*corev1.User]
@@ -46,18 +49,33 @@ type Cache struct {
 
 type keyedStore[T umetav1.ResourceObjectI] struct {
 	sync.RWMutex
-	m map[string]T
+	m       map[string]T
+	fetched *cache.Cache[string, T]
 }
 
 func newKeyedStore[T umetav1.ResourceObjectI]() keyedStore[T] {
-	return keyedStore[T]{m: make(map[string]T)}
+	return keyedStore[T]{
+		m: make(map[string]T),
+		fetched: cache.New(&cache.Opts[string, T]{
+			DefaultTTL: fetchedTTL,
+		}),
+	}
 }
 
 func (s *keyedStore[T]) get(key string) (T, bool) {
 	s.RLock()
 	v, ok := s.m[key]
 	s.RUnlock()
-	return v, ok
+	if ok {
+		return v, true
+	}
+	return s.fetched.Get(key)
+}
+
+func (s *keyedStore[T]) setFetched(keys []string, val T) {
+	for _, k := range keys {
+		s.fetched.Set(k, val)
+	}
 }
 
 func (s *keyedStore[T]) set(keys []string, val T) []T {
@@ -81,21 +99,9 @@ func (s *keyedStore[T]) del(keys []string, val T) []T {
 			ret = append(ret, old)
 			delete(s.m, k)
 		}
+		s.fetched.Delete(k)
 	}
 	s.Unlock()
-	return ret
-}
-
-func (s *keyedStore[T]) list() []T {
-	s.RLock()
-	defer s.RUnlock()
-
-	var ret []T
-	for k, v := range s.m {
-		if k == v.GetMetadata().GetUid() {
-			ret = append(ret, v)
-		}
-	}
 	return ret
 }
 
@@ -129,6 +135,12 @@ func (c *Cache) IsErrNotFound(err error) bool {
 
 func (c *Cache) Close() error {
 	c.maps.Close()
+	c.users.fetched.Close()
+	c.devices.fetched.Close()
+	c.services.fetched.Close()
+	c.groups.fetched.Close()
+	c.policies.fetched.Close()
+	c.namespaces.fetched.Close()
 	return nil
 }
 
@@ -150,10 +162,6 @@ func (c *Cache) DeleteUser(usr *corev1.User) error {
 	return nil
 }
 
-func (c *Cache) ListUsers() []*corev1.User {
-	return c.users.list()
-}
-
 func (c *Cache) SetDevice(device *corev1.Device) error {
 	deleteMaps(c, c.devices.set([]string{device.Metadata.Uid}, device))
 	return nil
@@ -172,12 +180,13 @@ func (c *Cache) DeleteDevice(device *corev1.Device) error {
 	return nil
 }
 
-func (c *Cache) ListDevices() []*corev1.Device {
-	return c.devices.list()
-}
-
 func (c *Cache) SetService(svc *corev1.Service) error {
 	deleteMaps(c, c.services.set([]string{svc.Metadata.Uid}, svc))
+	return nil
+}
+
+func (c *Cache) SetFetchedService(svc *corev1.Service) error {
+	c.services.setFetched([]string{svc.Metadata.Uid}, svc)
 	return nil
 }
 
@@ -192,10 +201,6 @@ func (c *Cache) GetService(identifier string) (*corev1.Service, error) {
 func (c *Cache) DeleteService(svc *corev1.Service) error {
 	deleteMaps(c, c.services.del([]string{svc.Metadata.Uid}, svc))
 	return nil
-}
-
-func (c *Cache) ListServices() []*corev1.Service {
-	return c.services.list()
 }
 
 func (c *Cache) SetGroup(group *corev1.Group) error {
@@ -216,12 +221,13 @@ func (c *Cache) DeleteGroup(group *corev1.Group) error {
 	return nil
 }
 
-func (c *Cache) ListGroups() []*corev1.Group {
-	return c.groups.list()
-}
-
 func (c *Cache) SetPolicy(p *corev1.Policy) error {
 	deleteMaps(c, c.policies.set([]string{p.Metadata.Uid, p.Metadata.Name}, p))
+	return nil
+}
+
+func (c *Cache) SetFetchedPolicy(p *corev1.Policy) error {
+	c.policies.setFetched([]string{p.Metadata.Uid, p.Metadata.Name}, p)
 	return nil
 }
 
@@ -238,12 +244,13 @@ func (c *Cache) DeletePolicy(p *corev1.Policy) error {
 	return nil
 }
 
-func (c *Cache) ListPolicies() []*corev1.Policy {
-	return c.policies.list()
-}
-
 func (c *Cache) SetNamespace(ns *corev1.Namespace) error {
 	deleteMaps(c, c.namespaces.set([]string{ns.Metadata.Uid, ns.Metadata.Name}, ns))
+	return nil
+}
+
+func (c *Cache) SetFetchedNamespace(ns *corev1.Namespace) error {
+	c.namespaces.setFetched([]string{ns.Metadata.Uid, ns.Metadata.Name}, ns)
 	return nil
 }
 
@@ -258,10 +265,6 @@ func (c *Cache) GetNamespace(key string) (*corev1.Namespace, error) {
 func (c *Cache) DeleteNamespace(ns *corev1.Namespace) error {
 	deleteMaps(c, c.namespaces.del([]string{ns.Metadata.Uid, ns.Metadata.Name}, ns))
 	return nil
-}
-
-func (c *Cache) ListNamespaces() []*corev1.Namespace {
-	return c.namespaces.list()
 }
 
 func (c *Cache) SetSession(sess *corev1.Session) error {
@@ -355,19 +358,6 @@ func (s *sessionStore) del(key, uid string) {
 	if cur, ok := s.m[key]; ok && cur.Metadata.Uid == uid {
 		delete(s.m, key)
 	}
-}
-
-func (c *Cache) ListSessions() []*corev1.Session {
-	c.sessions.RLock()
-	defer c.sessions.RUnlock()
-
-	var ret []*corev1.Session
-	for k, v := range c.sessions.m {
-		if k == v.Metadata.Uid {
-			ret = append(ret, v)
-		}
-	}
-	return ret
 }
 
 func (c *Cache) GetUserMap(usr *corev1.User) (map[string]any, error) {

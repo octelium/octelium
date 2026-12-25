@@ -183,7 +183,9 @@ func runSessionController(ctx context.Context,
 		return nil
 	}
 
-	if err := watchers.NewCoreV1(octeliumC).Session(ctx, nil, ctl.OnAdd, ctl.OnUpdate, ctl.OnDelete); err != nil {
+	if err := watchers.NewCoreV1(octeliumC).Session(ctx, &watchers.Opts{
+		SkipMissedDeletes: true,
+	}, ctl.OnAdd, ctl.OnUpdate, ctl.OnDelete); err != nil {
 		return err
 	}
 

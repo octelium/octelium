@@ -32,8 +32,12 @@ const (
 )
 
 type storeItem struct {
+	name            string
 	resourceVersion string
 	item            *anypb.Any
+	snapshotID      uint64
+	isFailed        bool
+	isDeferred      bool
 }
 
 type itemStore struct {
@@ -43,6 +47,8 @@ type itemStore struct {
 	tombstones map[string]time.Time
 
 	lastPrunedAt time.Time
+
+	snapshot storeSnapshot
 }
 
 func (s *itemStore) init() {
@@ -66,19 +72,40 @@ func (s *itemStore) set(md *metav1.Metadata, item *anypb.Any) (*storeItem, bool)
 
 	s.init()
 
-	if _, ok := s.tombstones[uid]; ok {
-		return nil, false
+	if deletedAt, ok := s.tombstones[uid]; ok {
+		if !s.isInSnapshot() || !deletedAt.Before(s.snapshot.startedAt) {
+			return nil, false
+		}
+
+		delete(s.tombstones, uid)
+	}
+
+	itm := &storeItem{
+		name:            md.GetName(),
+		resourceVersion: md.GetResourceVersion(),
+		item:            item,
+		snapshotID:      s.snapshot.id,
 	}
 
 	prev, ok := s.items[uid]
-	if ok && !isNewerResourceVersion(md, prev.resourceVersion) {
+	if !ok {
+		itm.isDeferred = s.isReplacement(itm)
+		s.items[uid] = itm
+		return nil, !itm.isDeferred
+	}
+
+	prev.snapshotID = s.snapshot.id
+
+	if prev.isFailed {
+		s.items[uid] = itm
+		return nil, true
+	}
+
+	if !isNewerResourceVersion(md, prev.resourceVersion) {
 		return nil, false
 	}
 
-	s.items[uid] = &storeItem{
-		resourceVersion: md.GetResourceVersion(),
-		item:            item,
-	}
+	s.items[uid] = itm
 
 	return prev, true
 }
@@ -112,7 +139,7 @@ func (s *itemStore) forget(uid, resourceVersion string) {
 	defer s.mu.Unlock()
 
 	if itm, ok := s.items[uid]; ok && itm.resourceVersion == resourceVersion {
-		delete(s.items, uid)
+		itm.isFailed = true
 	}
 }
 

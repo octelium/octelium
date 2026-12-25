@@ -36,9 +36,12 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/octelium/octelium/apis/cluster/csecretmanv1"
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
@@ -737,12 +740,201 @@ func TestWatchInitialPaging(t *testing.T) {
 	require.Nil(t, err)
 	defer srv.eventHub.unsubscribe(sub)
 	stream := newFakeStream(ctx)
-	require.Nil(t, srv.sendInitialState(ctx, sub, stream, "core", "v1", ucorev1.KindUser))
+	require.Nil(t, srv.sendInitialState(ctx, sub, stream, &rmetav1.WatchOptions{}, "core", "v1", ucorev1.KindUser))
 	var actual []string
 	for _, ev := range stream.getMsgs() {
 		actual = append(actual, getEventItemUID(ev, &corev1.User{}))
 	}
 	assert.Equal(t, uids, actual)
+}
+
+func getInitialStateTypes(stream *fakeStream) []string {
+	var ret []string
+	for _, ev := range stream.getMsgs() {
+		if ev.InitialState != nil {
+			ret = append(ret, ev.InitialState.Type.String())
+			continue
+		}
+		ret = append(ret, getEventType(ev))
+	}
+	return ret
+}
+
+func TestWatchInitialStateMarkers(t *testing.T) {
+	srv := newTestServer(t, nil)
+	ctx := t.Context()
+	require.Nil(t, srv.eventHub.Start(ctx))
+	const api, version = ucorev1.API, ucorev1.Version
+
+	watch := func(req *rmetav1.WatchOptions, kind string) *fakeStream {
+		streamCtx, cancel := context.WithCancel(ctx)
+		t.Cleanup(cancel)
+		stream := newFakeStream(streamCtx)
+		go srv.doHandleStreamRequest(req, stream, api, version, kind)
+		return stream
+	}
+	assertTypes := func(stream *fakeStream, expected ...string) {
+		t.Helper()
+		assert.Eventually(t, func() bool {
+			return len(getInitialStateTypes(stream)) >= len(expected)
+		}, 30*time.Second, 20*time.Millisecond)
+		time.Sleep(200 * time.Millisecond)
+		assert.Equal(t, expected, getInitialStateTypes(stream))
+	}
+	markers := &rmetav1.WatchOptions{InitialStateMarkers: true}
+
+	assertTypes(watch(markers, ucorev1.KindGroup), "TYPE_START")
+
+	for i := range 2 {
+		_, err := srv.doCreate(ctx, newTestUser(fmt.Sprintf("markers-%d", i)), api, version, ucorev1.KindUser)
+		require.Nil(t, err)
+	}
+
+	assertTypes(watch(markers, ucorev1.KindGroup), "TYPE_START", "TYPE_END")
+	assertTypes(watch(&rmetav1.WatchOptions{}, ucorev1.KindUser), eventTypeCreate, eventTypeCreate)
+
+	stream := watch(markers, ucorev1.KindUser)
+	assertTypes(stream, "TYPE_START", eventTypeCreate, eventTypeCreate, "TYPE_END")
+	for _, ev := range stream.getMsgs() {
+		assert.Empty(t, ev.Id)
+		assert.Equal(t, ev.InitialState == nil, ev.Event != nil)
+		assert.Empty(t, ev.GetInitialState().GetSkippedUIDs())
+	}
+
+	skipped := watch(&rmetav1.WatchOptions{InitialStateMarkers: true, SkipInitial: true}, ucorev1.KindUser)
+	last := watch(&rmetav1.WatchOptions{InitialStateMarkers: true, AfterID: watchAfterIDLast}, ucorev1.KindUser)
+	assert.Eventually(t, func() bool {
+		return len(last.getMsgs()) == 1
+	}, 30*time.Second, 20*time.Millisecond)
+	assert.Nil(t, last.getMsgs()[0].InitialState)
+	assertTypes(skipped)
+	after := watch(&rmetav1.WatchOptions{InitialStateMarkers: true, AfterID: last.getMsgs()[0].Id}, ucorev1.KindUser)
+
+	_, err := srv.doCreate(ctx, newTestUser("markers-live"), api, version, ucorev1.KindUser)
+	require.Nil(t, err)
+	assertTypes(stream, "TYPE_START", eventTypeCreate, eventTypeCreate, "TYPE_END", eventTypeCreate)
+	assertTypes(skipped, eventTypeCreate)
+	assertTypes(after, eventTypeCreate)
+	assert.NotEmpty(t, stream.getMsgs()[4].Id)
+}
+
+func TestWatchInitialStateSkipped(t *testing.T) {
+	srv := newTestServer(t, nil)
+	ctx := t.Context()
+	const api, version = ucorev1.API, ucorev1.Version
+
+	snapshot := func(kind string, isMarked bool) ([]string, []string) {
+		t.Helper()
+		sub, err := srv.eventHub.subscribe(ctx, api, version, kind)
+		require.Nil(t, err)
+		defer srv.eventHub.unsubscribe(sub)
+		stream := newFakeStream(ctx)
+		require.Nil(t, srv.sendInitialState(ctx, sub, stream,
+			&rmetav1.WatchOptions{InitialStateMarkers: isMarked}, api, version, kind))
+		var skippedUIDs []string
+		for _, ev := range stream.getMsgs() {
+			skippedUIDs = append(skippedUIDs, ev.GetInitialState().GetSkippedUIDs()...)
+		}
+		return getInitialStateTypes(stream), skippedUIDs
+	}
+
+	var isHidden atomic.Bool
+	var uids []string
+	for i := range watchInitialItemsPerPag + 2 {
+		obj, err := srv.doCreate(ctx, newTestUser(fmt.Sprintf("skipped-%04d", i)), api, version, ucorev1.KindUser)
+		require.Nil(t, err)
+		uids = append(uids, obj.GetMetadata().Uid)
+	}
+	hidden := []string{uids[0], uids[watchInitialItemsPerPag], uids[watchInitialItemsPerPag+1]}
+	srv.opts.PostList = func(_ context.Context, itmList *ObjectList, _, _, _ string) error {
+		if isHidden.Load() {
+			itmList.Items = slices.DeleteFunc(itmList.Items, func(itm umetav1.ResourceObjectI) bool {
+				return slices.Contains(hidden, itm.GetMetadata().Uid)
+			})
+		}
+		return nil
+	}
+
+	types, skippedUIDs := snapshot(ucorev1.KindUser, true)
+	assert.Len(t, types, watchInitialItemsPerPag+4)
+	assert.Empty(t, skippedUIDs)
+
+	isHidden.Store(true)
+	types, skippedUIDs = snapshot(ucorev1.KindUser, true)
+	assert.Equal(t, hidden, skippedUIDs)
+	assert.Len(t, types, watchInitialItemsPerPag+3)
+	assert.Equal(t, []string{"TYPE_SKIP", "TYPE_SKIP", "TYPE_END"}, types[watchInitialItemsPerPag:])
+	types, skippedUIDs = snapshot(ucorev1.KindUser, false)
+	assert.Empty(t, skippedUIDs)
+	assert.Len(t, types, watchInitialItemsPerPag-1)
+
+	backend := newTstSecretMan(t)
+	srv.hasSecretManager = true
+	srv.secretmanC = &testSecretManClient{
+		get: backend.GetSecret, set: backend.SetSecret, delete: backend.DeleteSecret,
+		list: func(ctx context.Context, req *csecretmanv1.ListSecretRequest) (*csecretmanv1.ListSecretResponse, error) {
+			req.SecretRefs = req.SecretRefs[1:]
+			return backend.ListSecret(ctx, req)
+		},
+	}
+	var secretUIDs []string
+	for i := range 2 {
+		secret, err := srv.doCreate(ctx, newTstSecret(fmt.Sprintf("skipped-%d", i)), api, version, ucorev1.KindSecret)
+		require.Nil(t, err)
+		secretUIDs = append(secretUIDs, secret.GetMetadata().Uid)
+	}
+	types, skippedUIDs = snapshot(ucorev1.KindSecret, true)
+	assert.Equal(t, []string{"TYPE_START", eventTypeCreate, "TYPE_SKIP", "TYPE_END"}, types)
+	assert.Equal(t, secretUIDs[:1], skippedUIDs)
+}
+
+func TestWatchInitialStateMarkerErrors(t *testing.T) {
+	srv := newTestServer(t, nil)
+	ctx := t.Context()
+	const api, version, kind = ucorev1.API, ucorev1.Version, ucorev1.KindUser
+	req := &rmetav1.WatchOptions{InitialStateMarkers: true}
+	_, err := srv.doCreate(ctx, newTestUser("marker-errors"), api, version, kind)
+	require.Nil(t, err)
+
+	for _, typ := range []rmetav1.WatchEvent_InitialState_Type{
+		rmetav1.WatchEvent_InitialState_TYPE_START,
+		rmetav1.WatchEvent_InitialState_TYPE_SKIP,
+		rmetav1.WatchEvent_InitialState_TYPE_END,
+	} {
+		sub, err := srv.eventHub.subscribe(ctx, api, version, kind)
+		require.Nil(t, err)
+		srv.opts.PostList = func(_ context.Context, itmList *ObjectList, _, _, _ string) error {
+			itmList.Items = nil
+			return nil
+		}
+		stream := &testWatchStream{fakeStream: newFakeStream(ctx), send: func(msg any) error {
+			if msg.(*rmetav1.WatchEvent).GetInitialState().GetType() == typ {
+				return io.ErrUnexpectedEOF
+			}
+			return nil
+		}}
+		assert.ErrorIs(t, srv.sendInitialState(ctx, sub, stream, req, api, version, kind), io.ErrUnexpectedEOF, typ)
+		srv.eventHub.unsubscribe(sub)
+	}
+
+	hasResources, err := srv.hasResources(ctx)
+	assert.Nil(t, err)
+	assert.True(t, hasResources)
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	_, err = srv.hasResources(canceled)
+	assert.NotNil(t, err)
+
+	_, err = srv.db.ExecContext(ctx, "TRUNCATE octelium_resources")
+	require.Nil(t, err)
+	hasResources, err = srv.hasResources(ctx)
+	assert.Nil(t, err)
+	assert.False(t, hasResources)
+
+	_, err = srv.db.ExecContext(ctx, "ALTER TABLE octelium_resources RENAME TO octelium_resources_renamed")
+	require.Nil(t, err)
+	_, err = srv.hasResources(ctx)
+	assert.Equal(t, codes.Internal, status.Code(err), "%+v", err)
 }
 
 func TestWatchInitialErrors(t *testing.T) {
@@ -754,20 +946,20 @@ func TestWatchInitialErrors(t *testing.T) {
 	require.Nil(t, err)
 	defer srv.eventHub.unsubscribe(sub)
 	stream := &testWatchStream{fakeStream: newFakeStream(ctx), send: func(any) error { return io.ErrUnexpectedEOF }}
-	assert.ErrorIs(t, srv.sendInitialState(ctx, sub, stream, "core", "v1", ucorev1.KindUser), io.ErrUnexpectedEOF)
+	assert.ErrorIs(t, srv.sendInitialState(ctx, sub, stream, &rmetav1.WatchOptions{}, "core", "v1", ucorev1.KindUser), io.ErrUnexpectedEOF)
 	assert.ErrorIs(t, srv.doHandleStreamRequest(&rmetav1.WatchOptions{}, stream, "core", "v1", ucorev1.KindUser), io.ErrUnexpectedEOF)
 
 	canceled, cancel := context.WithCancel(ctx)
 	cancel()
-	assert.Nil(t, srv.sendInitialState(canceled, sub, newFakeStream(canceled), "core", "v1", ucorev1.KindUser))
+	assert.Nil(t, srv.sendInitialState(canceled, sub, newFakeStream(canceled), &rmetav1.WatchOptions{}, "core", "v1", ucorev1.KindUser))
 	sub.cancel()
-	assert.ErrorIs(t, srv.sendInitialState(ctx, sub, newFakeStream(ctx), "core", "v1", ucorev1.KindUser), errWatchSubscriberClosed)
+	assert.ErrorIs(t, srv.sendInitialState(ctx, sub, newFakeStream(ctx), &rmetav1.WatchOptions{}, "core", "v1", ucorev1.KindUser), errWatchSubscriberClosed)
 
 	sub, err = srv.eventHub.subscribe(ctx, "core", "v1", ucorev1.KindUser)
 	require.Nil(t, err)
 	defer srv.eventHub.unsubscribe(sub)
 	srv.opts.PostList = func(context.Context, *ObjectList, string, string, string) error { return io.ErrUnexpectedEOF }
-	assert.ErrorIs(t, srv.sendInitialState(ctx, sub, newFakeStream(ctx), "core", "v1", ucorev1.KindUser), io.ErrUnexpectedEOF)
+	assert.ErrorIs(t, srv.sendInitialState(ctx, sub, newFakeStream(ctx), &rmetav1.WatchOptions{}, "core", "v1", ucorev1.KindUser), io.ErrUnexpectedEOF)
 }
 
 func waitForMsgs(stream *fakeStream, count int, d time.Duration) []*rmetav1.WatchEvent {

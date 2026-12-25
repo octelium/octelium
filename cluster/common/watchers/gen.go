@@ -19,6 +19,7 @@ package watchers
 import (
 	"context"
 	"fmt"
+	"math"
 	"reflect"
 	"sync"
 	"time"
@@ -44,6 +45,8 @@ const (
 	healthyStreamDuration = 30 * time.Second
 )
 
+var errResync = errors.New("The watch stream is closed to resync")
+
 type Watcher struct {
 	api     string
 	version string
@@ -61,11 +64,15 @@ type Watcher struct {
 
 	newObjFn func() (umetav1.ResourceObjectI, error)
 
+	opts Opts
+
 	store itemStore
 	queue keyedQueue
 }
 
 type Opts struct {
+	ResyncInterval    time.Duration
+	SkipMissedDeletes bool
 }
 
 func NewWatcher(api, version, kind string,
@@ -130,6 +137,11 @@ func (w *Watcher) Run(parent context.Context) error {
 				return
 			}
 
+			if errors.Is(err, errResync) {
+				failN = 0
+				continue
+			}
+
 			if time.Since(startedAt) > healthyStreamDuration {
 				failN = 0
 			}
@@ -168,8 +180,8 @@ func getReconnectBackoff(attempt int) time.Duration {
 }
 
 func (w *Watcher) doRun(ctx context.Context) error {
-	streamCtx, cancelFn := context.WithCancel(ctx)
-	defer cancelFn()
+	streamCtx, cancelFn := context.WithCancelCause(ctx)
+	defer cancelFn(nil)
 
 	zap.L().Debug("Starting running resource watcher",
 		zap.String("api", w.api),
@@ -184,11 +196,22 @@ func (w *Watcher) doRun(ctx context.Context) error {
 		return err
 	}
 
+	w.store.discardSnapshot()
+
+	resyncTimer := time.AfterFunc(math.MaxInt64, func() {
+		cancelFn(errResync)
+	})
+	defer resyncTimer.Stop()
+
 	for {
 		watchObj := &rmetav1.WatchEvent{}
 		if err := grpcClientStream.RecvMsg(watchObj); err != nil {
 			if ctx.Err() != nil {
 				return nil
+			}
+
+			if errors.Is(context.Cause(streamCtx), errResync) {
+				return errResync
 			}
 
 			return errors.Errorf("Watch stream for %s/%s terminated: %+v", w.api, w.kind, err)
@@ -201,7 +224,20 @@ func (w *Watcher) doRun(ctx context.Context) error {
 				zap.String("version", w.version),
 				zap.Error(err))
 		}
+
+		switch watchObj.GetInitialState().GetType() {
+		case rmetav1.WatchEvent_InitialState_TYPE_START:
+			resyncTimer.Stop()
+		case rmetav1.WatchEvent_InitialState_TYPE_END:
+			if w.opts.ResyncInterval > 0 {
+				resyncTimer.Reset(getResyncDuration(w.opts.ResyncInterval))
+			}
+		}
 	}
+}
+
+func getResyncDuration(interval time.Duration) time.Duration {
+	return interval + time.Duration(utilrand.GetRandomRangeMath(0, int(interval/2)))
 }
 
 func (w *Watcher) openWatchStream(ctx context.Context) (grpc.ClientStream, error) {
@@ -215,7 +251,9 @@ func (w *Watcher) openWatchStream(ctx context.Context) (grpc.ClientStream, error
 	res := method.Call(
 		[]reflect.Value{
 			reflect.ValueOf(ctx),
-			reflect.ValueOf(&rmetav1.WatchOptions{}),
+			reflect.ValueOf(&rmetav1.WatchOptions{
+				InitialStateMarkers: true,
+			}),
 		},
 	)
 
@@ -253,13 +291,27 @@ func (w *Watcher) getObject(in *anypb.Any) (umetav1.ResourceObjectI, error) {
 }
 
 func (w *Watcher) doProcess(ctx context.Context, watchObj *rmetav1.WatchEvent) error {
+	if state := watchObj.GetInitialState(); state != nil {
+		w.processInitialState(ctx, state)
+		return nil
+	}
+
 	if watchObj == nil || watchObj.Event == nil || watchObj.Event.Type == nil {
 		return nil
 	}
 
+	if watchObj.Id != "" || watchObj.Event.GetCreate() == nil {
+		w.endSnapshot(ctx, false)
+	}
+
 	switch watchObj.Event.Type.(type) {
 	case *rmetav1.WatchEvent_Event_Create_:
-		return w.processCreate(ctx, watchObj.Event.GetCreate().Item)
+		if err := w.processCreate(ctx, watchObj.Event.GetCreate().Item); err != nil {
+			w.endSnapshot(ctx, false)
+			return err
+		}
+
+		return nil
 	case *rmetav1.WatchEvent_Event_Update_:
 		return w.processUpdate(ctx,
 			watchObj.Event.GetUpdate().NewItem, watchObj.Event.GetUpdate().OldItem)
@@ -355,16 +407,28 @@ func (w *Watcher) processDelete(ctx context.Context, item *anypb.Any) error {
 		return nil
 	}
 
+	w.dispatchDelete(ctx, obj, w.queue.hasBarrier(md.GetName()))
+
+	return nil
+}
+
+func (w *Watcher) dispatchDelete(ctx context.Context, obj umetav1.ResourceObjectI, isBarrier bool) {
+	md := obj.GetMetadata()
+
 	w.dispatch(ctx, md, func(ctx context.Context) error {
 		return w.onDelete(ctx, obj)
 	})
 
-	return nil
+	if isBarrier {
+		w.queue.enqueueBarrier(ctx, md.GetUid(), md.GetName())
+	}
 }
 
 func (w *Watcher) dispatch(ctx context.Context, md *metav1.Metadata, fn func(ctx context.Context) error) {
 	uid := md.GetUid()
 	resourceVersion := md.GetResourceVersion()
+
+	w.queue.enqueueWait(ctx, uid, md.GetName())
 
 	w.queue.enqueue(ctx, uid, func(ctx context.Context) {
 		if err := w.runFn(ctx, fn); err != nil && ctx.Err() == nil {

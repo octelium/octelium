@@ -243,7 +243,7 @@ func (s *Server) getPolicyFromName(ctx context.Context, name string) (*corev1.Po
 		return nil, err
 	}
 
-	s.cache.SetPolicy(policy)
+	s.cache.SetFetchedPolicy(policy)
 
 	return policy, nil
 }
@@ -264,7 +264,7 @@ func (s *Server) getNamespaceFromName(ctx context.Context, name string) (*corev1
 		return nil, err
 	}
 
-	s.cache.SetNamespace(ns)
+	s.cache.SetFetchedNamespace(ns)
 
 	return ns, nil
 }

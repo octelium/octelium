@@ -151,8 +151,26 @@ const (
 var errWatchSubscriberClosed = status.Error(codes.Aborted,
 	"The Watch subscriber fell too far behind. Please reconnect")
 
+func sendInitialStateMarker(stream grpc.ServerStream, req *rmetav1.WatchOptions,
+	typ rmetav1.WatchEvent_InitialState_Type, skippedUIDs []string) error {
+	if !req.InitialStateMarkers {
+		return nil
+	}
+
+	return stream.SendMsg(&rmetav1.WatchEvent{
+		InitialState: &rmetav1.WatchEvent_InitialState{
+			Type:        typ,
+			SkippedUIDs: skippedUIDs,
+		},
+	})
+}
+
 func (s *Server) sendInitialState(ctx context.Context,
-	sub *eventSubscriber, stream grpc.ServerStream, api, version, kind string) error {
+	sub *eventSubscriber, stream grpc.ServerStream, req *rmetav1.WatchOptions, api, version, kind string) error {
+
+	if err := sendInitialStateMarker(stream, req, rmetav1.WatchEvent_InitialState_TYPE_START, nil); err != nil {
+		return err
+	}
 
 	var page uint32
 	var afterID int64
@@ -166,7 +184,7 @@ func (s *Server) sendInitialState(ctx context.Context,
 		default:
 		}
 
-		itmList, lastID, hasMore, err := s.doListAfterID(ctx,
+		itmList, skippedUIDs, lastID, hasMore, err := s.doListAfterID(ctx,
 			api, version, kind, afterID, watchInitialItemsPerPag)
 		if err != nil {
 			return rerr.WithoutRetry(err)
@@ -190,8 +208,26 @@ func (s *Server) sendInitialState(ctx context.Context,
 			}
 		}
 
+		if len(skippedUIDs) > 0 {
+			if err := sendInitialStateMarker(stream, req,
+				rmetav1.WatchEvent_InitialState_TYPE_SKIP, skippedUIDs); err != nil {
+				return err
+			}
+		}
+
 		if !hasMore {
-			return nil
+			if lastID == 0 && req.InitialStateMarkers {
+				hasResources, err := s.hasResources(ctx)
+				if err != nil {
+					return rerr.WithoutRetry(err)
+				}
+
+				if !hasResources {
+					return nil
+				}
+			}
+
+			return sendInitialStateMarker(stream, req, rmetav1.WatchEvent_InitialState_TYPE_END, nil)
 		}
 
 		afterID = lastID
@@ -291,7 +327,7 @@ func (s *Server) doHandleStreamRequest(req *rmetav1.WatchOptions, stream grpc.Se
 			return err
 		}
 	case !req.SkipInitial:
-		if err := s.sendInitialState(ctx, sub, stream, api, version, kind); err != nil {
+		if err := s.sendInitialState(ctx, sub, stream, req, api, version, kind); err != nil {
 			return err
 		}
 	}

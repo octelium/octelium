@@ -1003,7 +1003,7 @@ func TestDoListAfterID(t *testing.T) {
 	kind := ucorev1.KindUser
 
 	{
-		itms, lastID, hasMore, err := srv.doListAfterID(ctx, api, version, kind, 0, 3)
+		itms, _, lastID, hasMore, err := srv.doListAfterID(ctx, api, version, kind, 0, 3)
 		assert.Nil(t, err, "%+v", err)
 		assert.Equal(t, 0, len(itms))
 		assert.Equal(t, int64(0), lastID)
@@ -1029,7 +1029,7 @@ func TestDoListAfterID(t *testing.T) {
 	}
 
 	{
-		itms, lastID, hasMore, err := srv.doListAfterID(ctx, api, version, kind, 0, 3)
+		itms, _, lastID, hasMore, err := srv.doListAfterID(ctx, api, version, kind, 0, 3)
 		assert.Nil(t, err, "%+v", err)
 		assert.Equal(t, uids[0:3], getUIDs(itms))
 		assert.True(t, hasMore)
@@ -1038,7 +1038,7 @@ func TestDoListAfterID(t *testing.T) {
 		_, err = srv.doDelete(ctx, &rmetav1.DeleteOptions{Uid: uids[0]}, api, version, kind)
 		assert.Nil(t, err)
 
-		itms, lastID, hasMore, err = srv.doListAfterID(ctx, api, version, kind, lastID, 3)
+		itms, _, lastID, hasMore, err = srv.doListAfterID(ctx, api, version, kind, lastID, 3)
 		assert.Nil(t, err, "%+v", err)
 		assert.Equal(t, uids[3:6], getUIDs(itms))
 		assert.True(t, hasMore)
@@ -1046,12 +1046,12 @@ func TestDoListAfterID(t *testing.T) {
 		_, err = srv.doDelete(ctx, &rmetav1.DeleteOptions{Uid: uids[3]}, api, version, kind)
 		assert.Nil(t, err)
 
-		itms, lastID, hasMore, err = srv.doListAfterID(ctx, api, version, kind, lastID, 3)
+		itms, _, lastID, hasMore, err = srv.doListAfterID(ctx, api, version, kind, lastID, 3)
 		assert.Nil(t, err, "%+v", err)
 		assert.Equal(t, uids[6:7], getUIDs(itms))
 		assert.False(t, hasMore)
 
-		itms, prevLastID, hasMore, err := srv.doListAfterID(ctx, api, version, kind, lastID, 3)
+		itms, _, prevLastID, hasMore, err := srv.doListAfterID(ctx, api, version, kind, lastID, 3)
 		assert.Nil(t, err, "%+v", err)
 		assert.Equal(t, 0, len(itms))
 		assert.Equal(t, lastID, prevLastID)
@@ -1059,19 +1059,19 @@ func TestDoListAfterID(t *testing.T) {
 	}
 
 	{
-		itms, lastID, hasMore, err := srv.doListAfterID(ctx, api, version, kind, 0, 5)
+		itms, _, lastID, hasMore, err := srv.doListAfterID(ctx, api, version, kind, 0, 5)
 		assert.Nil(t, err, "%+v", err)
 		assert.Equal(t, []string{uids[1], uids[2], uids[4], uids[5], uids[6]}, getUIDs(itms))
 		assert.True(t, hasMore)
 
-		itms, _, hasMore, err = srv.doListAfterID(ctx, api, version, kind, lastID, 5)
+		itms, _, _, hasMore, err = srv.doListAfterID(ctx, api, version, kind, lastID, 5)
 		assert.Nil(t, err, "%+v", err)
 		assert.Equal(t, 0, len(itms))
 		assert.False(t, hasMore)
 	}
 
 	{
-		itms, _, hasMore, err := srv.doListAfterID(ctx, api, version, ucorev1.KindGroup, 0, 100)
+		itms, _, _, hasMore, err := srv.doListAfterID(ctx, api, version, ucorev1.KindGroup, 0, 100)
 		assert.Nil(t, err, "%+v", err)
 		assert.Equal(t, 0, len(itms))
 		assert.False(t, hasMore)
@@ -1632,7 +1632,7 @@ func TestResourceStorageErrors(t *testing.T) {
 	assert.Equal(t, codes.Internal, status.Code(err))
 	_, _, err = srv.doList(ctx, &rmetav1.ListOptions{}, "core", "v1", ucorev1.KindUser)
 	assert.Equal(t, codes.Internal, status.Code(err))
-	_, _, _, err = srv.doListAfterID(ctx, "core", "v1", ucorev1.KindUser, 0, 10)
+	_, _, _, _, err = srv.doListAfterID(ctx, "core", "v1", ucorev1.KindUser, 0, 10)
 	assert.Equal(t, codes.Internal, status.Code(err))
 	_, err = srv.doExistsByUID(ctx, uid)
 	assert.NotNil(t, err)
@@ -1652,7 +1652,7 @@ func TestResourceMalformedStorage(t *testing.T) {
 	assert.Equal(t, codes.Internal, status.Code(err))
 	_, _, err = srv.doList(ctx, &rmetav1.ListOptions{}, "core", "v1", ucorev1.KindUser)
 	assert.Equal(t, codes.Internal, status.Code(err))
-	_, _, _, err = srv.doListAfterID(ctx, "core", "v1", ucorev1.KindUser, 0, 10)
+	_, _, _, _, err = srv.doListAfterID(ctx, "core", "v1", ucorev1.KindUser, 0, 10)
 	assert.Equal(t, codes.Internal, status.Code(err))
 
 	srv.opts.NewResourceObject = func(string, string, string) (umetav1.ResourceObjectI, error) {
@@ -1662,7 +1662,7 @@ func TestResourceMalformedStorage(t *testing.T) {
 	assert.EqualError(t, err, "factory failed")
 	_, _, err = srv.doList(ctx, &rmetav1.ListOptions{}, "core", "v1", ucorev1.KindUser)
 	assert.Equal(t, codes.Internal, status.Code(err))
-	_, _, _, err = srv.doListAfterID(ctx, "core", "v1", ucorev1.KindUser, 0, 10)
+	_, _, _, _, err = srv.doListAfterID(ctx, "core", "v1", ucorev1.KindUser, 0, 10)
 	assert.Equal(t, codes.Internal, status.Code(err))
 	_, err = srv.doCreate(ctx, newTestUser("factory-errors"), "core", "v1", ucorev1.KindUser)
 	assert.EqualError(t, err, "factory failed")
@@ -1757,7 +1757,7 @@ func TestResourceHooks(t *testing.T) {
 				srv.opts.PostList = func(context.Context, *ObjectList, string, string, string) error { return hookErr }
 				_, _, err = srv.doList(ctx, &rmetav1.ListOptions{}, "core", "v1", ucorev1.KindUser)
 				assert.ErrorIs(t, err, hookErr)
-				_, _, _, err = srv.doListAfterID(ctx, "core", "v1", ucorev1.KindUser, 0, 10)
+				_, _, _, _, err = srv.doListAfterID(ctx, "core", "v1", ucorev1.KindUser, 0, 10)
 			}
 			assert.ErrorIs(t, err, hookErr)
 			srv.opts = &Opts{NewResourceObject: vutils.NewResourceObject}

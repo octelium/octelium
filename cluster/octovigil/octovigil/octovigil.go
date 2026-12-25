@@ -65,6 +65,8 @@ import (
 	usercontroller "github.com/octelium/octelium/cluster/octovigil/octovigil/controllers/users"
 )
 
+const watchResyncInterval = 10 * time.Minute
+
 type Server struct {
 	octeliumC octeliumc.ClientInterface
 
@@ -847,7 +849,24 @@ func Run(ctx context.Context) error {
 		return err
 	}
 
-	watcher := watchers.NewCoreV1(octeliumC)
+	if err := s.runWatchers(ctx, &watchers.Opts{
+		ResyncInterval: watchResyncInterval,
+	}); err != nil {
+		return err
+	}
+
+	healthcheck.Run(vutils.HealthCheckPortMain)
+	zap.L().Info("Octovigil is now running")
+
+	<-ctx.Done()
+
+	zap.L().Debug("Received TERM signal. Shutting down...")
+
+	return nil
+}
+
+func (s *Server) runWatchers(ctx context.Context, opts *watchers.Opts) error {
+	watcher := watchers.NewCoreV1(s.octeliumC)
 
 	usrCtl := usercontroller.NewController(s.GetCache())
 	groupCtl := groupcontroller.NewController(s.GetCache())
@@ -859,48 +878,35 @@ func Run(ctx context.Context) error {
 	nsCtl := nscontroller.NewController(s.GetCache())
 	ptCtl := ptctl.NewController(s.policyTriggerCtl)
 
-	if err := watcher.User(ctx, nil, usrCtl.OnAdd, usrCtl.OnUpdate, usrCtl.OnDelete); err != nil {
+	if err := watcher.User(ctx, opts, usrCtl.OnAdd, usrCtl.OnUpdate, usrCtl.OnDelete); err != nil {
 		return err
 	}
 
-	if err := watcher.Group(ctx, nil, groupCtl.OnAdd, groupCtl.OnUpdate, groupCtl.OnDelete); err != nil {
+	if err := watcher.Group(ctx, opts, groupCtl.OnAdd, groupCtl.OnUpdate, groupCtl.OnDelete); err != nil {
 		return err
 	}
 
-	if err := watcher.Namespace(ctx, nil, nsCtl.OnAdd, nsCtl.OnUpdate, nsCtl.OnDelete); err != nil {
+	if err := watcher.Namespace(ctx, opts, nsCtl.OnAdd, nsCtl.OnUpdate, nsCtl.OnDelete); err != nil {
 		return err
 	}
 
-	if err := watcher.Device(ctx, nil, deviceCtl.OnAdd, deviceCtl.OnUpdate, deviceCtl.OnDelete); err != nil {
+	if err := watcher.Device(ctx, opts, deviceCtl.OnAdd, deviceCtl.OnUpdate, deviceCtl.OnDelete); err != nil {
 		return err
 	}
 
-	if err := watcher.Session(ctx, nil, sessCtl.OnAdd, sessCtl.OnUpdate, sessCtl.OnDelete); err != nil {
+	if err := watcher.Session(ctx, opts, sessCtl.OnAdd, sessCtl.OnUpdate, sessCtl.OnDelete); err != nil {
 		return err
 	}
 
-	if err := watcher.Service(ctx, nil, svcCtl.OnAdd, svcCtl.OnUpdate, svcCtl.OnDelete); err != nil {
+	if err := watcher.Service(ctx, opts, svcCtl.OnAdd, svcCtl.OnUpdate, svcCtl.OnDelete); err != nil {
 		return err
 	}
 
-	if err := watcher.Policy(ctx, nil, policyCtl.OnAdd, policyCtl.OnUpdate, policyCtl.OnDelete); err != nil {
+	if err := watcher.Policy(ctx, opts, policyCtl.OnAdd, policyCtl.OnUpdate, policyCtl.OnDelete); err != nil {
 		return err
 	}
 
-	if err := watcher.PolicyTrigger(ctx, nil, ptCtl.OnAdd, ptCtl.OnUpdate, ptCtl.OnDelete); err != nil {
-		return err
-	}
-
-	go s.runSweep(ctx)
-
-	healthcheck.Run(vutils.HealthCheckPortMain)
-	zap.L().Info("Octovigil is now running")
-
-	<-ctx.Done()
-
-	zap.L().Debug("Received TERM signal. Shutting down...")
-
-	return nil
+	return watcher.PolicyTrigger(ctx, opts, ptCtl.OnAdd, ptCtl.OnUpdate, ptCtl.OnDelete)
 }
 
 func (s *Server) run(ctx context.Context) error {

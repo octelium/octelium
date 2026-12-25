@@ -275,7 +275,7 @@ func TestDBUnavailable(t *testing.T) {
 	require.Nil(t, err)
 	defer srv.eventHub.unsubscribe(sub)
 	assert.Equal(t, codes.Internal, status.Code(
-		srv.sendInitialState(ctx, sub, newFakeStream(ctx), api, version, kind)))
+		srv.sendInitialState(ctx, sub, newFakeStream(ctx), &rmetav1.WatchOptions{}, api, version, kind)))
 	_, err = srv.getSecretWatchEvent(ctx, newSecretWatchEvent(eventTypeCreate, withoutSecretData(secret)),
 		api, version, ucorev1.KindSecret)
 	assert.Equal(t, codes.Internal, status.Code(err))
@@ -815,7 +815,7 @@ func TestDBMaxConns(t *testing.T) {
 						items, _, err := srv.doList(ctx, &rmetav1.ListOptions{}, api, version, kind)
 						assert.Nil(t, err, "%+v", err)
 						assert.Len(t, items, len(users))
-						items, _, _, err = srv.doListAfterID(ctx, api, version, kind, 0, 500)
+						items, _, _, _, err = srv.doListAfterID(ctx, api, version, kind, 0, 500)
 						assert.Nil(t, err, "%+v", err)
 						assert.Len(t, items, len(users))
 					}
@@ -873,7 +873,7 @@ func TestDBBlockedWrites(t *testing.T) {
 		assert.Nil(t, err, "%+v", err)
 		_, _, err = srv.doList(ctx, &rmetav1.ListOptions{}, api, version, kind)
 		assert.Nil(t, err, "%+v", err)
-		_, _, _, err = srv.doListAfterID(ctx, api, version, kind, 0, 500)
+		_, _, _, _, err = srv.doListAfterID(ctx, api, version, kind, 0, 500)
 		assert.Nil(t, err, "%+v", err)
 	}
 
@@ -946,7 +946,7 @@ func TestDBBlockedSecretManager(t *testing.T) {
 		require.Nil(t, err, "%+v", err)
 		_, _, err = srv.doList(ctx, &rmetav1.ListOptions{}, api, version, ucorev1.KindUser)
 		assert.Nil(t, err, "%+v", err)
-		_, _, _, err = srv.doListAfterID(ctx, api, version, ucorev1.KindUser, 0, 500)
+		_, _, _, _, err = srv.doListAfterID(ctx, api, version, ucorev1.KindUser, 0, 500)
 		assert.Nil(t, err, "%+v", err)
 	}
 
@@ -962,7 +962,7 @@ func TestDBBlockedSecretManager(t *testing.T) {
 			assert.Nil(t, err, "%+v", err)
 		})
 		wg.Go(func() {
-			_, _, _, err := srv.doListAfterID(ctx, api, version, kind, 0, 500)
+			_, _, _, _, err := srv.doListAfterID(ctx, api, version, kind, 0, 500)
 			assert.Nil(t, err, "%+v", err)
 		})
 	}
@@ -1043,7 +1043,7 @@ func TestDBSlotsReleased(t *testing.T) {
 	require.Nil(t, err)
 	_, _, err = srv.doList(ctx, &rmetav1.ListOptions{}, api, version, kind)
 	assert.Equal(t, codes.Internal, status.Code(err))
-	_, _, _, err = srv.doListAfterID(ctx, api, version, kind, 0, 500)
+	_, _, _, _, err = srv.doListAfterID(ctx, api, version, kind, 0, 500)
 	assert.Equal(t, codes.Internal, status.Code(err))
 	requireNoDBSlots(t, srv.dbLimiter)
 

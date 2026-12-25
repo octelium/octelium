@@ -979,6 +979,7 @@ type tstWatchClient struct {
 	mu      sync.Mutex
 	errs    []error
 	calls   int
+	reqs    []*rmetav1.WatchOptions
 	streams chan *tstWatchStream
 }
 
@@ -991,6 +992,7 @@ func newTstWatchClient() *tstWatchClient {
 func (c *tstWatchClient) WatchService(ctx context.Context, req *rmetav1.WatchOptions) (grpc.ClientStream, error) {
 	c.mu.Lock()
 	c.calls++
+	c.reqs = append(c.reqs, req)
 	if len(c.errs) > 0 {
 		err := c.errs[0]
 		c.errs = c.errs[1:]
@@ -1014,6 +1016,13 @@ func (c *tstWatchClient) getCalls() int {
 	defer c.mu.Unlock()
 
 	return c.calls
+}
+
+func (c *tstWatchClient) getRequests() []*rmetav1.WatchOptions {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	return append([]*rmetav1.WatchOptions{}, c.reqs...)
 }
 
 func (c *tstWatchClient) waitForStream(t *testing.T) *tstWatchStream {

@@ -726,7 +726,7 @@ func (s *Server) doList(ctx context.Context,
 }
 
 func (s *Server) doListAfterID(ctx context.Context,
-	api, version, kind string, afterID int64, limit uint) ([]umetav1.ResourceObjectI, int64, bool, error) {
+	api, version, kind string, afterID int64, limit uint) ([]umetav1.ResourceObjectI, []string, int64, bool, error) {
 	var retItems []umetav1.ResourceObjectI
 
 	ds := goqu.From(tableName).Where(
@@ -738,18 +738,18 @@ func (s *Server) doListAfterID(ctx context.Context,
 
 	sqln, sqlargs, err := ds.ToSQL()
 	if err != nil {
-		return nil, 0, false, rerr.InternalWithErr(err)
+		return nil, nil, 0, false, rerr.InternalWithErr(err)
 	}
 
 	release, err := s.dbLimiter.acquire(ctx, dbOpWatch)
 	if err != nil {
-		return nil, 0, false, err
+		return nil, nil, 0, false, err
 	}
 	defer release()
 
 	rows, err := s.db.QueryContext(ctx, sqln, sqlargs...)
 	if err != nil {
-		return nil, 0, false, getDBErr(ctx, err)
+		return nil, nil, 0, false, getDBErr(ctx, err)
 	}
 
 	defer rows.Close()
@@ -761,7 +761,7 @@ func (s *Server) doListAfterID(ctx context.Context,
 		var id int64
 		var data []byte
 		if err := rows.Scan(&id, &data); err != nil {
-			return nil, 0, false, getDBErr(ctx, err)
+			return nil, nil, 0, false, getDBErr(ctx, err)
 		}
 
 		lastID = id
@@ -769,26 +769,31 @@ func (s *Server) doListAfterID(ctx context.Context,
 
 		obj, err := s.opts.NewResourceObject(api, version, kind)
 		if err != nil {
-			return nil, 0, false, rerr.InternalWithErr(err)
+			return nil, nil, 0, false, rerr.InternalWithErr(err)
 		}
 
 		if err := pbutils.UnmarshalJSON(data, obj); err != nil {
 			zap.L().Warn("Could not unmarshalJSON in doListAfterID",
 				zap.Any("data", data), zap.Error(err))
-			return nil, 0, false, rerr.InternalWithErr(err)
+			return nil, nil, 0, false, rerr.InternalWithErr(err)
 		}
 		retItems = append(retItems, obj)
 	}
 
 	if err := rows.Err(); err != nil {
-		return nil, 0, false, getDBErr(ctx, err)
+		return nil, nil, 0, false, getDBErr(ctx, err)
 	}
 
 	release()
 
+	var uids []string
+	for _, itm := range retItems {
+		uids = append(uids, itm.GetMetadata().GetUid())
+	}
+
 	retItems, err = s.handleSecretManagerList(ctx, retItems, api, version, kind)
 	if err != nil {
-		return nil, 0, false, err
+		return nil, nil, 0, false, err
 	}
 
 	objList := &ObjectList{
@@ -797,11 +802,50 @@ func (s *Server) doListAfterID(ctx context.Context,
 
 	if s.opts.PostList != nil {
 		if err := s.opts.PostList(ctx, objList, api, version, kind); err != nil {
-			return nil, 0, false, err
+			return nil, nil, 0, false, err
 		}
 	}
 
-	return objList.Items, lastID, count == limit, nil
+	return objList.Items, getSkippedUIDs(uids, objList.Items), lastID, count == limit, nil
+}
+
+func getSkippedUIDs(uids []string, items []umetav1.ResourceObjectI) []string {
+	itemUIDs := make(map[string]struct{}, len(items))
+	for _, itm := range items {
+		itemUIDs[itm.GetMetadata().GetUid()] = struct{}{}
+	}
+
+	var ret []string
+	for _, uid := range uids {
+		if _, ok := itemUIDs[uid]; !ok {
+			ret = append(ret, uid)
+		}
+	}
+
+	return ret
+}
+
+func (s *Server) hasResources(ctx context.Context) (bool, error) {
+	sqln, sqlargs, err := goqu.From(tableName).Select("id").Limit(1).ToSQL()
+	if err != nil {
+		return false, rerr.InternalWithErr(err)
+	}
+
+	release, err := s.dbLimiter.acquire(ctx, dbOpWatch)
+	if err != nil {
+		return false, err
+	}
+	defer release()
+
+	var id int64
+	if err := s.db.QueryRowContext(ctx, sqln, sqlargs...).Scan(&id); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false, nil
+		}
+		return false, getDBErr(ctx, err)
+	}
+
+	return true, nil
 }
 
 func (s *Server) doDelete(ctx context.Context, req *rmetav1.DeleteOptions, api, version, kind string) (umetav1.ResourceObjectI, error) {

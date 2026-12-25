@@ -234,5 +234,9 @@ func runWatcherCoreV1[T ucorev1.ResourceObjectRefG](
 		return err
 	}
 
+	if opts != nil {
+		watcher.opts = *opts
+	}
+
 	return watcher.Run(ctx)
 }

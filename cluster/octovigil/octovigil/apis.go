@@ -75,7 +75,7 @@ func (s *internalService) AuthenticateAndAuthorize(
 		if err != nil {
 			return nil, err
 		}
-		s.s.cache.SetService(svc)
+		s.s.cache.SetFetchedService(svc)
 	}
 
 	resp, err := s.s.AuthenticateAndAuthorize(ctx, &coctovigilv1.DoAuthenticateAndAuthorizeRequest{
@@ -250,7 +250,7 @@ func (s *internalService) Authorize(
 		if err != nil {
 			return nil, err
 		}
-		s.s.cache.SetService(svc)
+		s.s.cache.SetFetchedService(svc)
 	}
 
 	di, err := s.s.getDownstreamInfo(ctx, req.SessionUID)

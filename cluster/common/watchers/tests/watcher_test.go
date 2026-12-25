@@ -19,6 +19,7 @@ package tests
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -358,6 +359,104 @@ func TestWatcherResyncAfterLostEvents(t *testing.T) {
 			assert.Equal(t, 0, len(updates[itm.Metadata.Uid]), itm.Metadata.Name)
 		}
 	}
+}
+
+func TestWatcherMissedDeletes(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	t.Setenv("OCTELIUM_REDIS_DATABASE", fmt.Sprintf("%d", utilrand.GetRandomRangeMath(1, 15)))
+
+	tst, err := tests.Initialize(nil)
+	require.Nil(t, err)
+	t.Cleanup(func() {
+		tst.Destroy()
+	})
+	coreC := tst.C.OcteliumC.CoreC()
+
+	var mu sync.Mutex
+	var events []string
+	add := func(typ string, itm *corev1.Service) error {
+		mu.Lock()
+		events = append(events, fmt.Sprintf("%s:%s", typ, itm.Metadata.Uid))
+		mu.Unlock()
+		return nil
+	}
+	getEvents := func(uids ...string) []string {
+		mu.Lock()
+		defer mu.Unlock()
+		var ret []string
+		for _, ev := range events {
+			for _, uid := range uids {
+				if strings.HasSuffix(ev, uid) {
+					ret = append(ret, ev)
+				}
+			}
+		}
+		return ret
+	}
+
+	err = watchers.NewCoreV1(tst.C.OcteliumC).Service(ctx, nil,
+		func(ctx context.Context, item *corev1.Service) error {
+			return add("create", item)
+		},
+		func(ctx context.Context, new, old *corev1.Service) error {
+			return add("update", new)
+		},
+		func(ctx context.Context, item *corev1.Service) error {
+			return add("delete", item)
+		})
+	require.Nil(t, err)
+
+	var svcs []*corev1.Service
+	for range 3 {
+		svc, err := coreC.CreateService(ctx, &corev1.Service{
+			Metadata: &metav1.Metadata{
+				Name: utilrand.GetRandomStringCanonical(6),
+			},
+			Spec:   &corev1.Service_Spec{},
+			Status: &corev1.Service_Status{},
+		})
+		require.Nil(t, err)
+		svcs = append(svcs, svc)
+	}
+	uids := []string{svcs[0].Metadata.Uid, svcs[1].Metadata.Uid, svcs[2].Metadata.Uid}
+
+	waitFor := func(count int, uids ...string) {
+		t.Helper()
+		require.Eventually(t, func() bool {
+			return len(getEvents(uids...)) == count
+		}, 60*time.Second, 50*time.Millisecond)
+	}
+	waitFor(3, uids...)
+
+	db, err := postgresutils.NewDB()
+	require.Nil(t, err)
+	defer db.Close()
+
+	_, err = db.ExecContext(ctx, `DELETE FROM octelium_resources WHERE uid = $1`, uids[0])
+	require.Nil(t, err)
+
+	newUID := vutils.UUIDv4()
+	_, err = db.ExecContext(ctx, `UPDATE octelium_resources SET uid = $1, resource =
+		jsonb_set(jsonb_set(resource,
+		'{metadata,uid}', to_jsonb($1::text)),
+		'{metadata,resourceVersion}', to_jsonb($2::text))
+		WHERE uid = $3`, newUID, vutils.UUIDv7(), uids[1])
+	require.Nil(t, err, "%+v", err)
+
+	assert.Nil(t, redisutils.NewClient().Del(ctx, "octelium:rsc:stream:core:v1:Service").Err())
+
+	waitFor(6, append(uids, newUID)...)
+	time.Sleep(1 * time.Second)
+
+	assert.Equal(t, []string{"create:" + uids[0], "delete:" + uids[0]}, getEvents(uids[0]))
+	assert.Equal(t, []string{"create:" + uids[1], "delete:" + uids[1], "create:" + newUID}, getEvents(uids[1], newUID))
+	assert.Equal(t, []string{"create:" + uids[2]}, getEvents(uids[2]))
+
+	_, err = coreC.DeleteService(ctx, &rmetav1.DeleteOptions{Uid: newUID})
+	require.Nil(t, err)
+	waitFor(2, newUID)
 }
 
 func TestWatcherSecretData(t *testing.T) {
