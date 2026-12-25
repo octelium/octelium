@@ -97,6 +97,7 @@ func Run(ctx context.Context) error {
 	nodeInformerFactory.Start(stopCh)
 
 	go podCtl.Run(ctx, 2)
+	go svcCtl.Run(ctx, 8)
 
 	if err := runUserAndDeviceControllers(ctx, octeliumC,
 		usrcontroller.NewController(octeliumC), devcontroller.NewController(octeliumC)); err != nil {

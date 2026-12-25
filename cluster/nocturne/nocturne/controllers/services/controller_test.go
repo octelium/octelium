@@ -53,44 +53,35 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 )
 
-func TestServiceLock(t *testing.T) {
-	c := &Controller{serviceLocks: make(map[string]*serviceLock)}
-	svc1 := &corev1.Service{Metadata: &metav1.Metadata{Uid: "svc-1"}}
-	svc2 := &corev1.Service{Metadata: &metav1.Metadata{Uid: "svc-2"}}
-
-	unlock := c.lockService(svc1)
-
-	acquiredSame := make(chan func(), 1)
-	go func() {
-		acquiredSame <- c.lockService(svc1)
-	}()
-
-	select {
-	case sameUnlock := <-acquiredSame:
-		sameUnlock()
-		assert.Fail(t, "the same Service lock was acquired concurrently")
-	case <-time.After(50 * time.Millisecond):
+func doTstQueue(ctx context.Context, c *Controller) error {
+	var ret error
+	for c.queue.Len() > 0 {
+		svcName, _ := c.queue.Get()
+		ret = errors.Join(ret, c.reconcile(ctx, svcName))
+		c.queue.Done(svcName)
 	}
+	return ret
+}
 
-	acquiredOther := make(chan func(), 1)
-	go func() {
-		acquiredOther <- c.lockService(svc2)
-	}()
-
-	select {
-	case otherUnlock := <-acquiredOther:
-		otherUnlock()
-	case <-time.After(time.Second):
-		assert.Fail(t, "a different Service lock was blocked")
+func doTstAdd(ctx context.Context, c *Controller, svc *corev1.Service) error {
+	if err := c.OnAdd(ctx, svc); err != nil {
+		return err
 	}
+	return doTstQueue(ctx, c)
+}
 
-	unlock()
-	select {
-	case sameUnlock := <-acquiredSame:
-		sameUnlock()
-	case <-time.After(time.Second):
-		assert.Fail(t, "the same Service lock was not released")
+func doTstUpdate(ctx context.Context, c *Controller, new, old *corev1.Service) error {
+	if err := c.OnUpdate(ctx, new, old); err != nil {
+		return err
 	}
+	return doTstQueue(ctx, c)
+}
+
+func doTstDelete(ctx context.Context, c *Controller, svc *corev1.Service) error {
+	if err := c.OnDelete(ctx, svc); err != nil {
+		return err
+	}
+	return doTstQueue(ctx, c)
 }
 
 func TestController(t *testing.T) {
@@ -120,10 +111,10 @@ func TestController(t *testing.T) {
 	svcV, err := fakeC.OcteliumC.CoreC().GetService(ctx, &rmetav1.GetOptions{Uid: svc.Metadata.Uid})
 	assert.Nil(t, err)
 
-	err = c.OnAdd(ctx, svcV)
+	err = doTstAdd(ctx, c, svcV)
 	assert.Nil(t, err)
 
-	err = c.OnAdd(ctx, svcV)
+	err = doTstAdd(ctx, c, svcV)
 	assert.Nil(t, err)
 
 	rdpReq := tests.GenService(netw.Metadata.Name)
@@ -138,7 +129,9 @@ func TestController(t *testing.T) {
 	assert.Equal(t, 1, len(rdpPodSpec.Containers))
 	assert.Equal(t, "vigil", rdpPodSpec.Containers[0].Name)
 
-	err = c.OnDelete(ctx, svcV)
+	_, err = fakeC.OcteliumC.CoreC().DeleteService(ctx, &rmetav1.DeleteOptions{Uid: svcV.Metadata.Uid})
+	assert.Nil(t, err)
+	err = doTstDelete(ctx, c, svcV)
 	assert.Nil(t, err)
 }
 
@@ -193,17 +186,21 @@ func TestServiceReconciliation(t *testing.T) {
 	t.Setenv("OCTELIUM_REGION_NAME", "default")
 	svc := newTstService()
 	k8sC := fakek8s.NewSimpleClientset()
+	var isDeleted bool
 	coreC := &fakeCoreC{
 		getService: func(ctx context.Context, in *rmetav1.GetOptions) (*corev1.Service, error) {
-			assert.Equal(t, svc.Metadata.Uid, in.Uid)
+			assert.Equal(t, svc.Metadata.Name, in.Name)
+			if isDeleted {
+				return nil, status.Error(codes.NotFound, "not found")
+			}
 			return proto.Clone(svc).(*corev1.Service), nil
 		},
 	}
 	c := NewController(&fakeOcteliumC{coreC: coreC}, k8sC)
 	hostname := k8sutils.GetSvcHostname(svc)
 
-	assert.Nil(t, c.OnAdd(ctx, svc))
-	assert.Nil(t, c.OnAdd(ctx, svc))
+	assert.Nil(t, doTstAdd(ctx, c, svc))
+	assert.Nil(t, doTstAdd(ctx, c, svc))
 	cm, err := k8sC.CoreV1().ConfigMaps(ns).Get(ctx, hostname, k8smetav1.GetOptions{})
 	assert.Nil(t, err)
 	assert.Equal(t, map[string]string{"uid": svc.Metadata.Uid}, cm.Data)
@@ -219,7 +216,7 @@ func TestServiceReconciliation(t *testing.T) {
 	_, err = k8sC.CoreV1().Services(ns).Update(ctx, svcK8s, k8smetav1.UpdateOptions{})
 	assert.Nil(t, err)
 
-	assert.Nil(t, c.OnUpdate(ctx, oldSvc, oldSvc))
+	assert.Nil(t, doTstUpdate(ctx, c, oldSvc, oldSvc))
 	dep, err := k8sC.AppsV1().Deployments(ns).Get(ctx, hostname, k8smetav1.GetOptions{})
 	assert.Nil(t, err)
 	assert.Equal(t, int32(3), *dep.Spec.Replicas)
@@ -238,10 +235,11 @@ func TestServiceReconciliation(t *testing.T) {
 	assert.Equal(t, int32(5353), svcK8s.Spec.Ports[0].TargetPort.IntVal)
 	assert.Equal(t, dep.Spec.Selector.MatchLabels, svcK8s.Spec.Selector)
 	assert.Equal(t, dep.OwnerReferences, svcK8s.OwnerReferences)
-	assert.Empty(t, c.serviceLocks)
 
-	assert.Nil(t, c.OnDelete(ctx, svc))
-	assert.Nil(t, c.OnDelete(ctx, svc))
+	isDeleted = true
+	assert.Nil(t, doTstDelete(ctx, c, svc))
+	assert.Nil(t, doTstDelete(ctx, c, svc))
+	assert.Empty(t, c.deletedServices)
 	_, err = k8sC.CoreV1().ConfigMaps(ns).Get(ctx, hostname, k8smetav1.GetOptions{})
 	assert.True(t, k8serr.IsNotFound(err))
 }
@@ -271,21 +269,20 @@ func TestServiceRegions(t *testing.T) {
 				},
 			}
 			c := NewController(&fakeOcteliumC{coreC: coreC}, k8sC)
-			assert.Nil(t, c.OnAdd(ctx, tc.old))
+			assert.Nil(t, doTstAdd(ctx, c, tc.old))
 			current = tc.new
-			assert.Nil(t, c.OnUpdate(ctx, tc.new, tc.old))
+			assert.Nil(t, doTstUpdate(ctx, c, tc.new, tc.old))
 			cms, err := k8sC.CoreV1().ConfigMaps(ns).List(ctx, k8smetav1.ListOptions{})
 			assert.Nil(t, err)
 			if tc.new.Spec.Region == "other" {
 				assert.Empty(t, cms.Items)
-				assert.Nil(t, c.OnUpdate(ctx, tc.new, tc.old))
+				assert.Nil(t, doTstUpdate(ctx, c, tc.new, tc.old))
 				k8sC.ClearActions()
-				assert.Nil(t, c.OnDelete(ctx, tc.new))
+				assert.Nil(t, doTstDelete(ctx, c, tc.new))
 				assert.Empty(t, k8sC.Actions())
 			} else {
 				assert.Len(t, cms.Items, 1)
 			}
-			assert.Empty(t, c.serviceLocks)
 		})
 	}
 }
@@ -305,8 +302,8 @@ func TestServiceReconciliationErrors(t *testing.T) {
 		k8sC := fakek8s.NewSimpleClientset()
 		c := NewController(&fakeOcteliumC{coreC: coreC}, k8sC)
 		for _, fn := range []func() error{
-			func() error { return c.OnAdd(ctx, svc) },
-			func() error { return c.OnUpdate(ctx, svc, svc) },
+			func() error { return doTstAdd(ctx, c, svc) },
+			func() error { return doTstUpdate(ctx, c, svc, svc) },
 		} {
 			if status.Code(errGet) == codes.NotFound {
 				assert.Nil(t, fn())
@@ -315,7 +312,6 @@ func TestServiceReconciliationErrors(t *testing.T) {
 			}
 		}
 		assert.Empty(t, k8sC.Actions())
-		assert.Empty(t, c.serviceLocks)
 	}
 
 	for _, rsc := range []string{"configmaps", "deployments", "services"} {
@@ -331,11 +327,10 @@ func TestServiceReconciliationErrors(t *testing.T) {
 				},
 			}
 			c := NewController(&fakeOcteliumC{coreC: coreC}, k8sC)
-			assert.ErrorIs(t, c.OnAdd(ctx, svc), errTst)
-			assert.ErrorIs(t, c.OnUpdate(ctx, svc, svc), errTst)
+			assert.ErrorIs(t, doTstAdd(ctx, c, svc), errTst)
+			assert.ErrorIs(t, doTstUpdate(ctx, c, svc, svc), errTst)
 			fail = false
-			assert.Nil(t, c.OnAdd(ctx, svc))
-			assert.Empty(t, c.serviceLocks)
+			assert.Nil(t, doTstAdd(ctx, c, svc))
 		})
 	}
 
@@ -352,40 +347,8 @@ func TestServiceReconciliationErrors(t *testing.T) {
 			},
 		}
 		c := NewController(&fakeOcteliumC{coreC: coreC}, k8sC)
-		assert.ErrorIs(t, c.OnUpdate(ctx, remote, svc), errTst)
+		assert.ErrorIs(t, doTstUpdate(ctx, c, remote, svc), errTst)
 	}
-}
-
-func TestServiceLockContention(t *testing.T) {
-	c := NewController(nil, nil)
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-	active := make(map[string]int)
-
-	for i := range 100 {
-		wg.Go(func() {
-			svc := newTstService()
-			if i%2 == 0 {
-				svc.Metadata.Uid = ""
-			}
-			unlock := c.lockService(svc)
-			defer unlock()
-			key := svc.Metadata.Uid
-			if key == "" {
-				key = svc.Metadata.Name
-			}
-			mu.Lock()
-			active[key]++
-			assert.Equal(t, 1, active[key])
-			mu.Unlock()
-			time.Sleep(time.Millisecond)
-			mu.Lock()
-			active[key]--
-			mu.Unlock()
-		})
-	}
-	wg.Wait()
-	assert.Empty(t, c.serviceLocks)
 }
 
 func TestVigilPodSpec(t *testing.T) {
@@ -592,7 +555,7 @@ func TestPodAnnotations(t *testing.T) {
 
 func TestConcurrentServiceReconciliation(t *testing.T) {
 	t.Setenv("OCTELIUM_REGION_NAME", "default")
-	ctx := context.Background()
+	ctx := t.Context()
 	svc := newTstService()
 	svc.Spec.Deployment = &corev1.Service_Spec_Deployment{Replicas: 3}
 	svc.Status.Port = 8080
@@ -606,6 +569,7 @@ func TestConcurrentServiceReconciliation(t *testing.T) {
 	}
 	k8sC := fakek8s.NewSimpleClientset()
 	c := NewController(&fakeOcteliumC{coreC: coreC}, k8sC)
+	go c.Run(ctx, 8)
 	var wg sync.WaitGroup
 	for i := range 64 {
 		wg.Go(func() {
@@ -617,6 +581,11 @@ func TestConcurrentServiceReconciliation(t *testing.T) {
 		})
 	}
 	wg.Wait()
+	assert.Eventually(t, func() bool {
+		_, err := k8sC.CoreV1().Services(ns).Get(ctx, k8sutils.GetSvcHostname(svc), k8smetav1.GetOptions{})
+		return err == nil && c.queue.Len() == 0
+	}, 10*time.Second, 10*time.Millisecond)
+	c.queue.ShutDownWithDrain()
 	deps, err := k8sC.AppsV1().Deployments(ns).List(ctx, k8smetav1.ListOptions{})
 	assert.Nil(t, err)
 	assert.Len(t, deps.Items, 1)
@@ -628,7 +597,6 @@ func TestConcurrentServiceReconciliation(t *testing.T) {
 	cms, err := k8sC.CoreV1().ConfigMaps(ns).List(ctx, k8smetav1.ListOptions{})
 	assert.Nil(t, err)
 	assert.Len(t, cms.Items, 1)
-	assert.Empty(t, c.serviceLocks)
 }
 
 func TestServiceDeleteErrors(t *testing.T) {
@@ -667,6 +635,11 @@ func TestServiceDeleteErrors(t *testing.T) {
 			fail := true
 			var lists int
 			coreC := &fakeSessionCoreC{
+				ResourceServiceClient: &fakeCoreC{
+					getService: func(ctx context.Context, in *rmetav1.GetOptions) (*corev1.Service, error) {
+						return nil, status.Error(codes.NotFound, "not found")
+					},
+				},
 				listSession: func(in *rmetav1.ListOptions) (*corev1.SessionList, error) {
 					lists++
 					if fail && tc.sessionError == "list" {
@@ -706,7 +679,7 @@ func TestServiceDeleteErrors(t *testing.T) {
 				return false, nil, nil
 			})
 
-			err := c.OnDelete(ctx, svc)
+			err := doTstDelete(ctx, c, svc)
 			if tc.configMapErr == nil && tc.sessionError == "" {
 				assert.Nil(t, err)
 			}
@@ -724,11 +697,10 @@ func TestServiceDeleteErrors(t *testing.T) {
 			} else {
 				assert.True(t, k8serr.IsNotFound(err), "%+v", err)
 			}
-			assert.Empty(t, c.serviceLocks)
 
 			fail = false
-			assert.Nil(t, c.OnDelete(ctx, svc))
-			assert.Nil(t, c.OnDelete(ctx, svc))
+			assert.Nil(t, doTstDelete(ctx, c, svc))
+			assert.Nil(t, doTstDelete(ctx, c, svc))
 			assert.Equal(t, 3, lists)
 			assert.False(t, sessionHasUpstreamForSvc(sess, svc))
 			if assert.Len(t, sess.Status.Connection.Upstreams, 1) {
@@ -739,7 +711,6 @@ func TestServiceDeleteErrors(t *testing.T) {
 			ret, err := k8sC.CoreV1().ConfigMaps(ns).Get(ctx, unrelated.Name, k8smetav1.GetOptions{})
 			assert.Nil(t, err)
 			assert.Equal(t, unrelated, ret)
-			assert.Empty(t, c.serviceLocks)
 		})
 	}
 }
@@ -776,7 +747,7 @@ func TestServiceDeleteWatcherRetry(t *testing.T) {
 			defer realC.DeleteSession(ctx, &rmetav1.DeleteOptions{Uid: sess.Metadata.Uid})
 			k8sC := fakek8s.NewSimpleClientset()
 			c := NewController(tst.C.OcteliumC, k8sC)
-			if !assert.Nil(t, c.OnAdd(ctx, svc)) {
+			if !assert.Nil(t, doTstAdd(ctx, c, svc)) {
 				return
 			}
 			current, err := realC.GetSession(ctx, &rmetav1.GetOptions{Uid: sess.Metadata.Uid})
@@ -797,7 +768,7 @@ func TestServiceDeleteWatcherRetry(t *testing.T) {
 				return false, nil, nil
 			})
 			ready := make(chan struct{}, 1)
-			done := make(chan struct{}, 1)
+			go c.Run(ctx, 2)
 			watcher, err := watchers.NewWatcher("core", "v1", "Service",
 				func(ctx context.Context, item umetav1.ResourceObjectI) error {
 					if item.GetMetadata().Uid == svc.Metadata.Uid {
@@ -812,11 +783,7 @@ func TestServiceDeleteWatcherRetry(t *testing.T) {
 					if item.GetMetadata().Uid != svc.Metadata.Uid {
 						return nil
 					}
-					if err := c.OnDelete(ctx, item.(*corev1.Service)); err != nil {
-						return err
-					}
-					done <- struct{}{}
-					return nil
+					return c.OnDelete(ctx, item.(*corev1.Service))
 				}, realC,
 				func() (umetav1.ResourceObjectI, error) { return &corev1.Service{}, nil })
 			if !assert.Nil(t, err, "%+v", err) {
@@ -833,10 +800,9 @@ func TestServiceDeleteWatcherRetry(t *testing.T) {
 
 			_, err = realC.DeleteService(ctx, &rmetav1.DeleteOptions{Uid: svc.Metadata.Uid})
 			assert.Nil(t, err, "%+v", err)
-			select {
-			case <-done:
-			case <-ctx.Done():
-				assert.Fail(t, "the watcher did not retry the failed Service deletion", "%+v", ctx.Err())
+			if !assert.Eventually(t, func() bool {
+				return len(c.getDeletedServices(svc.Metadata.Name)) == 0 && attempts.Load() > 1
+			}, 10*time.Second, 10*time.Millisecond, "the controller did not retry the failed Service deletion") {
 				return
 			}
 			assert.Equal(t, int32(2), attempts.Load())
@@ -862,21 +828,21 @@ func TestServiceReplicaOwnership(t *testing.T) {
 				return proto.Clone(svc).(*corev1.Service), nil
 			}}
 			controller := NewController(&fakeOcteliumC{coreC: core}, client)
-			require.NoError(t, controller.OnAdd(t.Context(), svc))
+			require.NoError(t, doTstAdd(t.Context(), controller, svc))
 			deployment, err := client.AppsV1().Deployments(ns).Get(t.Context(), k8sutils.GetSvcHostname(svc), k8smetav1.GetOptions{})
 			require.NoError(t, err)
 			deployment.Spec.Replicas = new(replicas)
 			_, err = client.AppsV1().Deployments(ns).Update(t.Context(), deployment, k8smetav1.UpdateOptions{})
 			require.NoError(t, err)
 			for range 2 {
-				require.NoError(t, controller.OnUpdate(t.Context(), svc, svc))
+				require.NoError(t, doTstUpdate(t.Context(), controller, svc, svc))
 				current, err := client.AppsV1().Deployments(ns).Get(t.Context(), deployment.Name, k8smetav1.GetOptions{})
 				require.NoError(t, err)
 				assert.Equal(t, new(replicas), current.Spec.Replicas)
 			}
 			for _, count := range []uint32{4, 1} {
 				svc.Spec.Deployment = &corev1.Service_Spec_Deployment{Replicas: count}
-				require.NoError(t, controller.OnUpdate(t.Context(), svc, svc))
+				require.NoError(t, doTstUpdate(t.Context(), controller, svc, svc))
 				current, err := client.AppsV1().Deployments(ns).Get(t.Context(), deployment.Name, k8smetav1.GetOptions{})
 				require.NoError(t, err)
 				assert.Equal(t, new(int32(count)), current.Spec.Replicas)

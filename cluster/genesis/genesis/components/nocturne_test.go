@@ -18,6 +18,7 @@ package components
 
 import (
 	"slices"
+	"strconv"
 	"testing"
 
 	"github.com/octelium/octelium/apis/main/corev1"
@@ -95,6 +96,15 @@ func TestNocturneRuntimeRBAC(t *testing.T) {
 
 	assert.Equal(t, "octelium-nocturne-runtime",
 		getNocturneDeployment(newTstNocturneOpts(fake.NewClientset())).Spec.Template.Spec.ServiceAccountName)
+}
+
+func TestNocturneMemoryLimit(t *testing.T) {
+	container := getNocturneDeployment(newTstNocturneOpts(fake.NewClientset())).Spec.Template.Spec.Containers[0]
+	idx := slices.IndexFunc(container.Env, func(env k8scorev1.EnvVar) bool { return env.Name == "GOMEMLIMIT" })
+	require.GreaterOrEqual(t, idx, 0)
+	limit, err := strconv.ParseInt(container.Env[idx].Value, 10, 64)
+	require.NoError(t, err)
+	assert.Equal(t, container.Resources.Limits.Memory().Value()/10*9, limit)
 }
 
 func TestCreateNocturne(t *testing.T) {

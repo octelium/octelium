@@ -108,7 +108,7 @@ func TestSetK8sUpstream(t *testing.T) {
 	svcV, err := fakeC.OcteliumC.CoreC().GetService(ctx, &rmetav1.GetOptions{Uid: svc.Metadata.Uid})
 	assert.Nil(t, err)
 
-	err = c.OnAdd(ctx, svcV)
+	err = doTstAdd(ctx, c, svcV)
 	assert.Nil(t, err)
 
 	dep, err := fakeC.K8sC.AppsV1().Deployments(ns).Get(ctx, k8sutils.GetSvcK8sUpstreamHostname(svcV, "default"), k8smetav1.GetOptions{})
@@ -119,7 +119,9 @@ func TestSetK8sUpstream(t *testing.T) {
 
 	assert.Equal(t, svc.Spec.Config.Upstream.GetContainer().Env[0].Name, dep.Spec.Template.Spec.Containers[0].Env[0].Name)
 	assert.Equal(t, svc.Spec.Config.Upstream.GetContainer().Env[0].GetValue(), dep.Spec.Template.Spec.Containers[0].Env[0].Value)
-	err = c.OnDelete(ctx, svcV)
+	_, err = fakeC.OcteliumC.CoreC().DeleteService(ctx, &rmetav1.DeleteOptions{Uid: svcV.Metadata.Uid})
+	assert.Nil(t, err)
+	err = doTstDelete(ctx, c, svcV)
 	assert.Nil(t, err)
 }
 
@@ -190,7 +192,7 @@ func TestSetK8sUpstreamEnvFromSecret(t *testing.T) {
 	svcV, err := fakeC.OcteliumC.CoreC().GetService(ctx, &rmetav1.GetOptions{Uid: svc.Metadata.Uid})
 	assert.Nil(t, err)
 
-	err = c.OnAdd(ctx, svcV)
+	err = doTstAdd(ctx, c, svcV)
 	assert.Nil(t, err)
 
 	dep, err := fakeC.K8sC.AppsV1().Deployments(ns).Get(ctx, k8sutils.GetSvcK8sUpstreamHostname(svcV, "default"), k8smetav1.GetOptions{})
@@ -215,7 +217,7 @@ func TestSetK8sUpstreamEnvFromSecret(t *testing.T) {
 		sec, err = fakeC.OcteliumC.CoreC().UpdateSecret(ctx, sec)
 		assert.Nil(t, err)
 
-		err = c.OnUpdate(ctx, svcV, svcV)
+		err = doTstUpdate(ctx, c, svcV, svcV)
 		assert.Nil(t, err)
 
 		k8sSec, err := fakeC.K8sC.CoreV1().Secrets(ns).Get(ctx, fmt.Sprintf("svc-env-%s-%s", svc.Metadata.Uid, sec.Metadata.Uid), k8smetav1.GetOptions{})
@@ -236,7 +238,7 @@ func TestSetK8sUpstreamEnvFromSecret(t *testing.T) {
 		sec, err = fakeC.OcteliumC.CoreC().UpdateSecret(ctx, sec)
 		assert.Nil(t, err)
 
-		err = c.OnUpdate(ctx, svcV, svcV)
+		err = doTstUpdate(ctx, c, svcV, svcV)
 		assert.Nil(t, err)
 
 		k8sSec, err := fakeC.K8sC.CoreV1().Secrets(ns).Get(ctx, fmt.Sprintf("svc-env-%s-%s", svc.Metadata.Uid, sec.Metadata.Uid), k8smetav1.GetOptions{})
@@ -244,7 +246,9 @@ func TestSetK8sUpstreamEnvFromSecret(t *testing.T) {
 		assert.Equal(t, value, k8sSec.StringData["data"])
 	})
 
-	err = c.OnDelete(ctx, svcV)
+	_, err = fakeC.OcteliumC.CoreC().DeleteService(ctx, &rmetav1.DeleteOptions{Uid: svcV.Metadata.Uid})
+	assert.Nil(t, err)
+	err = doTstDelete(ctx, c, svcV)
 	assert.Nil(t, err)
 }
 
@@ -690,7 +694,7 @@ func TestK8sUpstreamErrors(t *testing.T) {
 				}}
 				c := NewController(&fakeOcteliumC{coreC: coreC}, k8sC)
 				assert.ErrorIs(t, c.setK8sUpstream(ctx, svc, c.getOwnerConfigMap(svc)), errTst)
-				assert.ErrorIs(t, c.OnAdd(ctx, svc), errTst)
+				assert.ErrorIs(t, doTstAdd(ctx, c, svc), errTst)
 				fail = false
 				assert.Nil(t, c.setK8sUpstream(ctx, svc, c.getOwnerConfigMap(svc)))
 			})
@@ -1037,6 +1041,7 @@ func TestK8sUpstreamCleanupErrors(t *testing.T) {
 			svc.Spec.DynamicConfig = &corev1.Service_Spec_DynamicConfig{Configs: []*corev1.Service_Spec_Config{newTstContainerConfig("keep")}}
 			assert.Nil(t, c.setK8sUpstream(ctx, svc, owner))
 			svc.Spec.Config = nil
+			c = NewController(c.octeliumC, k8sC)
 			errTst := errors.New("could not reconcile upstream resources")
 			fail := true
 			k8sC.PrependReactor(tc.verb, tc.rsc, func(action k8stesting.Action) (bool, runtime.Object, error) {
@@ -1128,17 +1133,17 @@ func TestK8sUpstreamCleanupSnapshots(t *testing.T) {
 	c.octeliumC = &fakeOcteliumC{coreC: &fakeCoreC{
 		ResourceServiceClient: c.octeliumC.CoreC(),
 		getService: func(ctx context.Context, in *rmetav1.GetOptions) (*corev1.Service, error) {
-			assert.Equal(t, svc.Metadata.Uid, in.Uid)
+			assert.Equal(t, svc.Metadata.Name, in.Name)
 			return proto.Clone(svc).(*corev1.Service), nil
 		},
 	}}
-	assert.Nil(t, c.OnAdd(ctx, old))
+	assert.Nil(t, doTstAdd(ctx, c, old))
 	for _, name := range []string{"default", "obsolete"} {
 		_, err := k8sC.AppsV1().Deployments(ns).Get(ctx, k8sutils.GetSvcK8sUpstreamHostname(svc, name), k8smetav1.GetOptions{})
 		assert.True(t, k8serr.IsNotFound(err))
 	}
 	svc.Spec.Config = newTstContainerConfig("default")
-	assert.Nil(t, c.OnUpdate(ctx, old, old))
+	assert.Nil(t, doTstUpdate(ctx, c, old, old))
 	_, err := k8sC.AppsV1().Deployments(ns).Get(ctx, k8sutils.GetSvcK8sUpstreamHostname(svc, "default"), k8smetav1.GetOptions{})
 	assert.Nil(t, err)
 	_, err = k8sC.AppsV1().Deployments(ns).Get(ctx, k8sutils.GetSvcHostname(svc), k8smetav1.GetOptions{})
@@ -1293,7 +1298,7 @@ func TestK8sUpstreamEnvironmentSecretReconciliation(t *testing.T) {
 					var service *k8scorev1.Service
 					name := k8sutils.GetSvcK8sUpstreamHostname(svc, cfg.Name)
 					if existing {
-						assert.Nil(t, c.OnAdd(ctx, svc))
+						assert.Nil(t, doTstAdd(ctx, c, svc))
 						var err error
 						original, err = k8sC.AppsV1().Deployments(ns).Get(ctx, name, k8smetav1.GetOptions{})
 						assert.Nil(t, err)
@@ -1320,8 +1325,8 @@ func TestK8sUpstreamEnvironmentSecretReconciliation(t *testing.T) {
 					fail = true
 					k8sC.ClearActions()
 					assert.ErrorIs(t, c.setK8sUpstream(ctx, svc, owner), errTst)
-					assert.ErrorIs(t, c.OnAdd(ctx, old), errTst)
-					assert.ErrorIs(t, c.OnUpdate(ctx, svc, old), errTst)
+					assert.ErrorIs(t, doTstAdd(ctx, c, old), errTst)
+					assert.ErrorIs(t, doTstUpdate(ctx, c, svc, old), errTst)
 					for _, action := range k8sC.Actions() {
 						assert.NotEqual(t, "delete", action.GetVerb())
 						if action.GetResource().Resource == "deployments" || action.GetResource().Resource == "services" {
@@ -1347,10 +1352,9 @@ func TestK8sUpstreamEnvironmentSecretReconciliation(t *testing.T) {
 						assert.Nil(t, err)
 						assert.Empty(t, services.Items)
 					}
-					assert.Empty(t, c.serviceLocks)
 
 					fail = false
-					assert.Nil(t, c.OnUpdate(ctx, svc, old))
+					assert.Nil(t, doTstUpdate(ctx, c, svc, old))
 					current, err = k8sC.AppsV1().Deployments(ns).Get(ctx, name, k8smetav1.GetOptions{})
 					if !assert.Nil(t, err) {
 						return
@@ -1361,7 +1365,6 @@ func TestK8sUpstreamEnvironmentSecretReconciliation(t *testing.T) {
 						assert.Equal(t, fmt.Sprintf("svc-env-%s-%s-uid", svc.Metadata.Uid, cfg.Upstream.GetContainer().Env[0].GetFromSecret()), env.ValueFrom.SecretKeyRef.Name)
 						assert.Equal(t, "data", env.ValueFrom.SecretKeyRef.Key)
 					}
-					assert.Empty(t, c.serviceLocks)
 				})
 			}
 		}
@@ -1410,30 +1413,26 @@ func TestK8sUpstreamEnvironmentSecretWatcherRetry(t *testing.T) {
 		},
 	}
 	c := NewController(&fakeOcteliumC{coreC: coreC}, tst.C.K8sC)
-	created := make(chan struct{}, 1)
-	updated := make(chan struct{}, 1)
-	var updateFailures atomic.Int32
+	go c.Run(ctx, 2)
+	upstreamName := k8sutils.GetSvcK8sUpstreamHostname(svc, "default")
+	hasImage := func(image string) func() bool {
+		return func() bool {
+			dep, err := tst.C.K8sC.AppsV1().Deployments(ns).Get(ctx, upstreamName, k8smetav1.GetOptions{})
+			return err == nil && dep.Spec.Template.Spec.Containers[0].Image == image
+		}
+	}
 	watcher, err := watchers.NewWatcher("core", "v1", "Service",
 		func(ctx context.Context, item umetav1.ResourceObjectI) error {
 			if item.GetMetadata().Uid != svc.Metadata.Uid {
 				return nil
 			}
-			if err := c.OnAdd(ctx, item.(*corev1.Service)); err != nil {
-				return err
-			}
-			created <- struct{}{}
-			return nil
+			return c.OnAdd(ctx, item.(*corev1.Service))
 		},
 		func(ctx context.Context, new, old umetav1.ResourceObjectI) error {
 			if new.GetMetadata().Uid != svc.Metadata.Uid {
 				return nil
 			}
-			if err := c.OnUpdate(ctx, new.(*corev1.Service), old.(*corev1.Service)); err != nil {
-				updateFailures.Add(1)
-				return err
-			}
-			updated <- struct{}{}
-			return nil
+			return c.OnUpdate(ctx, new.(*corev1.Service), old.(*corev1.Service))
 		}, nil, realC,
 		func() (umetav1.ResourceObjectI, error) { return &corev1.Service{}, nil })
 	if !assert.Nil(t, err, "%+v", err) {
@@ -1441,10 +1440,8 @@ func TestK8sUpstreamEnvironmentSecretWatcherRetry(t *testing.T) {
 	}
 	defer watcher.Close()
 	assert.Nil(t, watcher.Run(ctx))
-	select {
-	case <-created:
-	case <-ctx.Done():
-		assert.Fail(t, "the watcher did not retry the Secret lookup", "%+v", ctx.Err())
+	if !assert.Eventually(t, hasImage(svc.Spec.Config.Upstream.GetContainer().Image),
+		10*time.Second, 10*time.Millisecond, "the controller did not retry the Secret lookup") {
 		return
 	}
 	assert.Equal(t, int32(2), lookups.Load())
@@ -1462,20 +1459,15 @@ func TestK8sUpstreamEnvironmentSecretWatcherRetry(t *testing.T) {
 	svc.Spec.Config.Upstream.GetContainer().Image = "nginx:replacement"
 	_, err = realC.UpdateService(ctx, svc)
 	assert.Nil(t, err, "%+v", err)
-	select {
-	case <-updated:
-	case <-ctx.Done():
-		assert.Fail(t, "the watcher did not retry the Secret mirror update", "%+v", ctx.Err())
+	if !assert.Eventually(t, hasImage("nginx:replacement"),
+		10*time.Second, 10*time.Millisecond, "the controller did not retry the Secret mirror update") {
 		return
 	}
-	assert.Equal(t, int32(1), updateFailures.Load())
 	assert.Equal(t, int32(2), mirrorWrites.Load())
-	dep, err := tst.C.K8sC.AppsV1().Deployments(ns).Get(ctx,
-		k8sutils.GetSvcK8sUpstreamHostname(svc, "default"), k8smetav1.GetOptions{})
+	dep, err := tst.C.K8sC.AppsV1().Deployments(ns).Get(ctx, upstreamName, k8smetav1.GetOptions{})
 	if !assert.Nil(t, err) {
 		return
 	}
-	assert.Equal(t, "nginx:replacement", dep.Spec.Template.Spec.Containers[0].Image)
 	env := dep.Spec.Template.Spec.Containers[0].Env[0]
 	if !assert.NotNil(t, env.ValueFrom) {
 		return
@@ -1945,7 +1937,7 @@ func TestK8sUpstreamCredentialPersistence(t *testing.T) {
 	if !assert.Nil(t, err) {
 		return
 	}
-	assert.Nil(t, c.OnAdd(ctx, svc))
+	assert.Nil(t, doTstAdd(ctx, c, svc))
 	original := make(map[string]*k8scorev1.Secret)
 	for step := range 3 {
 		for idx, cfg := range configs {
@@ -1986,7 +1978,7 @@ func TestK8sUpstreamCredentialPersistence(t *testing.T) {
 			assert.NotEqual(t, source.Metadata.Uid, replacement.Metadata.Uid)
 		}
 		if step < 2 {
-			assert.Nil(t, c.OnUpdate(ctx, svc, svc))
+			assert.Nil(t, doTstUpdate(ctx, c, svc, svc))
 		}
 	}
 }

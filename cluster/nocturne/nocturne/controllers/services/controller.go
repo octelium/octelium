@@ -21,12 +21,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"sync"
+	"time"
 
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/common/components"
+	"github.com/octelium/octelium/cluster/common/k8sretry"
 	"github.com/octelium/octelium/cluster/common/k8sutils"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/vutils"
@@ -40,6 +43,13 @@ import (
 	k8smetav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/util/workqueue"
+)
+
+const (
+	reconcileTimeout = 8 * time.Minute
+	retryMinInterval = 200 * time.Millisecond
+	retryMaxInterval = 2 * time.Minute
 )
 
 type Controller struct {
@@ -48,13 +58,12 @@ type Controller struct {
 	hasSPIFFE         bool
 	spiffeCSIDriver   string
 	spiffeTrustDomain string
-	serviceLocksMu    sync.Mutex
-	serviceLocks      map[string]*serviceLock
-}
 
-type serviceLock struct {
-	mu   sync.Mutex
-	refs int
+	queue            workqueue.TypedRateLimitingInterface[string]
+	k8sUpstreamStore *k8sUpstreamStore
+
+	deletedServicesMu sync.Mutex
+	deletedServices   map[string]map[string]*corev1.Service
 }
 
 const ns = vutils.K8sNS
@@ -66,41 +75,119 @@ func NewController(octeliumC octeliumc.ClientInterface, k8sC kubernetes.Interfac
 		hasSPIFFE:         os.Getenv("OCTELIUM_ENABLE_SPIFFE_CSI") == "true",
 		spiffeCSIDriver:   os.Getenv("OCTELIUM_SPIFFE_CSI_DRIVER"),
 		spiffeTrustDomain: os.Getenv("OCTELIUM_SPIFFE_TRUST_DOMAIN"),
-		serviceLocks:      make(map[string]*serviceLock),
+		queue: workqueue.NewTypedRateLimitingQueue(
+			workqueue.NewTypedItemExponentialFailureRateLimiter[string](retryMinInterval, retryMaxInterval)),
+		k8sUpstreamStore: newK8sUpstreamStore(k8sC),
+		deletedServices:  make(map[string]map[string]*corev1.Service),
 	}
 }
 
-func (c *Controller) lockService(svc *corev1.Service) func() {
-	key := svc.Metadata.Uid
-	if key == "" {
-		key = svc.Metadata.Name
+func (c *Controller) Run(ctx context.Context, workers int) {
+	defer c.queue.ShutDown()
+
+	zap.L().Debug("Starting Service controller", zap.Int("workers", workers))
+
+	for range workers {
+		go c.runWorker(ctx)
 	}
 
-	c.serviceLocksMu.Lock()
-	lock := c.serviceLocks[key]
-	if lock == nil {
-		lock = &serviceLock{}
-		c.serviceLocks[key] = lock
-	}
-	lock.refs++
-	c.serviceLocksMu.Unlock()
+	<-ctx.Done()
+	zap.L().Debug("Service controller shutting down")
+}
 
-	lock.mu.Lock()
-	return func() {
-		lock.mu.Unlock()
-		c.serviceLocksMu.Lock()
-		lock.refs--
-		if lock.refs == 0 {
-			delete(c.serviceLocks, key)
+func (c *Controller) runWorker(ctx context.Context) {
+	for {
+		svcName, shutdown := c.queue.Get()
+		if shutdown {
+			return
 		}
-		c.serviceLocksMu.Unlock()
+
+		func() {
+			defer c.queue.Done(svcName)
+
+			reconcileCtx, cancel := context.WithTimeout(ctx, reconcileTimeout)
+			defer cancel()
+
+			if err := c.reconcile(reconcileCtx, svcName); err != nil {
+				zap.L().Warn("Could not reconcile Service. Trying again...",
+					zap.String("svc", svcName),
+					zap.Int("attempt", c.queue.NumRequeues(svcName)+1),
+					zap.Error(err))
+				c.queue.AddRateLimited(svcName)
+				return
+			}
+
+			c.queue.Forget(svcName)
+		}()
 	}
 }
 
-func (c *Controller) getCurrentService(ctx context.Context,
-	svc *corev1.Service) (*corev1.Service, error) {
-	ret, err := c.octeliumC.CoreC().GetService(ctx,
-		&rmetav1.GetOptions{Uid: svc.Metadata.Uid})
+func (c *Controller) OnAdd(ctx context.Context, svc *corev1.Service) error {
+	if !ucorev1.ToService(svc).IsInMyRegion() {
+		zap.L().Debug("Service is not deployed to this Region. Nothing to be done.",
+			zap.String("svc", svc.Metadata.Name))
+		return nil
+	}
+
+	c.queue.Add(svc.Metadata.Name)
+
+	return nil
+}
+
+func (c *Controller) OnUpdate(ctx context.Context, newSvc, oldSvc *corev1.Service) error {
+	if !ucorev1.ToService(newSvc).IsInMyRegion() && !ucorev1.ToService(oldSvc).IsInMyRegion() {
+		zap.L().Debug("Service does not belong to this Region. Nothing to update",
+			zap.String("svc", newSvc.Metadata.Name))
+		return nil
+	}
+
+	c.queue.Add(newSvc.Metadata.Name)
+
+	return nil
+}
+
+func (c *Controller) OnDelete(ctx context.Context, svc *corev1.Service) error {
+	if !ucorev1.ToService(svc).IsInMyRegion() {
+		return nil
+	}
+
+	c.addDeletedService(svc)
+	c.queue.Add(svc.Metadata.Name)
+
+	return nil
+}
+
+func (c *Controller) addDeletedService(svc *corev1.Service) {
+	c.deletedServicesMu.Lock()
+	defer c.deletedServicesMu.Unlock()
+
+	name := svc.Metadata.Name
+	if c.deletedServices[name] == nil {
+		c.deletedServices[name] = make(map[string]*corev1.Service)
+	}
+	c.deletedServices[name][svc.Metadata.Uid] = svc
+}
+
+func (c *Controller) getDeletedServices(name string) map[string]*corev1.Service {
+	c.deletedServicesMu.Lock()
+	defer c.deletedServicesMu.Unlock()
+
+	return maps.Clone(c.deletedServices[name])
+}
+
+func (c *Controller) removeDeletedService(svc *corev1.Service) {
+	c.deletedServicesMu.Lock()
+	defer c.deletedServicesMu.Unlock()
+
+	name := svc.Metadata.Name
+	delete(c.deletedServices[name], svc.Metadata.Uid)
+	if len(c.deletedServices[name]) == 0 {
+		delete(c.deletedServices, name)
+	}
+}
+
+func (c *Controller) getCurrentService(ctx context.Context, name string) (*corev1.Service, error) {
+	ret, err := c.octeliumC.CoreC().GetService(ctx, &rmetav1.GetOptions{Name: name})
 	if grpcerr.IsNotFound(err) {
 		return nil, nil
 	}
@@ -108,6 +195,133 @@ func (c *Controller) getCurrentService(ctx context.Context,
 		return nil, err
 	}
 	return ret, nil
+}
+
+func (c *Controller) reconcile(ctx context.Context, svcName string) error {
+	deletedServices := c.getDeletedServices(svcName)
+
+	svc, err := c.getCurrentService(ctx, svcName)
+	if err != nil {
+		return err
+	}
+
+	isStale := svc != nil && deletedServices[svc.Metadata.Uid] != nil
+	if isStale {
+		svc = nil
+	}
+
+	for _, deletedSvc := range deletedServices {
+		if err := c.deleteService(ctx, deletedSvc, svc); err != nil {
+			return err
+		}
+	}
+
+	if isStale {
+		return errors.New("The current Service is already deleted")
+	}
+
+	for _, deletedSvc := range deletedServices {
+		c.removeDeletedService(deletedSvc)
+	}
+
+	if svc == nil {
+		return nil
+	}
+
+	if !ucorev1.ToService(svc).IsInMyRegion() {
+		return c.deleteOwnerConfigMap(ctx, svc, nil)
+	}
+
+	if err := c.deployK8sResources(ctx, svc); err != nil {
+		return err
+	}
+
+	return c.handleUpdateSessionUpstream(ctx, svc)
+}
+
+func (c *Controller) deleteService(ctx context.Context, svc, replacement *corev1.Service) error {
+	err := c.deleteOwnerConfigMap(ctx, svc, replacement)
+	if err != nil {
+		zap.L().Warn("Could not delete svc configMap",
+			zap.String("svc", svc.Metadata.Name), zap.Error(err))
+	}
+
+	return errors.Join(err, c.handleDeleteSessionUpstream(ctx, svc))
+}
+
+func (c *Controller) setOwnerConfigMap(ctx context.Context, svc *corev1.Service) (*k8scorev1.ConfigMap, error) {
+	cm := c.getOwnerConfigMap(svc)
+
+	current, err := k8sretry.Read(ctx, func(ctx context.Context) (*k8scorev1.ConfigMap, error) {
+		return c.k8sC.CoreV1().ConfigMaps(ns).Get(ctx, cm.Name, k8smetav1.GetOptions{})
+	})
+	if err != nil && !k8serr.IsNotFound(err) {
+		return nil, err
+	}
+
+	if err == nil {
+		uid := current.Data["uid"]
+		if uid == svc.Metadata.Uid {
+			return current, nil
+		}
+
+		isReplaced, err := c.isServiceReplaced(ctx, svc, uid)
+		if err != nil {
+			return nil, err
+		}
+		if isReplaced {
+			if err := c.deleteOwnerConfigMap(ctx, svc, nil); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	return k8sutils.CreateOrUpdateConfigMap(ctx, c.k8sC, cm)
+}
+
+func (c *Controller) isServiceReplaced(ctx context.Context, svc *corev1.Service, uid string) (bool, error) {
+	if uid == "" {
+		return false, nil
+	}
+
+	previous, err := c.octeliumC.CoreC().GetService(ctx, &rmetav1.GetOptions{Uid: uid})
+	if grpcerr.IsNotFound(err) {
+		return true, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if previous.Metadata.Name == svc.Metadata.Name {
+		return false, errors.New("The previous Service with the same name still exists")
+	}
+
+	return false, nil
+}
+
+func (c *Controller) deleteOwnerConfigMap(ctx context.Context, svc, replacement *corev1.Service) error {
+	name := k8sutils.GetSvcHostname(svc)
+
+	if replacement != nil {
+		cm, err := c.k8sC.CoreV1().ConfigMaps(ns).Get(ctx, name, k8smetav1.GetOptions{})
+		if k8serr.IsNotFound(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if cm.Data["uid"] == replacement.Metadata.Uid {
+			return nil
+		}
+	}
+
+	if err := c.k8sC.CoreV1().ConfigMaps(ns).Delete(ctx, name, k8smetav1.DeleteOptions{}); err != nil &&
+		!k8serr.IsNotFound(err) {
+		return err
+	}
+
+	c.k8sUpstreamStore.removeOwner(name)
+
+	return nil
 }
 
 func (c *Controller) getSPIFFEEnv() []k8scorev1.EnvVar {
@@ -140,7 +354,7 @@ func (c *Controller) getSPIFFEEnv() []k8scorev1.EnvVar {
 
 func (c *Controller) deployK8sResources(ctx context.Context, svc *corev1.Service) error {
 
-	ownerCM, err := k8sutils.CreateOrUpdateConfigMap(ctx, c.k8sC, c.getOwnerConfigMap(svc))
+	ownerCM, err := c.setOwnerConfigMap(ctx, svc)
 	if err != nil {
 		return err
 	}
@@ -155,71 +369,6 @@ func (c *Controller) deployK8sResources(ctx context.Context, svc *corev1.Service
 	}
 
 	if _, err := k8sutils.CreateOrUpdateService(ctx, c.k8sC, c.getK8sService(svc, ownerCM)); err != nil {
-		return err
-	}
-
-	return nil
-}
-
-func (c *Controller) OnAdd(ctx context.Context, svc *corev1.Service) error {
-	unlock := c.lockService(svc)
-	defer unlock()
-
-	var err error
-	svc, err = c.getCurrentService(ctx, svc)
-	if err != nil || svc == nil {
-		return err
-	}
-
-	if !ucorev1.ToService(svc).IsInMyRegion() {
-		zap.L().Debug("Service is not deployed to this Region. Nothing to be done.",
-			zap.String("svc", svc.Metadata.Name))
-		return nil
-	}
-
-	if err := c.deployK8sResources(ctx, svc); err != nil {
-		return err
-	}
-
-	if err := c.handleUpdateSessionUpstream(ctx, svc); err != nil {
-		return err
-	}
-
-	return nil
-}
-
-func (c *Controller) OnUpdate(ctx context.Context, newSvc, oldSvc *corev1.Service) error {
-	unlock := c.lockService(newSvc)
-	defer unlock()
-
-	var err error
-	newSvc, err = c.getCurrentService(ctx, newSvc)
-	if err != nil || newSvc == nil {
-		return err
-	}
-
-	newSvcInMyRegion := ucorev1.ToService(newSvc).IsInMyRegion()
-	oldSvcInMyRegion := ucorev1.ToService(oldSvc).IsInMyRegion()
-	switch {
-	case !newSvcInMyRegion && !oldSvcInMyRegion:
-		zap.L().Debug("Service does not belong to this Region. Nothing to update",
-			zap.String("svc", newSvc.Metadata.Name))
-		return nil
-	case !newSvcInMyRegion && oldSvcInMyRegion:
-		if err := c.k8sC.CoreV1().ConfigMaps(ns).Delete(ctx,
-			k8sutils.GetSvcHostname(oldSvc), k8smetav1.DeleteOptions{}); err != nil {
-			if !k8serr.IsNotFound(err) {
-				return err
-			}
-		}
-		return nil
-	default:
-		if err := c.deployK8sResources(ctx, newSvc); err != nil {
-			return err
-		}
-	}
-
-	if err := c.handleUpdateSessionUpstream(ctx, newSvc); err != nil {
 		return err
 	}
 
@@ -567,31 +716,6 @@ func (c *Controller) getPodLabels(svc *corev1.Service) map[string]string {
 		}
 	}
 	return labels
-}
-
-func (c *Controller) OnDelete(ctx context.Context, svc *corev1.Service) error {
-	unlock := c.lockService(svc)
-	defer unlock()
-
-	if !ucorev1.ToService(svc).IsInMyRegion() {
-		return nil
-	}
-
-	var deleteErr error
-	if err := c.k8sC.CoreV1().ConfigMaps(ns).Delete(ctx,
-		k8sutils.GetSvcHostname(svc), k8smetav1.DeleteOptions{}); err != nil {
-		if !k8serr.IsNotFound(err) {
-			zap.L().Warn("Could not delete svc configMap",
-				zap.String("svc", svc.Metadata.Name), zap.Error(err))
-			deleteErr = err
-		}
-	}
-
-	if err := c.handleDeleteSessionUpstream(ctx, svc); err != nil {
-		return errors.Join(deleteErr, err)
-	}
-
-	return deleteErr
 }
 
 func (c *Controller) getK8sService(svc *corev1.Service, ownerCM *k8scorev1.ConfigMap) *k8scorev1.Service {

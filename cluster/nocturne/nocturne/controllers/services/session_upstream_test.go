@@ -200,9 +200,9 @@ func TestSessionUpstreamListErrors(t *testing.T) {
 	c := NewController(&fakeOcteliumC{coreC: coreC}, fakek8s.NewSimpleClientset())
 	assert.ErrorIs(t, c.handleUpdateSessionUpstream(ctx, svc), errTst)
 	assert.ErrorIs(t, c.handleDeleteSessionUpstream(ctx, svc), errTst)
-	assert.ErrorIs(t, c.OnAdd(ctx, svc), errTst)
-	assert.ErrorIs(t, c.OnUpdate(ctx, svc, svc), errTst)
-	assert.ErrorIs(t, c.OnDelete(ctx, svc), errTst)
+	assert.ErrorIs(t, doTstAdd(ctx, c, svc), errTst)
+	assert.ErrorIs(t, doTstUpdate(ctx, c, svc, svc), errTst)
+	assert.ErrorIs(t, doTstDelete(ctx, c, svc), errTst)
 }
 
 func TestSessionUpstreamDeletedSessions(t *testing.T) {
@@ -632,9 +632,9 @@ func TestSessionUpstreamControllerWriteErrors(t *testing.T) {
 		updateSession: func(in *corev1.Session) (*corev1.Session, error) { return nil, errTst },
 	}
 	c := NewController(&fakeOcteliumC{coreC: coreC}, fakek8s.NewSimpleClientset())
-	assert.ErrorIs(t, c.OnAdd(ctx, svc), errTst)
-	assert.ErrorIs(t, c.OnUpdate(ctx, svc, svc), errTst)
-	assert.ErrorIs(t, c.OnDelete(ctx, svc), errTst)
+	assert.ErrorIs(t, doTstAdd(ctx, c, svc), errTst)
+	assert.ErrorIs(t, doTstUpdate(ctx, c, svc, svc), errTst)
+	assert.ErrorIs(t, doTstDelete(ctx, c, svc), errTst)
 }
 
 func TestSessionUpstreamPersistedConflict(t *testing.T) {
@@ -759,6 +759,7 @@ func TestSessionUpstreamWatcherRetry(t *testing.T) {
 	}
 	octeliumC := &fakeOcteliumC{coreC: coreC}
 	c := NewController(octeliumC, tst.C.K8sC)
+	go c.Run(ctx, 2)
 
 	watcher, err := watchers.NewWatcher("core", "v1", "Service",
 		func(ctx context.Context, item umetav1.ResourceObjectI) error {

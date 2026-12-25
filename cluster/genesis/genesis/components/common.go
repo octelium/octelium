@@ -359,6 +359,10 @@ func GetDefaultLimits() k8scorev1.ResourceList {
 	return getDefaultLimits()
 }
 
+func getGoMemoryLimit(limits k8scorev1.ResourceList) string {
+	return fmt.Sprintf("%d", limits.Memory().Value()/10*9)
+}
+
 func getDefaultResourceRequirements() k8scorev1.ResourceRequirements {
 	return k8scorev1.ResourceRequirements{
 		Requests: getDefaultRequests(),

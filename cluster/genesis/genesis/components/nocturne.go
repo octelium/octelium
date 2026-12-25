@@ -72,6 +72,10 @@ func getNocturneDeployment(o *CommonOpts) *appsv1.Deployment {
 										Name:  "OCTELIUM_REGION_UID",
 										Value: o.Region.Metadata.Uid,
 									},
+									{
+										Name:  "GOMEMLIMIT",
+										Value: getGoMemoryLimit(getDefaultLimits()),
+									},
 								}
 
 								if IsSPIFFEEnabled(o) {

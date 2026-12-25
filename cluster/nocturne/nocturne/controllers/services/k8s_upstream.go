@@ -22,6 +22,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/asaskevich/govalidator"
@@ -58,11 +59,13 @@ func (c *Controller) setK8sUpstream(ctx context.Context, svc *corev1.Service, ow
 			return err
 		}
 
+		c.addK8sUpstream(ownerCM, k8sUpstreamKindDeployment, dep.Name)
 		if _, err := k8sutils.CreateOrUpdateDeployment(ctx, c.k8sC,
 			dep); err != nil {
 			return err
 		}
 
+		c.addK8sUpstream(ownerCM, k8sUpstreamKindService, dep.Name)
 		if _, err := k8sutils.CreateOrUpdateService(ctx, c.k8sC,
 			c.getK8sUpstreamService(svc, cfg, ownerCM)); err != nil {
 			return err
@@ -87,11 +90,13 @@ func (c *Controller) setK8sUpstream(ctx context.Context, svc *corev1.Service, ow
 				if err != nil {
 					return err
 				}
+				c.addK8sUpstream(ownerCM, k8sUpstreamKindDeployment, dep.Name)
 				if _, err := k8sutils.CreateOrUpdateDeployment(ctx,
 					c.k8sC, dep); err != nil {
 					return err
 				}
 
+				c.addK8sUpstream(ownerCM, k8sUpstreamKindService, dep.Name)
 				if _, err := k8sutils.CreateOrUpdateService(ctx, c.k8sC,
 					c.getK8sUpstreamService(svc, cfg, ownerCM)); err != nil {
 					return err
@@ -104,25 +109,38 @@ func (c *Controller) setK8sUpstream(ctx context.Context, svc *corev1.Service, ow
 	return c.deleteUnusedK8sUpstreams(ctx, svc, ownerCM, desired)
 }
 
+func (c *Controller) addK8sUpstream(ownerCM *k8scorev1.ConfigMap, kind k8sUpstreamKind, name string) {
+	c.k8sUpstreamStore.add(ownerCM.Name, k8sUpstreamResource{kind: kind, name: name})
+}
+
 func (c *Controller) deleteUnusedK8sUpstreams(ctx context.Context, svc *corev1.Service,
 	ownerCM *k8scorev1.ConfigMap, desired map[string]*appsv1.Deployment) error {
 	if ownerCM.UID == "" {
 		return nil
 	}
 
-	deployments, err := c.k8sC.AppsV1().Deployments(ns).List(ctx, k8smetav1.ListOptions{})
-	if err != nil {
-		return err
-	}
-	services, err := c.k8sC.CoreV1().Services(ns).List(ctx, k8smetav1.ListOptions{})
-	if err != nil {
-		return err
-	}
-	secrets, err := c.k8sC.CoreV1().Secrets(ns).List(ctx, k8smetav1.ListOptions{})
+	resources, err := c.k8sUpstreamStore.list(ctx, ownerCM.Name)
 	if err != nil {
 		return err
 	}
 
+	unused, err := c.getUnusedK8sUpstreams(ctx, svc, resources, desired)
+	if err != nil {
+		return err
+	}
+
+	for _, rsc := range unused {
+		if err := c.deleteUnusedK8sUpstream(ctx, svc, ownerCM, rsc); err != nil {
+			return err
+		}
+		c.k8sUpstreamStore.remove(ownerCM.Name, rsc)
+	}
+
+	return nil
+}
+
+func (c *Controller) getUnusedK8sUpstreams(ctx context.Context, svc *corev1.Service,
+	resources []k8sUpstreamResource, desired map[string]*appsv1.Deployment) ([]k8sUpstreamResource, error) {
 	wantedSecrets := make(map[string]bool)
 	for _, dep := range desired {
 		setK8sUpstreamSecretNames(&dep.Spec.Template.Spec, wantedSecrets)
@@ -130,7 +148,18 @@ func (c *Controller) deleteUnusedK8sUpstreams(ctx context.Context, svc *corev1.S
 	if svc.Status.ManagedService != nil {
 		wantedSecrets[svc.Status.ManagedService.ImagePullSecret] = true
 	}
-	if len(desired) > 0 {
+
+	isUnused := func(rsc k8sUpstreamResource) bool {
+		if rsc.kind == k8sUpstreamKindSecret {
+			return !wantedSecrets[rsc.name]
+		}
+		return desired[rsc.name] == nil
+	}
+
+	hasUnusedSecret := slices.ContainsFunc(resources, func(rsc k8sUpstreamResource) bool {
+		return rsc.kind == k8sUpstreamKindSecret && isUnused(rsc)
+	})
+	if hasUnusedSecret && len(desired) > 0 {
 		pods, err := c.k8sC.CoreV1().Pods(ns).List(ctx, k8smetav1.ListOptions{
 			LabelSelector: labels.Set{
 				"octelium.com/svc-uid":   svc.Metadata.Uid,
@@ -138,7 +167,7 @@ func (c *Controller) deleteUnusedK8sUpstreams(ctx context.Context, svc *corev1.S
 			}.AsSelector().String(),
 		})
 		if err != nil {
-			return err
+			return nil, err
 		}
 		for _, pod := range pods.Items {
 			name := k8sutils.GetSvcK8sUpstreamHostname(svc, pod.Labels["octelium.com/svc-upstream-cfg"])
@@ -148,49 +177,71 @@ func (c *Controller) deleteUnusedK8sUpstreams(ctx context.Context, svc *corev1.S
 		}
 	}
 
-	isOwned := func(obj k8smetav1.Object) bool {
+	return slices.DeleteFunc(resources, func(rsc k8sUpstreamResource) bool {
+		return !isUnused(rsc)
+	}), nil
+}
+
+func (c *Controller) deleteUnusedK8sUpstream(ctx context.Context, svc *corev1.Service,
+	ownerCM *k8scorev1.ConfigMap, rsc k8sUpstreamResource) error {
+	isOwned := func(obj k8smetav1.Object, svcUID string) bool {
 		owner := k8smetav1.GetControllerOf(obj)
-		return owner != nil && owner.APIVersion == "v1" && owner.Kind == "ConfigMap" &&
-			owner.Name == ownerCM.Name && owner.UID == ownerCM.UID
+		return owner != nil && isK8sUpstreamOwner(owner) &&
+			owner.Name == ownerCM.Name && owner.UID == ownerCM.UID && svcUID == svc.Metadata.Uid
 	}
-	deleteOpts := func(obj k8smetav1.Object) k8smetav1.DeleteOptions {
-		return k8smetav1.DeleteOptions{
-			Preconditions: &k8smetav1.Preconditions{
-				UID:             new(obj.GetUID()),
-				ResourceVersion: new(obj.GetResourceVersion()),
-			},
-		}
+
+	switch rsc.kind {
+	case k8sUpstreamKindDeployment:
+		return deleteOwnedK8sResource(ctx, rsc.name,
+			c.k8sC.AppsV1().Deployments(ns).Get, c.k8sC.AppsV1().Deployments(ns).Delete,
+			func(itm *appsv1.Deployment) bool {
+				return isOwned(itm, itm.Spec.Template.Labels["octelium.com/svc-uid"])
+			})
+	case k8sUpstreamKindService:
+		return deleteOwnedK8sResource(ctx, rsc.name,
+			c.k8sC.CoreV1().Services(ns).Get, c.k8sC.CoreV1().Services(ns).Delete,
+			func(itm *k8scorev1.Service) bool {
+				return isOwned(itm, itm.Spec.Selector["octelium.com/svc-uid"])
+			})
+	case k8sUpstreamKindSecret:
+		return deleteOwnedK8sResource(ctx, rsc.name,
+			c.k8sC.CoreV1().Secrets(ns).Get, c.k8sC.CoreV1().Secrets(ns).Delete,
+			func(itm *k8scorev1.Secret) bool {
+				if !strings.HasPrefix(itm.Name, fmt.Sprintf("svc-env-%s-", svc.Metadata.Uid)) &&
+					!strings.HasPrefix(itm.Name, fmt.Sprintf("regcred-%s-", svc.Metadata.Uid)) {
+					return false
+				}
+				return isOwned(itm, svc.Metadata.Uid)
+			})
+	default:
+		return errors.Errorf("Unknown k8s upstream resource kind: %d", rsc.kind)
 	}
-	prefix := fmt.Sprintf("upstream-%s-", k8sutils.GetSvcHostname(svc))
-	for _, dep := range deployments.Items {
-		if desired[dep.Name] != nil || dep.Spec.Template.Labels["octelium.com/svc-uid"] != svc.Metadata.Uid ||
-			!strings.HasPrefix(dep.Name, prefix) || !isOwned(&dep) {
-			continue
-		}
-		opts := deleteOpts(&dep)
-		opts.PropagationPolicy = new(k8smetav1.DeletePropagationBackground)
-		if err := c.k8sC.AppsV1().Deployments(ns).Delete(ctx, dep.Name, opts); err != nil && !k8serr.IsNotFound(err) {
-			return err
-		}
+}
+
+func deleteOwnedK8sResource[T k8smetav1.Object](ctx context.Context, name string,
+	getFn func(ctx context.Context, name string, opts k8smetav1.GetOptions) (T, error),
+	deleteFn func(ctx context.Context, name string, opts k8smetav1.DeleteOptions) error,
+	isOwned func(itm T) bool) error {
+	itm, err := getFn(ctx, name, k8smetav1.GetOptions{})
+	if k8serr.IsNotFound(err) {
+		return nil
 	}
-	for _, itm := range services.Items {
-		if desired[itm.Name] != nil || itm.Spec.Selector["octelium.com/svc-uid"] != svc.Metadata.Uid ||
-			!strings.HasPrefix(itm.Name, prefix) || !isOwned(&itm) {
-			continue
-		}
-		if err := c.k8sC.CoreV1().Services(ns).Delete(ctx, itm.Name, deleteOpts(&itm)); err != nil && !k8serr.IsNotFound(err) {
-			return err
-		}
+	if err != nil {
+		return err
 	}
-	for _, secret := range secrets.Items {
-		if wantedSecrets[secret.Name] || !isOwned(&secret) ||
-			!strings.HasPrefix(secret.Name, fmt.Sprintf("svc-env-%s-", svc.Metadata.Uid)) &&
-				!strings.HasPrefix(secret.Name, fmt.Sprintf("regcred-%s-", svc.Metadata.Uid)) {
-			continue
-		}
-		if err := c.k8sC.CoreV1().Secrets(ns).Delete(ctx, secret.Name, deleteOpts(&secret)); err != nil && !k8serr.IsNotFound(err) {
-			return err
-		}
+	if !isOwned(itm) {
+		return nil
+	}
+
+	err = deleteFn(ctx, name, k8smetav1.DeleteOptions{
+		Preconditions: &k8smetav1.Preconditions{
+			UID:             new(itm.GetUID()),
+			ResourceVersion: new(itm.GetResourceVersion()),
+		},
+		PropagationPolicy: new(k8smetav1.DeletePropagationBackground),
+	})
+	if err != nil && !k8serr.IsNotFound(err) {
+		return err
 	}
 
 	return nil
@@ -337,6 +388,7 @@ func (c *Controller) setK8sUpstreamCredSecret(ctx context.Context,
 		Type: k8scorev1.SecretTypeDockerConfigJson,
 	}
 
+	c.addK8sUpstream(ownerCM, k8sUpstreamKindSecret, req.Name)
 	_, err = k8sutils.CreateOrUpdateSecret(ctx, c.k8sC, req)
 	if err != nil {
 		return nil, err
@@ -659,6 +711,7 @@ func (c *Controller) getK8sUpstreamPod(ctx context.Context,
 					Type: k8scorev1.SecretTypeOpaque,
 				}
 
+				c.addK8sUpstream(ownerCM, k8sUpstreamKindSecret, req.Name)
 				if _, err := k8sutils.CreateOrUpdateSecret(ctx, c.k8sC, req); err != nil {
 					return nil, err
 				}
