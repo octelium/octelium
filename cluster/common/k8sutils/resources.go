@@ -148,6 +148,32 @@ func retryableCreateOrUpdate[T any](
 	return result, err
 }
 
+func modifyDeployment(old, itm *appsv1.Deployment) {
+	mergeMetadata(old, itm)
+	old.OwnerReferences = itm.OwnerReferences
+	spec := itm.Spec.DeepCopy()
+	if spec.Replicas == nil {
+		spec.Replicas = old.Spec.Replicas
+	}
+	old.Spec = *spec
+}
+
+func modifyService(old, itm *corev1.Service) {
+	mergeMetadata(old, itm)
+	old.OwnerReferences = itm.OwnerReferences
+	old.Spec.Ports = itm.Spec.Ports
+	old.Spec.Selector = itm.Spec.Selector
+	old.Spec.Type = itm.Spec.Type
+}
+
+func modifySecret(old, itm *corev1.Secret) {
+	mergeMetadata(old, itm)
+	old.OwnerReferences = itm.OwnerReferences
+	old.Type = itm.Type
+	old.Data = itm.Data
+	old.StringData = itm.StringData
+}
+
 func CreateOrUpdateDeployment(ctx context.Context, c kubernetes.Interface, itm *appsv1.Deployment) (*appsv1.Deployment, error) {
 	upgradeAt := vutils.NowRFC3339Nano()
 	return retryableCreateOrUpdate(
@@ -162,19 +188,13 @@ func CreateOrUpdateDeployment(ctx context.Context, c kubernetes.Interface, itm *
 			return c.AppsV1().Deployments(itm.Namespace).Update(ctx, old, k8smetav1.UpdateOptions{})
 		},
 		func(old *appsv1.Deployment) {
-			mergeMetadata(old, itm)
+			modifyDeployment(old, itm)
 			ann := old.GetAnnotations()
 			if ann == nil {
 				ann = make(map[string]string)
 			}
 			ann["octelium.com/last-upgrade"] = upgradeAt
 			old.SetAnnotations(ann)
-			old.OwnerReferences = itm.OwnerReferences
-			spec := itm.Spec.DeepCopy()
-			if spec.Replicas == nil {
-				spec.Replicas = old.Spec.Replicas
-			}
-			old.Spec = *spec
 		},
 	)
 }
@@ -212,11 +232,7 @@ func CreateOrUpdateService(ctx context.Context, c kubernetes.Interface, itm *cor
 			return c.CoreV1().Services(itm.Namespace).Update(ctx, old, k8smetav1.UpdateOptions{})
 		},
 		func(old *corev1.Service) {
-			mergeMetadata(old, itm)
-			old.OwnerReferences = itm.OwnerReferences
-			old.Spec.Ports = itm.Spec.Ports
-			old.Spec.Selector = itm.Spec.Selector
-			old.Spec.Type = itm.Spec.Type
+			modifyService(old, itm)
 		},
 	)
 }
@@ -234,11 +250,7 @@ func CreateOrUpdateSecret(ctx context.Context, c kubernetes.Interface, itm *core
 			return c.CoreV1().Secrets(itm.Namespace).Update(ctx, old, k8smetav1.UpdateOptions{})
 		},
 		func(old *corev1.Secret) {
-			mergeMetadata(old, itm)
-			old.OwnerReferences = itm.OwnerReferences
-			old.Type = itm.Type
-			old.Data = itm.Data
-			old.StringData = itm.StringData
+			modifySecret(old, itm)
 		},
 	)
 }

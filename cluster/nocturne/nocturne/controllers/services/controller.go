@@ -92,6 +92,8 @@ func (c *Controller) Run(ctx context.Context, workers int) {
 		go c.runWorker(ctx)
 	}
 
+	go c.runResync(ctx)
+
 	<-ctx.Done()
 	zap.L().Debug("Service controller shutting down")
 }
@@ -378,12 +380,12 @@ func (c *Controller) deployK8sResources(ctx context.Context, svc *corev1.Service
 		return err
 	}
 
-	if _, err := k8sutils.CreateOrUpdateDeployment(ctx, c.k8sC,
+	if _, err := k8sutils.SetDeployment(ctx, c.k8sC,
 		c.newDeployment(svc, ownerCM)); err != nil {
 		return err
 	}
 
-	if _, err := k8sutils.CreateOrUpdateService(ctx, c.k8sC, c.getK8sService(svc, ownerCM)); err != nil {
+	if _, err := k8sutils.SetService(ctx, c.k8sC, c.getK8sService(svc, ownerCM)); err != nil {
 		return err
 	}
 

@@ -60,13 +60,13 @@ func (c *Controller) setK8sUpstream(ctx context.Context, svc *corev1.Service, ow
 		}
 
 		c.addK8sUpstream(ownerCM, k8sUpstreamKindDeployment, dep.Name)
-		if _, err := k8sutils.CreateOrUpdateDeployment(ctx, c.k8sC,
+		if _, err := k8sutils.SetDeployment(ctx, c.k8sC,
 			dep); err != nil {
 			return err
 		}
 
 		c.addK8sUpstream(ownerCM, k8sUpstreamKindService, dep.Name)
-		if _, err := k8sutils.CreateOrUpdateService(ctx, c.k8sC,
+		if _, err := k8sutils.SetService(ctx, c.k8sC,
 			c.getK8sUpstreamService(svc, cfg, ownerCM)); err != nil {
 			return err
 		}
@@ -91,13 +91,13 @@ func (c *Controller) setK8sUpstream(ctx context.Context, svc *corev1.Service, ow
 					return err
 				}
 				c.addK8sUpstream(ownerCM, k8sUpstreamKindDeployment, dep.Name)
-				if _, err := k8sutils.CreateOrUpdateDeployment(ctx,
+				if _, err := k8sutils.SetDeployment(ctx,
 					c.k8sC, dep); err != nil {
 					return err
 				}
 
 				c.addK8sUpstream(ownerCM, k8sUpstreamKindService, dep.Name)
-				if _, err := k8sutils.CreateOrUpdateService(ctx, c.k8sC,
+				if _, err := k8sutils.SetService(ctx, c.k8sC,
 					c.getK8sUpstreamService(svc, cfg, ownerCM)); err != nil {
 					return err
 				}
@@ -389,7 +389,7 @@ func (c *Controller) setK8sUpstreamCredSecret(ctx context.Context,
 	}
 
 	c.addK8sUpstream(ownerCM, k8sUpstreamKindSecret, req.Name)
-	_, err = k8sutils.CreateOrUpdateSecret(ctx, c.k8sC, req)
+	_, err = k8sutils.SetSecret(ctx, c.k8sC, req)
 	if err != nil {
 		return nil, err
 	}
@@ -712,7 +712,7 @@ func (c *Controller) getK8sUpstreamPod(ctx context.Context,
 				}
 
 				c.addK8sUpstream(ownerCM, k8sUpstreamKindSecret, req.Name)
-				if _, err := k8sutils.CreateOrUpdateSecret(ctx, c.k8sC, req); err != nil {
+				if _, err := k8sutils.SetSecret(ctx, c.k8sC, req); err != nil {
 					return nil, err
 				}
 				env.ValueFrom = &k8scorev1.EnvVarSource{

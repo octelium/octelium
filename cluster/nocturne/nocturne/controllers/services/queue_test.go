@@ -17,9 +17,11 @@
 package svccontroller
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"sync"
 	"sync/atomic"
@@ -87,6 +89,19 @@ func (s *tstServices) getOcteliumC() *fakeOcteliumC {
 				}
 			}
 			return nil, status.Error(codes.NotFound, "not found")
+		},
+		listService: func(ctx context.Context, in *rmetav1.ListOptions) (*corev1.ServiceList, error) {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			items := slices.SortedFunc(maps.Values(s.items), func(a, b *corev1.Service) int {
+				return cmp.Compare(a.Metadata.Name, b.Metadata.Name)
+			})
+			first := min(int(in.Page*in.ItemsPerPage), len(items))
+			last := min(first+int(in.ItemsPerPage), len(items))
+			return &corev1.ServiceList{
+				Items:            items[first:last],
+				ListResponseMeta: &metav1.ListResponseMeta{HasMore: last < len(items)},
+			}, nil
 		},
 	}}
 }
@@ -208,12 +223,12 @@ func TestControllerRetry(t *testing.T) {
 
 		require.Nil(t, c.OnAdd(t.Context(), broken))
 		require.Nil(t, c.OnAdd(t.Context(), healthy))
-		time.Sleep(time.Hour)
+		time.Sleep(resyncInterval - time.Second)
 		synctest.Wait()
 		assert.True(t, isDeployed(healthy))
 		assert.False(t, isDeployed(broken))
 		failed := getAttempts()
-		require.Greater(t, len(failed), 30)
+		require.Greater(t, len(failed), 10)
 		assert.Equal(t, retryMinInterval, failed[1].Sub(failed[0]))
 		assert.Equal(t, retryMaxInterval, failed[len(failed)-1].Sub(failed[len(failed)-2]))
 
@@ -224,7 +239,7 @@ func TestControllerRetry(t *testing.T) {
 		assert.Zero(t, c.queue.NumRequeues(broken.Metadata.Name))
 
 		count := len(getAttempts())
-		time.Sleep(time.Hour)
+		time.Sleep(resyncInterval / 4)
 		synctest.Wait()
 		assert.Len(t, getAttempts(), count)
 	})

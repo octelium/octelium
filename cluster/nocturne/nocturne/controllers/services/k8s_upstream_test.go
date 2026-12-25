@@ -1225,6 +1225,15 @@ func TestK8sUpstreamCleanupDeleteConflict(t *testing.T) {
 	assert.Equal(t, 1, deletes)
 }
 
+func changeTstK8sSecret(t *testing.T, k8sC *fakek8s.Clientset, name string) {
+	t.Helper()
+	sec, err := k8sC.CoreV1().Secrets(ns).Get(t.Context(), name, k8smetav1.GetOptions{})
+	require.Nil(t, err)
+	sec.StringData = map[string]string{"data": "previous"}
+	_, err = k8sC.CoreV1().Secrets(ns).Update(t.Context(), sec, k8smetav1.UpdateOptions{})
+	require.Nil(t, err)
+}
+
 func TestK8sUpstreamEnvironmentSecretErrors(t *testing.T) {
 	ctx := context.Background()
 	for _, tc := range []struct {
@@ -1253,6 +1262,7 @@ func TestK8sUpstreamEnvironmentSecretErrors(t *testing.T) {
 			if tc.verb == "get" || tc.verb == "update" {
 				_, err := c.getK8sUpstreamPod(ctx, cfg, svc, nil, owner)
 				assert.Nil(t, err)
+				changeTstK8sSecret(t, k8sC, name)
 			}
 			errTst := tc.lookup
 			if tc.verb != "" {
@@ -1355,6 +1365,9 @@ func TestK8sUpstreamEnvironmentSecretReconciliation(t *testing.T) {
 					} else if stage == "get" || stage == "update" {
 						_, err := c.getK8sUpstreamPod(ctx, cfg, svc, nil, owner)
 						assert.Nil(t, err)
+					}
+					if existing || stage == "get" || stage == "update" {
+						changeTstK8sSecret(t, k8sC, fmt.Sprintf("svc-env-%s-token-uid", svc.Metadata.Uid))
 					}
 					old := proto.Clone(svc).(*corev1.Service)
 					cfg.Upstream.GetContainer().Image = "nginx:replacement"
@@ -1761,7 +1774,9 @@ func TestK8sUpstreamCredentialIsolation(t *testing.T) {
 
 func TestK8sUpstreamCredentialUpgrade(t *testing.T) {
 	ctx := context.Background()
-	for _, failResource := range []string{"", "secrets", "deployments", "services"} {
+	for failResource, failVerb := range map[string]string{
+		"": "", "secrets": "create", "deployments": "update", "services": "get",
+	} {
 		t.Run("Failure/"+failResource, func(t *testing.T) {
 			c, svc, owner, k8sC := newTstUpstreamController(t)
 			configs := []*corev1.Service_Spec_Config{newTstContainerConfig("default"), newTstContainerConfig("named")}
@@ -1802,7 +1817,7 @@ func TestK8sUpstreamCredentialUpgrade(t *testing.T) {
 			fail := failResource != ""
 			if fail {
 				errTst := errors.New("could not migrate upstream credentials")
-				k8sC.PrependReactor("create", failResource, func(action k8stesting.Action) (bool, runtime.Object, error) {
+				k8sC.PrependReactor(failVerb, failResource, func(action k8stesting.Action) (bool, runtime.Object, error) {
 					return fail, nil, errTst
 				})
 				k8sC.ClearActions()

@@ -146,12 +146,21 @@ func (c *fakeOcteliumC) CoreC() rcorev1.ResourceServiceClient {
 
 type fakeCoreC struct {
 	rcorev1.ResourceServiceClient
-	getService func(context.Context, *rmetav1.GetOptions) (*corev1.Service, error)
+	getService  func(context.Context, *rmetav1.GetOptions) (*corev1.Service, error)
+	listService func(context.Context, *rmetav1.ListOptions) (*corev1.ServiceList, error)
 }
 
 func (c *fakeCoreC) GetService(ctx context.Context,
 	in *rmetav1.GetOptions, opts ...grpc.CallOption) (*corev1.Service, error) {
 	return c.getService(ctx, in)
+}
+
+func (c *fakeCoreC) ListService(ctx context.Context,
+	in *rmetav1.ListOptions, opts ...grpc.CallOption) (*corev1.ServiceList, error) {
+	if c.listService == nil {
+		return &corev1.ServiceList{}, nil
+	}
+	return c.listService(ctx, in)
 }
 
 func newTstService() *corev1.Service {
