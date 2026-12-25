@@ -18,6 +18,7 @@ package wg
 
 import (
 	"context"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -32,7 +33,10 @@ import (
 	gwtests "github.com/octelium/octelium/cluster/gwagent/internal/tests"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/vishvananda/netlink"
 	"go.uber.org/zap"
+	"golang.zx2c4.com/wireguard/wgctrl"
+	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
 func newTstFWCC() *corev1.ClusterConfig {
@@ -344,4 +348,178 @@ func TestEnsureFirewallCheckError(t *testing.T) {
 			strings.Contains(call, " -F ") || strings.Contains(call, " -X "),
 			"a failed check must not change the rules: %s", call)
 	}
+}
+
+func TestHasExpeditedRCU(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		val  string
+		want bool
+	}{
+		{name: "Expedited", val: "0\n", want: true},
+		{name: "Normal", val: "1\n"},
+		{name: "Empty"},
+		{name: "Invalid", val: "invalid\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "rcu_normal")
+			require.Nil(t, os.WriteFile(path, []byte(tc.val), 0600))
+			assert.Equal(t, tc.want, hasExpeditedRCU(path))
+		})
+	}
+
+	t.Run("NotFound", func(t *testing.T) {
+		assert.False(t, hasExpeditedRCU(filepath.Join(t.TempDir(), "rcu_normal")))
+	})
+}
+
+func TestCleanupDev(t *testing.T) {
+	if !isTstRoot(t) {
+		return
+	}
+
+	gwtests.LockGateway(t)
+
+	require.Nil(t, doCleanupDev())
+	t.Cleanup(func() { doCleanupDev() })
+
+	assertNoDev := func(t *testing.T) {
+		t.Helper()
+
+		_, err := netlink.LinkByName(devName)
+		assert.ErrorAs(t, err, &netlink.LinkNotFoundError{})
+	}
+
+	newDev := func(t *testing.T, peerCount int) (*wgctrl.Client, wgtypes.Key) {
+		t.Helper()
+
+		attrs := netlink.NewLinkAttrs()
+		attrs.Name = devName
+		require.Nil(t, netlink.LinkAdd(&netlink.Wireguard{LinkAttrs: attrs}))
+
+		l, err := netlink.LinkByName(devName)
+		require.Nil(t, err)
+		require.Nil(t, netlink.LinkSetUp(l))
+
+		client, err := wgctrl.New()
+		require.Nil(t, err)
+		t.Cleanup(func() { client.Close() })
+
+		privateKey, err := wgtypes.GeneratePrivateKey()
+		require.Nil(t, err)
+
+		var peers []wgtypes.PeerConfig
+		for i := range peerCount {
+			peerKey, err := wgtypes.GeneratePrivateKey()
+			require.Nil(t, err)
+			peers = append(peers, wgtypes.PeerConfig{
+				PublicKey: peerKey.PublicKey(),
+				AllowedIPs: []net.IPNet{
+					{
+						IP:   net.IPv4(100, 65, byte(i>>8), byte(i)),
+						Mask: net.CIDRMask(32, 32),
+					},
+				},
+			})
+		}
+
+		require.Nil(t, client.ConfigureDevice(devName, wgtypes.Config{
+			PrivateKey: &privateKey,
+			ListenPort: new(53820),
+			Peers:      peers,
+		}))
+
+		dev, err := client.Device(devName)
+		require.Nil(t, err)
+		require.Equal(t, peerCount, len(dev.Peers))
+
+		return client, privateKey
+	}
+
+	t.Run("NotFound", func(t *testing.T) {
+		require.Nil(t, doCleanupDev())
+		assertNoDev(t)
+		assert.ErrorIs(t, removeAllPeers(), os.ErrNotExist)
+	})
+
+	t.Run("RemoveAllPeers", func(t *testing.T) {
+		client, privateKey := newDev(t, 300)
+
+		require.Nil(t, removeAllPeers())
+
+		dev, err := client.Device(devName)
+		require.Nil(t, err)
+		assert.Equal(t, 0, len(dev.Peers))
+		assert.Equal(t, privateKey, dev.PrivateKey)
+		assert.Equal(t, 53820, dev.ListenPort)
+
+		require.Nil(t, doCleanupDev())
+		assertNoDev(t)
+	})
+
+	t.Run("ManyPeers", func(t *testing.T) {
+		if !hasExpeditedRCU(rcuNormalPath) {
+			t.Skip("Expedited RCU grace periods are not available")
+		}
+
+		newDev(t, 1000)
+
+		startedAt := time.Now()
+		require.Nil(t, doCleanupDev())
+		assert.Less(t, time.Since(startedAt), 5*time.Second)
+		assertNoDev(t)
+	})
+
+	t.Run("Restart", func(t *testing.T) {
+		gw := newTstFWGW("100.64.1.0/24", "fdee::100:0/112")
+		gw.Metadata = &metav1.Metadata{Name: "gw"}
+		gw.Status.Wireguard = &corev1.Gateway_Status_WireGuard{Port: 53820}
+
+		newDev(t, 300)
+
+		client, err := wgctrl.New()
+		require.Nil(t, err)
+		defer client.Close()
+
+		ipt, err := newIPTables()
+		require.Nil(t, err)
+
+		var rules [][]string
+		for i := range 2 {
+			privateKey, err := wgtypes.GeneratePrivateKey()
+			require.Nil(t, err)
+
+			require.Nil(t, (&Wg{client: client}).initWG(t.Context(), gw, newTstFWCC(), privateKey))
+
+			dev, err := client.Device(devName)
+			require.Nil(t, err)
+			assert.Equal(t, privateKey, dev.PrivateKey)
+			assert.Equal(t, 53820, dev.ListenPort)
+			assert.Equal(t, 0, len(dev.Peers))
+
+			if i == 0 {
+				rules = listTstFW(t, ipt.iptv4)
+				peerKey, err := wgtypes.GeneratePrivateKey()
+				require.Nil(t, err)
+				require.Nil(t, client.ConfigureDevice(devName, wgtypes.Config{
+					Peers: []wgtypes.PeerConfig{{PublicKey: peerKey.PublicKey()}},
+				}))
+				continue
+			}
+
+			assert.Equal(t, rules, listTstFW(t, ipt.iptv4))
+		}
+
+		require.Nil(t, doCleanupDev())
+		assertNoDev(t)
+	})
+
+	t.Run("NotWireGuard", func(t *testing.T) {
+		attrs := netlink.NewLinkAttrs()
+		attrs.Name = devName
+		require.Nil(t, netlink.LinkAdd(&netlink.Dummy{LinkAttrs: attrs}))
+
+		require.Nil(t, doCleanupDev())
+		assertNoDev(t)
+	})
 }

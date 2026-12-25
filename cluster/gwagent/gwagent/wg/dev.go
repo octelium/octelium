@@ -21,6 +21,7 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 
@@ -35,9 +36,13 @@ import (
 	"golang.zx2c4.com/wireguard/device"
 	"golang.zx2c4.com/wireguard/ipc"
 	"golang.zx2c4.com/wireguard/tun"
+	"golang.zx2c4.com/wireguard/wgctrl"
+	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 )
 
 const devName = "octelium-wg"
+const linkTypeWireGuard = "wireguard"
+const rcuNormalPath = "/sys/kernel/rcu_normal"
 const fwChain = "octelium-wg-fw"
 const inputChain = "octelium-wg-in"
 const tableFilter = "filter"
@@ -73,11 +78,40 @@ func doCleanupDev() error {
 		return err
 	}
 
+	if l.Type() == linkTypeWireGuard && hasExpeditedRCU(rcuNormalPath) {
+		zap.L().Debug("Removing all peers before removing the wg dev")
+		if err := removeAllPeers(); err != nil {
+			zap.L().Warn("Could not remove all peers. Removing the wg dev anyway", zap.Error(err))
+		}
+	}
+
 	if err := netlink.LinkDel(l); err != nil {
 		return err
 	}
 	zap.L().Debug("Successfully cleaned up existing WireGuard dev")
 	return nil
+}
+
+func hasExpeditedRCU(path string) bool {
+	val, err := os.ReadFile(path)
+	if err != nil {
+		zap.L().Debug("Could not read the RCU mode", zap.Error(err))
+		return false
+	}
+
+	return strings.TrimSpace(string(val)) == "0"
+}
+
+func removeAllPeers() error {
+	client, err := wgctrl.New()
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+
+	return client.ConfigureDevice(devName, wgtypes.Config{
+		ReplacePeers: true,
+	})
 }
 
 func (wg *Wg) initializeDev(gw *corev1.Gateway, cc *corev1.ClusterConfig) error {
@@ -110,7 +144,7 @@ func (wg *Wg) initializeDev(gw *corev1.Gateway, cc *corev1.ClusterConfig) error 
 
 	{
 
-		link := wgLink{attr: netlink.NewLinkAttrs(), linkType: "wireguard"}
+		link := wgLink{attr: netlink.NewLinkAttrs(), linkType: linkTypeWireGuard}
 		link.attr.Name = name
 		link.attr.MTU = ucorev1.ToClusterConfig(cc).GetDevMTUWireGuard()
 
