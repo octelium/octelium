@@ -42,8 +42,12 @@ import (
 	"google.golang.org/protobuf/proto"
 	batchv1 "k8s.io/api/batch/v1"
 	corek8s "k8s.io/api/core/v1"
+	k8serr "k8s.io/apimachinery/pkg/api/errors"
 	k8smetav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	fakek8s "k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 type upgradeTestClient struct {
@@ -705,6 +709,66 @@ func TestUpgradeRetryPolicy(t *testing.T) {
 			} else {
 				assert.Equal(t, 1, calls)
 			}
+		})
+	}
+}
+
+func TestUpgradeOrphanedGatewaysE2E(t *testing.T) {
+	for _, isUnavailable := range []bool{false, true} {
+		t.Run(fmt.Sprintf("unavailable-%t", isUnavailable), func(t *testing.T) {
+			f := newInitializationFixture(t)
+			require.NoError(t, f.genesis.RunInit(t.Context(), nil))
+			coreC := f.genesis.octeliumC.CoreC()
+			region, err := coreC.GetRegion(t.Context(), &rmetav1.GetOptions{Name: "default"})
+			require.NoError(t, err)
+			c := f.client.K8sC.(*fakek8s.Clientset)
+			node := &corek8s.Node{ObjectMeta: k8smetav1.ObjectMeta{Name: "upgrade-node", UID: "upgrade-node-uid"}}
+			require.NoError(t, c.Tracker().Add(node))
+
+			createGateway := func(name, nodeUID string, regionRef *metav1.ObjectReference) *corev1.Gateway {
+				gw, err := coreC.CreateGateway(t.Context(), &corev1.Gateway{
+					Metadata: &metav1.Metadata{Name: name},
+					Spec:     &corev1.Gateway_Spec{},
+					Status: &corev1.Gateway_Status{
+						RegionRef: regionRef,
+						NodeRef:   &metav1.ObjectReference{Name: node.Name, Uid: nodeUID},
+					},
+				})
+				require.NoError(t, err)
+				return gw
+			}
+			getGateways := func(ctx context.Context) []string {
+				gwList, err := coreC.ListGateway(ctx, &rmetav1.ListOptions{})
+				require.NoError(t, err)
+				var ret []string
+				for _, gw := range gwList.Items {
+					ret = append(ret, gw.Metadata.Name)
+				}
+				return ret
+			}
+			createGateway("gw-current", string(node.UID), umetav1.GetObjectReference(region))
+			createGateway("gw-orphaned", "old-uid", umetav1.GetObjectReference(region))
+			createGateway("gw-other-region", "other-uid", &metav1.ObjectReference{Name: "region-1", Uid: vutils.UUIDv4()})
+
+			expected := []string{"gw-current", "gw-other-region"}
+			if isUnavailable {
+				expected = []string{"gw-current", "gw-orphaned", "gw-other-region"}
+				c.PrependReactor("get", "nodes", func(k8stesting.Action) (bool, runtime.Object, error) {
+					return true, nil, k8serr.NewServiceUnavailable("injected failure")
+				})
+			}
+
+			var atGatewayAgent []string
+			c.PrependReactor("update", "daemonsets", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				if action.(k8stesting.UpdateAction).GetObject().(k8smetav1.Object).GetName() == "octelium-gwagent" {
+					atGatewayAgent = getGateways(t.Context())
+				}
+				return false, nil, nil
+			})
+
+			require.NoError(t, f.genesis.RunUpgrade(t.Context(), nil))
+			assert.ElementsMatch(t, expected, atGatewayAgent)
+			assert.ElementsMatch(t, expected, getGateways(t.Context()))
 		})
 	}
 }

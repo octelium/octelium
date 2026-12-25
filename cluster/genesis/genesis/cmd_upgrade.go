@@ -23,11 +23,13 @@ import (
 
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
+	"github.com/octelium/octelium/cluster/common/gwutils"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/urscsrv"
 	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/cluster/genesis/genesis/components"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
+	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/octelium/octelium/pkg/grpcerr"
 	"github.com/octelium/octelium/pkg/utils/ldflags"
@@ -37,6 +39,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
+	k8scorev1 "k8s.io/api/core/v1"
 	k8smetav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/util/retry"
@@ -118,6 +121,12 @@ func (g *Genesis) RunUpgrade(ctx context.Context, o *UpgradeOpts) error {
 		}
 	}
 
+	if err := retryUpgrade(ctx, func(ctx context.Context) error {
+		return g.deleteOrphanedGateways(ctx, regionV)
+	}); err != nil {
+		zap.L().Warn("Could not delete the Gateways of already deleted nodes", zap.Error(err))
+	}
+
 	zap.L().Debug("Installing components")
 
 	if err := g.installComponents(ctx,
@@ -154,6 +163,20 @@ func (g *Genesis) RunUpgrade(ctx context.Context, o *UpgradeOpts) error {
 	zap.L().Info("Upgrade successfully completed...")
 
 	return nil
+}
+
+func (g *Genesis) deleteOrphanedGateways(ctx context.Context, region *corev1.Region) error {
+	nodeList, err := g.k8sC.CoreV1().Nodes().List(ctx, k8smetav1.ListOptions{})
+	if err != nil {
+		return err
+	}
+
+	nodes := make([]*k8scorev1.Node, 0, len(nodeList.Items))
+	for i := range nodeList.Items {
+		nodes = append(nodes, &nodeList.Items[i])
+	}
+
+	return gwutils.DeleteOrphanedGateways(ctx, g.octeliumC, g.k8sC, umetav1.GetObjectReference(region), nodes)
 }
 
 func (g *Genesis) upgradeClusterResources(ctx context.Context, clusterCfg *corev1.ClusterConfig, region *corev1.Region) error {

@@ -448,6 +448,11 @@ func getAvailableGatewayIndex(ctx context.Context,
 			}
 		}
 
+		if count := len(takenIdx) + 1; count*4 > maxIdx*3 {
+			zap.L().Warn("The Region is running out of Gateway indexes",
+				zap.String("region", regionRef.Name), zap.Int("count", count), zap.Int("max", maxIdx))
+		}
+
 		return nodeIdx, nil
 	}
 

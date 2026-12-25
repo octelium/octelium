@@ -19,6 +19,7 @@ package nodecontroller
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 
 	octeliumcorev1 "github.com/octelium/octelium/apis/main/corev1"
@@ -42,6 +43,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	coreinformers "k8s.io/client-go/informers/core/v1"
 	fakek8s "k8s.io/client-go/kubernetes/fake"
+	corelisters "k8s.io/client-go/listers/core/v1"
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 )
@@ -281,6 +283,7 @@ func (c *fakeOcteliumC) CoreC() rcorev1.ResourceServiceClient {
 
 type fakeCoreC struct {
 	rcorev1.ResourceServiceClient
+	mu        sync.Mutex
 	gateways  []*octeliumcorev1.Gateway
 	listErr   error
 	deleteErr error
@@ -289,11 +292,15 @@ type fakeCoreC struct {
 
 func (c *fakeCoreC) ListGateway(ctx context.Context,
 	in *rmetav1.ListOptions, opts ...grpc.CallOption) (*octeliumcorev1.GatewayList, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	return &octeliumcorev1.GatewayList{Items: c.gateways}, c.listErr
 }
 
 func (c *fakeCoreC) DeleteGateway(ctx context.Context,
 	in *rmetav1.DeleteOptions, opts ...grpc.CallOption) (*rmetav1.OperationResult, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.deleted = append(c.deleted, in.Uid)
 	return nil, c.deleteErr
 }
@@ -305,6 +312,10 @@ type fakeNodeInformer struct {
 
 func (i *fakeNodeInformer) Informer() cache.SharedIndexInformer {
 	return i.informer
+}
+
+func (i *fakeNodeInformer) Lister() corelisters.NodeLister {
+	return corelisters.NewNodeLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}))
 }
 
 type fakeInformer struct {
@@ -328,7 +339,7 @@ func TestNodeEvents(t *testing.T) {
 	k8sC := fakek8s.NewSimpleClientset(node.DeepCopy())
 	coreC := &fakeCoreC{}
 	informer := &fakeNodeInformer{informer: &fakeInformer{}}
-	NewController(k8sC, &fakeOcteliumC{coreC: coreC}, informer)
+	NewController(k8sC, &fakeOcteliumC{coreC: coreC}, informer, &metav1.ObjectReference{Uid: "region-uid"})
 	handler := informer.informer.handler
 	handler.OnAdd(node, false)
 	current, err := k8sC.CoreV1().Nodes().Get(ctx, node.Name, k8smetav1.GetOptions{})
@@ -358,6 +369,21 @@ func TestNodeEvents(t *testing.T) {
 		Status:   &octeliumcorev1.Gateway_Status{NodeRef: &metav1.ObjectReference{Uid: string(node.UID)}},
 	}}
 	handler.OnDelete(current)
+	assert.Equal(t, []string{"gateway-uid"}, coreC.deleted)
+
+	coreC.deleted = nil
+	handler.OnDelete(cache.DeletedFinalStateUnknown{Key: "node", Obj: "node"})
+	assert.Empty(t, coreC.deleted)
+	handler.OnDelete(cache.DeletedFinalStateUnknown{Key: "node", Obj: current})
+	assert.Equal(t, []string{"gateway-uid"}, coreC.deleted)
+
+	coreC.deleted = nil
+	updated := current.DeepCopy()
+	updated.ResourceVersion = "3"
+	handler.OnUpdate(current, updated)
+	assert.Empty(t, coreC.deleted)
+	updated.UID = "node-uid-new"
+	handler.OnUpdate(current, updated)
 	assert.Equal(t, []string{"gateway-uid"}, coreC.deleted)
 
 	coreC.listErr = errors.New("could not list Gateways")
@@ -391,7 +417,7 @@ func TestNodeErrors(t *testing.T) {
 			assert.Nil(t, k8sC.Tracker().Update(corev1.SchemeGroupVersion.WithResource("nodes"), registered, ""))
 			assert.ErrorIs(t, untaintNode(ctx, k8sC, registered), errTst)
 			informer := &fakeNodeInformer{informer: &fakeInformer{}}
-			NewController(k8sC, &fakeOcteliumC{coreC: &fakeCoreC{}}, informer)
+			NewController(k8sC, &fakeOcteliumC{coreC: &fakeCoreC{}}, informer, &metav1.ObjectReference{Uid: "region-uid"})
 			registered.ResourceVersion = "2"
 			informer.informer.handler.OnAdd(registered, false)
 			informer.informer.handler.OnUpdate(node, registered)

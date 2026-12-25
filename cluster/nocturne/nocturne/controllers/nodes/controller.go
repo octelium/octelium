@@ -23,6 +23,7 @@ import (
 	"go.uber.org/zap"
 	coreinformers "k8s.io/client-go/informers/core/v1"
 	"k8s.io/client-go/kubernetes"
+	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/retry"
 
@@ -30,15 +31,33 @@ import (
 	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/pkg/grpcerr"
 
+	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	corev1 "k8s.io/api/core/v1"
 	k8smetav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
+type Controller struct {
+	k8sC       kubernetes.Interface
+	octeliumC  octeliumc.ClientInterface
+	regionRef  *metav1.ObjectReference
+	nodeLister corelisters.NodeLister
+	nodeSynced cache.InformerSynced
+}
+
 func NewController(
 	k8sC kubernetes.Interface,
 	octeliumC octeliumc.ClientInterface,
-	nodeInformer coreinformers.NodeInformer) {
+	nodeInformer coreinformers.NodeInformer,
+	regionRef *metav1.ObjectReference) *Controller {
+
+	c := &Controller{
+		k8sC:       k8sC,
+		octeliumC:  octeliumC,
+		regionRef:  regionRef,
+		nodeLister: nodeInformer.Lister(),
+		nodeSynced: nodeInformer.Informer().HasSynced,
+	}
 
 	nodeInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj any) {
@@ -77,6 +96,12 @@ func NewController(
 				return
 			}
 
+			if oldNode.UID != newNode.UID {
+				if err := deleteGWs(ctx, octeliumC, oldNode); err != nil {
+					zap.L().Warn("Could not deleteGWs", zap.String("node", oldNode.Name), zap.Error(err))
+				}
+			}
+
 			if err := taintNode(ctx, k8sC, octeliumC, newNode); err != nil {
 				zap.L().Warn("Could not taint Gateway node",
 					zap.String("node", newNode.Name), zap.Error(err))
@@ -94,7 +119,14 @@ func NewController(
 
 			node, ok := obj.(*corev1.Node)
 			if !ok {
-				return
+				tombstone, ok := obj.(cache.DeletedFinalStateUnknown)
+				if !ok {
+					return
+				}
+				node, ok = tombstone.Obj.(*corev1.Node)
+				if !ok {
+					return
+				}
 			}
 
 			if err := deleteGWs(ctx, octeliumC, node); err != nil {
@@ -102,6 +134,8 @@ func NewController(
 			}
 		},
 	})
+
+	return c
 }
 
 func deleteGWs(ctx context.Context, octeliumC octeliumc.ClientInterface, node *corev1.Node) error {

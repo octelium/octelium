@@ -39,6 +39,8 @@ import (
 	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -912,6 +914,42 @@ func TestGetAvailableGatewayIndex(t *testing.T) {
 		_, err := getAvailableGatewayIndex(t.Context(), client, cc, 0, regionRef)
 		assert.NotNil(t, err)
 	})
+}
+
+func TestGatewayIndexWarning(t *testing.T) {
+	cc := fakeClusterConfig("100.64.0.0/10", "", corev1.ClusterConfig_Status_NetworkConfig_V4_ONLY, 4, 4)
+	regionRef := &metav1.ObjectReference{Name: "region-1", Uid: vutils.UUIDv4()}
+
+	for _, tc := range []struct {
+		count    int
+		expected int
+	}{
+		{count: 0},
+		{count: 11},
+		{count: 12, expected: 1},
+		{count: 15, expected: 1},
+	} {
+		t.Run(fmt.Sprintf("%d", tc.count), func(t *testing.T) {
+			core, observed := observer.New(zap.WarnLevel)
+			t.Cleanup(zap.ReplaceGlobals(zap.New(core)))
+			client := &tstGatewayClient{core: &tstGatewayCoreClient{
+				listFn: func(context.Context, *rmetav1.ListOptions) (*corev1.GatewayList, error) {
+					ret := &corev1.GatewayList{}
+					for i := range tc.count {
+						ret.Items = append(ret.Items, &corev1.Gateway{
+							Metadata: &metav1.Metadata{Name: fmt.Sprintf("gw-%d", i)},
+							Status:   &corev1.Gateway_Status{Index: new(int32(i))},
+						})
+					}
+					return ret, nil
+				},
+			}}
+			idx, err := getAvailableGatewayIndex(t.Context(), client, cc, 0, regionRef)
+			require.Nil(t, err)
+			assert.Equal(t, tc.count, idx)
+			assert.Equal(t, tc.expected, observed.FilterMessage("The Region is running out of Gateway indexes").Len())
+		})
+	}
 }
 
 func TestGetGateway(t *testing.T) {

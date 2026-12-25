@@ -75,7 +75,8 @@ func Run(ctx context.Context) error {
 		umetav1.GetObjectReference(region))
 	k8ssecretcontroller.NewController(k8sC, octeliumC, kubeInformerFactory.Core().V1().Secrets())
 	k8sservicecontroller.NewController(k8sC, octeliumC, kubeInformerFactory.Core().V1().Services())
-	nodecontroller.NewController(k8sC, octeliumC, nodeInformerFactory.Core().V1().Nodes())
+	nodeCtl := nodecontroller.NewController(k8sC, octeliumC, nodeInformerFactory.Core().V1().Nodes(),
+		umetav1.GetObjectReference(region))
 
 	svcCtl := svccontroller.NewController(octeliumC, k8sC)
 
@@ -97,6 +98,7 @@ func Run(ctx context.Context) error {
 	nodeInformerFactory.Start(stopCh)
 
 	go podCtl.Run(ctx, 2)
+	go nodeCtl.Run(ctx)
 	go svcCtl.Run(ctx, 8)
 
 	if err := runUserAndDeviceControllers(ctx, octeliumC,
