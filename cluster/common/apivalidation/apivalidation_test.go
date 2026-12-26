@@ -383,31 +383,46 @@ func TestValidatePolicyRuleAction(t *testing.T) {
 	}
 }
 
-func TestValidatePolicyRuleActionUserType(t *testing.T) {
-	validate := func(userType corev1.Policy_Spec_Rule_Action_StepUp_UserType) error {
+func TestValidatePolicyRuleActionUserTypes(t *testing.T) {
+	const (
+		human    = corev1.User_Spec_HUMAN
+		workload = corev1.User_Spec_WORKLOAD
+	)
+
+	validate := func(userTypes []corev1.User_Spec_Type) error {
 		return ValidatePolicyRuleAction(&corev1.Policy_Spec_Rule{
 			Effect: corev1.Policy_Spec_Rule_DENY,
 			Action: &corev1.Policy_Spec_Rule_Action{
 				Type: &corev1.Policy_Spec_Rule_Action_StepUp_{
 					StepUp: &corev1.Policy_Spec_Rule_Action_StepUp{
 						AuthenticatorTypes: []corev1.Authenticator_Status_Type{corev1.Authenticator_Status_FIDO},
-						UserType:           userType,
+						UserTypes:          userTypes,
 					},
 				},
 			},
 		})
 	}
 
-	for _, userType := range []corev1.Policy_Spec_Rule_Action_StepUp_UserType{
-		corev1.Policy_Spec_Rule_Action_StepUp_USER_TYPE_UNSET,
-		corev1.Policy_Spec_Rule_Action_StepUp_HUMAN,
-		corev1.Policy_Spec_Rule_Action_StepUp_ALL,
+	for _, userTypes := range [][]corev1.User_Spec_Type{
+		nil,
+		{},
+		{human},
+		{workload},
+		{human, workload},
+		{workload, human},
 	} {
-		assert.Nil(t, validate(userType), "%s", userType)
+		assert.Nil(t, validate(userTypes), "%+v", userTypes)
 	}
 
-	for _, userType := range []corev1.Policy_Spec_Rule_Action_StepUp_UserType{-1, 3, 1000} {
-		assert.True(t, grpcerr.IsInvalidArg(validate(userType)), "%s", userType)
+	for _, userTypes := range [][]corev1.User_Spec_Type{
+		{corev1.User_Spec_TYPE_UNKNOWN},
+		{human, corev1.User_Spec_TYPE_UNKNOWN},
+		{-1},
+		{3},
+		{human, human},
+		{human, workload, human},
+	} {
+		assert.True(t, grpcerr.IsInvalidArg(validate(userTypes)), "%+v", userTypes)
 	}
 }
 

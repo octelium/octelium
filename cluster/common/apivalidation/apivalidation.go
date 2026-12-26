@@ -726,12 +726,16 @@ func validatePolicyRuleStepUp(rule *corev1.Policy_Spec_Rule) error {
 		}
 	}
 
-	switch stepUp.UserType {
-	case corev1.Policy_Spec_Rule_Action_StepUp_USER_TYPE_UNSET,
-		corev1.Policy_Spec_Rule_Action_StepUp_HUMAN,
-		corev1.Policy_Spec_Rule_Action_StepUp_ALL:
-	default:
-		return grpcutils.InvalidArg("Invalid stepUp User type")
+	for i, typ := range stepUp.UserTypes {
+		switch typ {
+		case corev1.User_Spec_HUMAN, corev1.User_Spec_WORKLOAD:
+		default:
+			return grpcutils.InvalidArg("Invalid stepUp User type")
+		}
+
+		if slices.Contains(stepUp.UserTypes[:i], typ) {
+			return grpcutils.InvalidArg("Duplicate stepUp User type: %s", typ)
+		}
 	}
 
 	return nil

@@ -32,24 +32,22 @@ func getStepUp(rule *corev1.Policy_Spec_Rule) *corev1.Policy_Spec_Rule_Action_St
 	return rule.Action.GetStepUp()
 }
 
-func isWorkloadUser(reqCtxMap map[string]any) bool {
+func getUserType(reqCtxMap map[string]any) corev1.User_Spec_Type {
 	usr, _ := reqCtxMap["user"].(map[string]any)
 	spec, _ := usr["spec"].(map[string]any)
+	typ, _ := spec["type"].(string)
 
-	return spec["type"] == corev1.User_Spec_WORKLOAD.String()
+	return corev1.User_Spec_Type(corev1.User_Spec_Type_value[typ])
 }
 
-func isStepUpIgnored(stepUp *corev1.Policy_Spec_Rule_Action_StepUp, isWorkload bool) bool {
-	if !isWorkload {
+func isStepUpIgnored(stepUp *corev1.Policy_Spec_Rule_Action_StepUp, userType corev1.User_Spec_Type) bool {
+	switch {
+	case userType == corev1.User_Spec_TYPE_UNKNOWN:
 		return false
-	}
-
-	switch stepUp.UserType {
-	case corev1.Policy_Spec_Rule_Action_StepUp_USER_TYPE_UNSET,
-		corev1.Policy_Spec_Rule_Action_StepUp_HUMAN:
-		return true
+	case len(stepUp.UserTypes) == 0:
+		return userType != corev1.User_Spec_HUMAN
 	default:
-		return false
+		return !slices.Contains(stepUp.UserTypes, userType)
 	}
 }
 

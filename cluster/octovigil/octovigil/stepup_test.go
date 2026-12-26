@@ -319,16 +319,16 @@ func TestAuthorizationStepUp(t *testing.T) {
 	assert.Nil(t, resp.Reason.Details.GetPolicyMatch().StepUp)
 }
 
-func newTstUserTypeRule(userType corev1.Policy_Spec_Rule_Action_StepUp_UserType,
+func newTstUserTypesRule(userTypes []corev1.User_Spec_Type,
 	types ...corev1.Authenticator_Status_Type) *corev1.Policy_Spec_Rule {
 	ret := newTstStepUpRule("step-up", 0, &metav1.Duration{
 		Type: &metav1.Duration_Minutes{Minutes: 15},
 	}, types...)
-	ret.Action.GetStepUp().UserType = userType
+	ret.Action.GetStepUp().UserTypes = userTypes
 	return ret
 }
 
-func TestStepUpUserType(t *testing.T) {
+func TestStepUpUserTypes(t *testing.T) {
 	srv, _ := newAuthorizationService(t)
 
 	const (
@@ -337,10 +337,8 @@ func TestStepUpUserType(t *testing.T) {
 		tpm      = corev1.Authenticator_Status_TPM
 		allow    = corev1.Policy_Spec_Rule_ALLOW
 		deny     = corev1.Policy_Spec_Rule_DENY
-		unset    = corev1.Policy_Spec_Rule_Action_StepUp_USER_TYPE_UNSET
-		human    = corev1.Policy_Spec_Rule_Action_StepUp_HUMAN
-		all      = corev1.Policy_Spec_Rule_Action_StepUp_ALL
-		unknown  = corev1.Policy_Spec_Rule_Action_StepUp_UserType(1000)
+		unknown  = corev1.User_Spec_TYPE_UNKNOWN
+		human    = corev1.User_Spec_HUMAN
 		workload = corev1.User_Spec_WORKLOAD
 	)
 
@@ -352,6 +350,9 @@ func TestStepUpUserType(t *testing.T) {
 	clientless := &corev1.Session{Status: &corev1.Session_Status{Type: corev1.Session_Status_CLIENTLESS}}
 
 	allowRule := newTstRule("allow", 1, allow)
+	humans := []corev1.User_Spec_Type{human}
+	workloads := []corev1.User_Spec_Type{workload}
+	both := []corev1.User_Spec_Type{human, workload}
 
 	for _, tc := range []struct {
 		name     string
@@ -362,38 +363,52 @@ func TestStepUpUserType(t *testing.T) {
 		ruleName string
 		isStepUp bool
 	}{
-		{"HUMAN with unset", corev1.User_Spec_HUMAN, client, []*corev1.Policy_Spec_Rule{
-			newTstUserTypeRule(unset, fido, totp), allowRule}, deny, "step-up", true},
-		{"HUMAN with HUMAN", corev1.User_Spec_HUMAN, client, []*corev1.Policy_Spec_Rule{
-			newTstUserTypeRule(human, fido, totp), allowRule}, deny, "step-up", true},
-		{"HUMAN with ALL", corev1.User_Spec_HUMAN, client, []*corev1.Policy_Spec_Rule{
-			newTstUserTypeRule(all, fido, totp), allowRule}, deny, "step-up", true},
-		{"HUMAN with an unsupported Session", corev1.User_Spec_HUMAN, clientless, []*corev1.Policy_Spec_Rule{
-			newTstUserTypeRule(unset, fido, totp), allowRule}, deny, "step-up", false},
-		{"unknown User type", corev1.User_Spec_TYPE_UNKNOWN, clientless, []*corev1.Policy_Spec_Rule{
-			newTstUserTypeRule(unset, fido, totp), allowRule}, deny, "step-up", false},
-		{"WORKLOAD with unset", workload, client, []*corev1.Policy_Spec_Rule{
-			newTstUserTypeRule(unset, fido, totp), allowRule}, allow, "allow", false},
+		{"HUMAN with nil", human, client, []*corev1.Policy_Spec_Rule{
+			newTstUserTypesRule(nil, fido, totp), allowRule}, deny, "step-up", true},
+		{"HUMAN with an empty list", human, client, []*corev1.Policy_Spec_Rule{
+			newTstUserTypesRule([]corev1.User_Spec_Type{}, fido, totp), allowRule}, deny, "step-up", true},
+		{"HUMAN with HUMAN", human, client, []*corev1.Policy_Spec_Rule{
+			newTstUserTypesRule(humans, fido, totp), allowRule}, deny, "step-up", true},
+		{"HUMAN with WORKLOAD", human, client, []*corev1.Policy_Spec_Rule{
+			newTstUserTypesRule(workloads, fido, totp), allowRule}, allow, "allow", false},
+		{"HUMAN with both", human, client, []*corev1.Policy_Spec_Rule{
+			newTstUserTypesRule(both, fido, totp), allowRule}, deny, "step-up", true},
+		{"HUMAN with an unsupported Session", human, clientless, []*corev1.Policy_Spec_Rule{
+			newTstUserTypesRule(nil, fido, totp), allowRule}, deny, "step-up", false},
+		{"unknown User type with nil", unknown, clientless, []*corev1.Policy_Spec_Rule{
+			newTstUserTypesRule(nil, fido, totp), allowRule}, deny, "step-up", false},
+		{"unknown User type with HUMAN", unknown, clientless, []*corev1.Policy_Spec_Rule{
+			newTstUserTypesRule(humans, fido, totp), allowRule}, deny, "step-up", false},
+		{"unknown User type with WORKLOAD", unknown, clientless, []*corev1.Policy_Spec_Rule{
+			newTstUserTypesRule(workloads, fido, totp), allowRule}, deny, "step-up", false},
+		{"WORKLOAD with nil", workload, client, []*corev1.Policy_Spec_Rule{
+			newTstUserTypesRule(nil, fido, totp), allowRule}, allow, "allow", false},
+		{"WORKLOAD with an empty list", workload, client, []*corev1.Policy_Spec_Rule{
+			newTstUserTypesRule([]corev1.User_Spec_Type{}, fido, totp), allowRule}, allow, "allow", false},
 		{"WORKLOAD with HUMAN", workload, client, []*corev1.Policy_Spec_Rule{
-			newTstUserTypeRule(human, fido, totp), allowRule}, allow, "allow", false},
-		{"clientless WORKLOAD with unset", workload, clientless, []*corev1.Policy_Spec_Rule{
-			newTstUserTypeRule(unset, fido, totp), allowRule}, allow, "allow", false},
+			newTstUserTypesRule(humans, fido, totp), allowRule}, allow, "allow", false},
+		{"clientless WORKLOAD with nil", workload, clientless, []*corev1.Policy_Spec_Rule{
+			newTstUserTypesRule(nil, fido, totp), allowRule}, allow, "allow", false},
 		{"WORKLOAD without an ALLOW", workload, client, []*corev1.Policy_Spec_Rule{
-			newTstUserTypeRule(unset, fido, totp)}, deny, "", false},
+			newTstUserTypesRule(nil, fido, totp)}, deny, "", false},
 		{"WORKLOAD with a DENY", workload, client, []*corev1.Policy_Spec_Rule{
-			newTstUserTypeRule(unset, fido, totp), newTstRule("deny", 0, deny), allowRule}, deny, "deny", false},
-		{"WORKLOAD with ALL", workload, client, []*corev1.Policy_Spec_Rule{
-			newTstUserTypeRule(all, fido, totp), allowRule}, deny, "step-up", false},
-		{"WORKLOAD with an unknown UserType", workload, client, []*corev1.Policy_Spec_Rule{
-			newTstUserTypeRule(unknown, fido, totp), allowRule}, deny, "step-up", false},
-		{"WORKLOAD with ALL and a TPM", workload, client, []*corev1.Policy_Spec_Rule{
-			newTstUserTypeRule(all, fido, tpm), allowRule}, deny, "step-up", true},
-		{"WORKLOAD with ALL and a satisfied TPM", workload, clientTPM, []*corev1.Policy_Spec_Rule{
-			newTstUserTypeRule(all, fido, tpm), allowRule}, allow, "allow", false},
-		{"clientless WORKLOAD with ALL and a TPM", workload, clientless, []*corev1.Policy_Spec_Rule{
-			newTstUserTypeRule(all, fido, tpm), allowRule}, deny, "step-up", false},
-		{"WORKLOAD with unset and ALL", workload, client, []*corev1.Policy_Spec_Rule{
-			newTstUserTypeRule(unset, totp), newTstUserTypeRule(all, tpm), allowRule}, deny, "step-up", true},
+			newTstUserTypesRule(nil, fido, totp), newTstRule("deny", 0, deny), allowRule}, deny, "deny", false},
+		{"WORKLOAD with WORKLOAD", workload, client, []*corev1.Policy_Spec_Rule{
+			newTstUserTypesRule(workloads, fido, totp), allowRule}, deny, "step-up", false},
+		{"WORKLOAD with both", workload, client, []*corev1.Policy_Spec_Rule{
+			newTstUserTypesRule(both, fido, totp), allowRule}, deny, "step-up", false},
+		{"WORKLOAD with WORKLOAD and a TPM", workload, client, []*corev1.Policy_Spec_Rule{
+			newTstUserTypesRule(workloads, tpm), allowRule}, deny, "step-up", true},
+		{"WORKLOAD with both and a TPM", workload, client, []*corev1.Policy_Spec_Rule{
+			newTstUserTypesRule(both, fido, tpm), allowRule}, deny, "step-up", true},
+		{"WORKLOAD with both and a satisfied TPM", workload, clientTPM, []*corev1.Policy_Spec_Rule{
+			newTstUserTypesRule(both, fido, tpm), allowRule}, allow, "allow", false},
+		{"clientless WORKLOAD with both and a TPM", workload, clientless, []*corev1.Policy_Spec_Rule{
+			newTstUserTypesRule(both, fido, tpm), allowRule}, deny, "step-up", false},
+		{"HUMAN with a rule per User type", human, clientTPM, []*corev1.Policy_Spec_Rule{
+			newTstUserTypesRule(humans, totp), newTstUserTypesRule(workloads, tpm), allowRule}, deny, "step-up", true},
+		{"WORKLOAD with a rule per User type", workload, clientTPM, []*corev1.Policy_Spec_Rule{
+			newTstUserTypesRule(humans, totp), newTstUserTypesRule(workloads, tpm), allowRule}, allow, "allow", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var rules []*policyRule
@@ -416,7 +431,7 @@ func TestStepUpUserType(t *testing.T) {
 	}
 }
 
-func TestIsWorkloadUser(t *testing.T) {
+func TestGetUserType(t *testing.T) {
 	for _, reqCtxMap := range []map[string]any{
 		nil,
 		{},
@@ -424,37 +439,45 @@ func TestIsWorkloadUser(t *testing.T) {
 		{"user": map[string]any{}},
 		{"user": map[string]any{"spec": "WORKLOAD"}},
 		{"user": map[string]any{"spec": map[string]any{}}},
-		{"user": map[string]any{"spec": map[string]any{"type": "HUMAN"}}},
+		{"user": map[string]any{"spec": map[string]any{"type": "UNSUPPORTED"}}},
 		{"user": map[string]any{"spec": map[string]any{"type": []any{"WORKLOAD"}}}},
 	} {
-		assert.False(t, isWorkloadUser(reqCtxMap), "%+v", reqCtxMap)
+		assert.Equal(t, corev1.User_Spec_TYPE_UNKNOWN, getUserType(reqCtxMap), "%+v", reqCtxMap)
 	}
 
-	assert.True(t, isWorkloadUser(map[string]any{
-		"user": map[string]any{"spec": map[string]any{"type": "WORKLOAD"}},
-	}))
+	for _, userType := range []corev1.User_Spec_Type{
+		corev1.User_Spec_HUMAN,
+		corev1.User_Spec_WORKLOAD,
+	} {
+		assert.Equal(t, userType, getUserType(map[string]any{
+			"user": map[string]any{"spec": map[string]any{"type": userType.String()}},
+		}))
+	}
 }
 
-func TestAuthorizationStepUpUserType(t *testing.T) {
+func TestAuthorizationStepUpUserTypes(t *testing.T) {
 	srv, coreC := newAuthorizationService(t)
 	di, err := srv.s.GetDownstreamInfo(t.Context(), "100.64.0.2")
 	assert.Nil(t, err)
 
-	const totp = corev1.Authenticator_Status_TOTP
+	const (
+		totp     = corev1.Authenticator_Status_TOTP
+		human    = corev1.User_Spec_HUMAN
+		workload = corev1.User_Spec_WORKLOAD
+	)
 
 	for _, tc := range []struct {
 		name         string
 		userType     corev1.User_Spec_Type
-		stepUpType   corev1.Policy_Spec_Rule_Action_StepUp_UserType
+		userTypes    []corev1.User_Spec_Type
 		isAuthorized bool
 		isStepUp     bool
 	}{
-		{"HUMAN with unset", corev1.User_Spec_HUMAN,
-			corev1.Policy_Spec_Rule_Action_StepUp_USER_TYPE_UNSET, false, true},
-		{"WORKLOAD with unset", corev1.User_Spec_WORKLOAD,
-			corev1.Policy_Spec_Rule_Action_StepUp_USER_TYPE_UNSET, true, false},
-		{"WORKLOAD with ALL", corev1.User_Spec_WORKLOAD,
-			corev1.Policy_Spec_Rule_Action_StepUp_ALL, false, false},
+		{"HUMAN with nil", human, nil, false, true},
+		{"HUMAN with WORKLOAD", human, []corev1.User_Spec_Type{workload}, true, false},
+		{"WORKLOAD with nil", workload, nil, true, false},
+		{"WORKLOAD with WORKLOAD", workload, []corev1.User_Spec_Type{workload}, false, false},
+		{"WORKLOAD with both", workload, []corev1.User_Spec_Type{human, workload}, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			usr := pbutils.Clone(di.User).(*corev1.User)
@@ -462,7 +485,7 @@ func TestAuthorizationStepUpUserType(t *testing.T) {
 			assert.Nil(t, srv.s.cache.SetUser(usr))
 
 			inlinePolicy := &corev1.InlinePolicy{Name: "step-up", Spec: &corev1.Policy_Spec{
-				Rules: []*corev1.Policy_Spec_Rule{newTstUserTypeRule(tc.stepUpType, totp)},
+				Rules: []*corev1.Policy_Spec_Rule{newTstUserTypesRule(tc.userTypes, totp)},
 			}}
 
 			resp, err := srv.Authorize(t.Context(), &coctovigilv1.AuthorizeRequest{

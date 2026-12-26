@@ -175,7 +175,7 @@ func (s *Server) doGetDecision(ctx context.Context,
 	})
 
 	now := time.Now()
-	isWorkload := isWorkloadUser(reqCtxMap)
+	userType := getUserType(reqCtxMap)
 
 	var pendingStepUp *corev1.Policy_Spec_Rule_Action_StepUp
 	var stepUpResp *getDecisionResp
@@ -183,7 +183,7 @@ func (s *Server) doGetDecision(ctx context.Context,
 	for _, rule := range allRules {
 		stepUp := getStepUp(rule.rule)
 		if stepUp != nil && (pendingStepUp != nil ||
-			isStepUpIgnored(stepUp, isWorkload) || isStepUpSatisfied(sess, stepUp, now)) {
+			isStepUpIgnored(stepUp, userType) || isStepUpSatisfied(sess, stepUp, now)) {
 			continue
 		}
 
@@ -210,7 +210,8 @@ func (s *Server) doGetDecision(ctx context.Context,
 			}
 
 			if stepUp != nil && canStepUp(sess, stepUp) &&
-				(!isWorkload || slices.Contains(stepUp.AuthenticatorTypes, corev1.Authenticator_Status_TPM)) {
+				(userType != corev1.User_Spec_WORKLOAD ||
+					slices.Contains(stepUp.AuthenticatorTypes, corev1.Authenticator_Status_TPM)) {
 				pendingStepUp = stepUp
 				stepUpResp = ret
 				continue
