@@ -335,6 +335,54 @@ func TestValidateDurations(t *testing.T) {
 	}
 }
 
+func TestValidatePolicyRuleAction(t *testing.T) {
+	const (
+		allow = corev1.Policy_Spec_Rule_ALLOW
+		deny  = corev1.Policy_Spec_Rule_DENY
+		fido  = corev1.Authenticator_Status_FIDO
+		totp  = corev1.Authenticator_Status_TOTP
+		tpm   = corev1.Authenticator_Status_TPM
+	)
+
+	getStepUp := func(maxAge *metav1.Duration, types ...corev1.Authenticator_Status_Type) *corev1.Policy_Spec_Rule_Action {
+		return &corev1.Policy_Spec_Rule_Action{
+			Type: &corev1.Policy_Spec_Rule_Action_StepUp_{
+				StepUp: &corev1.Policy_Spec_Rule_Action_StepUp{Types: types, MaxAge: maxAge},
+			},
+		}
+	}
+	getSeconds := func(arg uint32) *metav1.Duration {
+		return &metav1.Duration{Type: &metav1.Duration_Seconds{Seconds: arg}}
+	}
+
+	for _, tc := range []struct {
+		effect corev1.Policy_Spec_Rule_Effect
+		action *corev1.Policy_Spec_Rule_Action
+		valid  bool
+	}{
+		{allow, nil, true},
+		{deny, nil, true},
+		{deny, getStepUp(nil, fido), true},
+		{deny, getStepUp(getSeconds(60), fido, totp, tpm), true},
+		{allow, getStepUp(nil, fido), false},
+		{allow, &corev1.Policy_Spec_Rule_Action{}, false},
+		{deny, &corev1.Policy_Spec_Rule_Action{}, false},
+		{deny, &corev1.Policy_Spec_Rule_Action{Type: &corev1.Policy_Spec_Rule_Action_StepUp_{}}, false},
+		{deny, getStepUp(nil), false},
+		{deny, getStepUp(nil, corev1.Authenticator_Status_TYPE_UNKNOWN), false},
+		{deny, getStepUp(nil, fido, totp, fido), false},
+		{deny, getStepUp(&metav1.Duration{}, fido), false},
+		{deny, getStepUp(getSeconds(59), fido), false},
+	} {
+		err := ValidatePolicyRuleAction(&corev1.Policy_Spec_Rule{Effect: tc.effect, Action: tc.action})
+		if tc.valid {
+			assert.Nil(t, err, "%s %+v", tc.effect, tc.action)
+		} else {
+			assert.True(t, grpcerr.IsInvalidArg(err), "%s %+v", tc.effect, tc.action)
+		}
+	}
+}
+
 func TestValidateEnvironment(t *testing.T) {
 	for _, key := range []string{"KEY", "key_1", strings.Repeat("a", 256)} {
 		assert.Nil(t, ValidateEnvVar(key, strings.Repeat("a", 8129)))

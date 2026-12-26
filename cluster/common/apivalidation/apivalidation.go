@@ -673,6 +673,62 @@ func ValidateDuration(d *metav1.Duration) error {
 	return nil
 }
 
+const minStepUpMaxAge = 1 * time.Minute
+
+func ValidatePolicyRuleAction(rule *corev1.Policy_Spec_Rule) error {
+	if rule.Action == nil {
+		return nil
+	}
+
+	switch rule.Action.Type.(type) {
+	case *corev1.Policy_Spec_Rule_Action_StepUp_:
+		return validatePolicyRuleStepUp(rule)
+	default:
+		return grpcutils.InvalidArg("Rule's action type must be set")
+	}
+}
+
+func validatePolicyRuleStepUp(rule *corev1.Policy_Spec_Rule) error {
+	if rule.Effect != corev1.Policy_Spec_Rule_DENY {
+		return grpcutils.InvalidArg("The stepUp action can only be used with the DENY effect")
+	}
+
+	stepUp := rule.Action.GetStepUp()
+	if stepUp == nil {
+		return grpcutils.InvalidArg("Nil stepUp")
+	}
+
+	if len(stepUp.Types) == 0 {
+		return grpcutils.InvalidArg("The stepUp must have at least one Authenticator type")
+	}
+
+	for i, typ := range stepUp.Types {
+		switch typ {
+		case corev1.Authenticator_Status_FIDO,
+			corev1.Authenticator_Status_TOTP,
+			corev1.Authenticator_Status_TPM:
+		default:
+			return grpcutils.InvalidArg("Invalid stepUp Authenticator type")
+		}
+
+		if slices.Contains(stepUp.Types[:i], typ) {
+			return grpcutils.InvalidArg("Duplicate stepUp Authenticator type: %s", typ)
+		}
+	}
+
+	if stepUp.MaxAge != nil {
+		if err := ValidateDuration(stepUp.MaxAge); err != nil {
+			return err
+		}
+
+		if umetav1.ToDuration(stepUp.MaxAge).ToGo() < minStepUpMaxAge {
+			return grpcutils.InvalidArg("The stepUp maxAge cannot be shorter than 1 minute")
+		}
+	}
+
+	return nil
+}
+
 func ValidateEnvVar(key, val string) error {
 	if err := ValidateEnvVarKey(key); err != nil {
 		return err
