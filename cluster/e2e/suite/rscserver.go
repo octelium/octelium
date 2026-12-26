@@ -19,22 +19,29 @@ package suite
 import (
 	"context"
 	"fmt"
+	"net"
+	"net/http"
 	"sort"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/lib/pq"
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/cluster/common/postgresutils"
 	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/cluster/e2e/harness"
+	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/octelium/octelium/pkg/grpcerr"
 	"github.com/pkg/errors"
+	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
+	k8serr "k8s.io/apimachinery/pkg/api/errors"
+	k8smetav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func newAllowPolicy(t *testing.T, h *harness.H, name string) *corev1.Policy {
@@ -331,32 +338,268 @@ func testRscServerList(t *testing.T, h *harness.H) {
 	})
 }
 
+func testRscServerBlockedWrites(t *testing.T, h *harness.H) {
+	const writeLimit = 16
+	const total = 40
+	ctx, cancel := context.WithTimeout(t.Context(), harness.DecisionBudget)
+	defer cancel()
+	db, err := h.ClusterDB(ctx)
+	require.Nil(t, err)
+
+	policies := make([]*corev1.Policy, total)
+	uids := make([]string, total)
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), propagationBudget)
+		defer cancel()
+		res := harness.ForEach(ctx, total, 8, func(ctx context.Context, i int) error {
+			if uids[i] == "" {
+				return nil
+			}
+			_, err := h.CoreC().DeletePolicy(ctx, &metav1.DeleteOptions{Uid: uids[i]})
+			return err
+		})
+		assert.Zero(t, res.Failed(), "%s", res)
+	})
+	res := harness.ForEach(ctx, total, 8, func(ctx context.Context, i int) error {
+		policy, err := h.CoreC().CreatePolicy(ctx, &corev1.Policy{
+			Metadata: &metav1.Metadata{Name: h.Name()},
+			Spec:     &corev1.Policy_Spec{Rules: []*corev1.Policy_Spec_Rule{harness.AllowAnyRule("allow", 0)}},
+		})
+		if err != nil {
+			return err
+		}
+		policies[i] = policy
+		uids[i] = policy.Metadata.Uid
+		return nil
+	})
+	require.Zero(t, res.Failed(), "%s", res)
+
+	lockCtx, unlock := context.WithTimeout(ctx, 8*time.Second)
+	defer unlock()
+	tx, err := db.BeginTx(lockCtx, nil)
+	require.Nil(t, err)
+	defer tx.Rollback()
+	var pid, locked int
+	require.Nil(t, tx.QueryRowContext(lockCtx, `SELECT pg_backend_pid(), count(*) FROM
+		(SELECT uid FROM octelium_resources WHERE uid = ANY($1) FOR UPDATE) AS locked`,
+		pq.Array(uids)).Scan(&pid, &locked))
+	require.Equal(t, total, locked)
+
+	done := make(chan *harness.PoolResult, 1)
+	go func() {
+		done <- harness.ForEach(ctx, total, total, func(ctx context.Context, i int) error {
+			policy := policies[i]
+			policy.Metadata.DisplayName = "unblocked"
+			got, err := h.CoreC().UpdatePolicy(ctx, policy)
+			if err != nil {
+				return err
+			}
+			if got.Metadata.LastResourceVersion != policy.Metadata.ResourceVersion || got.Metadata.Uid != uids[i] {
+				return errors.Errorf("unexpected version or UID after unblocking %s", policy.Metadata.Name)
+			}
+			return nil
+		})
+	}()
+
+	var waiting int
+	err = h.EventuallyErr(lockCtx, "the Policy updates to be blocked in Postgres", 5*time.Second,
+		func(ctx context.Context) error {
+			if err := db.QueryRowContext(ctx, `SELECT count(*) FROM pg_stat_activity
+				WHERE datname = current_database() AND $1 = ANY(pg_blocking_pids(pid))`, pid).Scan(&waiting); err != nil {
+				return err
+			}
+			if waiting < writeLimit {
+				return errors.Errorf("only %d writes waiting for the row locks", waiting)
+			}
+			return nil
+		})
+	var listed *corev1.PolicyList
+	if err == nil {
+		readCtx, stop := context.WithTimeout(lockCtx, 2*time.Second)
+		listed, err = h.CoreC().ListPolicy(readCtx, &corev1.ListPolicyOptions{
+			Common: &metav1.CommonListOptions{
+				ItemsPerPage: 100,
+				OrderBy: &metav1.CommonListOptions_OrderBy{
+					Type: metav1.CommonListOptions_OrderBy_CREATED_AT,
+					Mode: metav1.CommonListOptions_OrderBy_DESC,
+				},
+			},
+		})
+		stop()
+	}
+	rollbackErr := tx.Rollback()
+	res = <-done
+	harness.LogPool("Resource server blocked updates", res)
+	require.Nil(t, err)
+	require.Nil(t, rollbackErr)
+	require.Equal(t, writeLimit, waiting, "the resource server exceeded its Postgres write limit")
+	require.Zero(t, res.Failed(), "%s", res)
+
+	versions := make(map[string]string)
+	for _, item := range listed.Items {
+		versions[item.Metadata.Uid] = item.Metadata.ResourceVersion
+	}
+	for _, policy := range policies {
+		require.Equal(t, policy.Metadata.ResourceVersion, versions[policy.Metadata.Uid],
+			"the read during the blocked writes must return the committed Policy %s", policy.Metadata.Name)
+	}
+
+	res = harness.ForEach(ctx, total, 8, func(ctx context.Context, i int) error {
+		got, err := h.CoreC().GetPolicy(ctx, &metav1.GetOptions{Name: policies[i].Metadata.Name})
+		if err != nil {
+			return err
+		}
+		if got.Metadata.Uid != uids[i] || got.Metadata.DisplayName != "unblocked" ||
+			got.Metadata.LastResourceVersion != policies[i].Metadata.ResourceVersion {
+			return errors.Errorf("stale Policy after unblocking %s", policies[i].Metadata.Name)
+		}
+		return nil
+	})
+	require.Zero(t, res.Failed(), "%s", res)
+}
+
+func deleteWithoutWatchEvent(t *testing.T, h *harness.H, svc *corev1.Service, sess *corev1.Session) {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(t.Context(), propagationBudget)
+	defer cancel()
+	db, err := h.ClusterDB(ctx)
+	require.Nil(t, err)
+	opts := h.Scenario.Storage.Redis
+	name, host, ok := strings.Cut(opts.Host, ".")
+	require.True(t, ok)
+	ns, _, _ := strings.Cut(host, ".")
+	store, err := h.K8sC().CoreV1().Services(ns).Get(ctx, name, k8smetav1.GetOptions{})
+	require.Nil(t, err)
+	c := redis.NewClient(&redis.Options{
+		Addr:                  net.JoinHostPort(store.Spec.ClusterIP, fmt.Sprint(opts.Port)),
+		Password:              h.State.RedisPassword,
+		ContextTimeoutEnabled: true,
+	})
+	defer c.Close()
+	require.Nil(t, c.Ping(ctx).Err())
+
+	result, err := db.ExecContext(ctx, `DELETE FROM octelium_resources WHERE api = $1 AND version = $2
+		AND ((kind = $3 AND uid = $4) OR (kind = $5 AND uid = $6))`,
+		ucorev1.API, ucorev1.Version, ucorev1.KindService, svc.Metadata.Uid, ucorev1.KindSession, sess.Metadata.Uid)
+	require.Nil(t, err)
+	n, err := result.RowsAffected()
+	require.Nil(t, err)
+	require.Equal(t, int64(2), n)
+	for kind, md := range map[string]*metav1.Metadata{
+		ucorev1.KindService: svc.Metadata,
+		ucorev1.KindSession: sess.Metadata,
+	} {
+		require.Nil(t, c.Del(ctx, "rsc:"+md.Uid,
+			fmt.Sprintf("rsc:%s:%s:%s:%s", ucorev1.API, ucorev1.Version, kind, md.Name)).Err())
+	}
+
+	_, err = h.CoreC().GetService(ctx, &metav1.GetOptions{Name: svc.Metadata.Name})
+	require.True(t, grpcerr.IsNotFound(err), "the deleted Service is still readable: %+v", err)
+	_, err = h.CoreC().GetSession(ctx, &metav1.GetOptions{Uid: sess.Metadata.Uid})
+	require.True(t, grpcerr.IsNotFound(err), "the deleted Session is still readable: %+v", err)
+}
+
 func testRscServerResilience(t *testing.T, h *harness.H) {
-	svc := h.NewPublicService(t, "default")
+	h.Require(t, capHostPortIngress)
+	svc := newManagedService(t, h, "nginx", 80)
+	svc.Spec.IsPublic = true
+	svc = h.UpdateService(t, svc)
 	usr := h.CreateWorkloadUser(t, &corev1.User_Spec_Authorization{
 		InlinePolicies: harness.InlineAllowAny("allow"),
 	})
 
-	c := h.ServiceClient(svc, h.AccessToken(t, usr))
+	c := h.HTTPNoRetry().SetBaseURL(h.ServiceURL(svc)).SetAuthToken(h.AccessToken(t, usr))
+	t.Cleanup(c.GetClient().CloseIdleConnections)
 	h.WaitAllowed(t, c)
+
+	sess := h.NewAuthSession(t, harness.AuthSessionOpts{User: usr})
+	stale := h.HTTPNoRetry().SetBaseURL(h.ServiceURL(svc)).SetAuthToken(sess.Token().AccessToken)
+	t.Cleanup(stale.GetClient().CloseIdleConnections)
+	h.WaitAllowed(t, stale)
+	removed := newIngressRoute(t, h, true)
+	route := h.HTTPNoRetry().SetBaseURL(h.ServiceURL(removed))
+	t.Cleanup(route.GetClient().CloseIdleConnections)
+	h.WaitStatus(t, route, "/", http.StatusUnauthorized)
+	owners := h.K8sC().CoreV1().ConfigMaps(vutils.K8sNS)
+	owner, err := owners.Get(t.Context(), h.SvcHostname(removed), k8smetav1.GetOptions{})
+	require.Nil(t, err)
+	require.Equal(t, removed.Metadata.Uid, owner.Data["uid"])
+	t.Cleanup(func() {
+		if !t.Failed() {
+			return
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), propagationBudget)
+		defer cancel()
+		err := owners.Delete(ctx, owner.Name, k8smetav1.DeleteOptions{
+			Preconditions: &k8smetav1.Preconditions{UID: &owner.UID},
+		})
+		if !k8serr.IsNotFound(err) {
+			assert.Nil(t, err)
+		}
+	})
 
 	watchers := []string{"octovigil", "nocturne", "ingress"}
 
-	restartsBefore := map[string]int32{}
-	for _, component := range watchers {
-		restartsBefore[component] = h.ComponentRestarts(t, component)
+	watcherPods := func() map[string]int32 {
+		ctx, cancel := context.WithTimeout(t.Context(), propagationBudget)
+		defer cancel()
+		ret := make(map[string]int32)
+		for _, component := range watchers {
+			pods, err := h.ComponentPods(ctx, component)
+			require.Nil(t, err)
+			for _, pod := range pods {
+				require.NotEmpty(t, pod.Status.ContainerStatuses, "missing container status for %s", pod.Name)
+				for _, cs := range pod.Status.ContainerStatuses {
+					ret[pod.Name+"/"+string(pod.UID)+"/"+cs.Name] = cs.RestartCount
+				}
+			}
+		}
+		return ret
 	}
+	before := watcherPods()
+	deleteWithoutWatchEvent(t, h, removed, sess.Session(t))
+	h.GetStatus(t, stale, "/", http.StatusOK)
 
-	replaced := h.RestartComponent(t, "rscserver")
+	replaced := h.RestartComponentWithin(t, "rscserver", time.Minute)
 	zap.L().Info("rscServer replaced", zap.Duration("elapsed", replaced))
 
-	h.Eventually(t, "the admin API to answer again", harness.DeploymentBudget,
+	h.Eventually(t, "the admin API to answer again", harness.DecisionBudget,
 		func(ctx context.Context) error {
 			_, err := h.CoreC().ListPolicy(ctx, &corev1.ListPolicyOptions{})
 			return err
 		})
 
 	h.WaitAllowed(t, c)
+
+	t.Run("MissedDeletes", func(t *testing.T) {
+		h.Eventually(t, "Octovigil, ingress and nocturne to reconcile the missed deletes", harness.DecisionBudget,
+			func(ctx context.Context) error {
+				got, err := h.StatusOf(ctx, stale, "/")
+				if err != nil {
+					return err
+				}
+				if got != http.StatusUnauthorized {
+					return errors.Errorf("the deleted Session returned %d", got)
+				}
+				got, err = h.StatusOf(ctx, route, "/")
+				if err != nil {
+					return err
+				}
+				if got != http.StatusNotFound {
+					return errors.Errorf("the deleted Service returned %d", got)
+				}
+				exists, err := h.K8sObjectExists(ctx, owner.Name)
+				if err != nil {
+					return err
+				}
+				if exists {
+					return errors.Errorf("the Kubernetes resources of %s still exist", owner.Name)
+				}
+				return nil
+			})
+		h.GetStatus(t, c, "/", http.StatusOK)
+	})
 
 	usr.Spec.Authorization = nil
 	usr = h.UpdateUser(t, usr)
@@ -377,15 +620,9 @@ func testRscServerResilience(t *testing.T, h *harness.H) {
 		"revoking access after the rscServer restart took %s, budget is %s",
 		revoke, propagationBudget)
 
-	for _, component := range watchers {
-		after := h.ComponentRestarts(t, component)
-		zap.L().Info("Component restarts across the rscServer restart",
-			zap.String("component", component),
-			zap.Int32("before", restartsBefore[component]),
-			zap.Int32("after", after))
-	}
+	assert.Equal(t, before, watcherPods(), "the watchers must recover without restarting")
 
-	h.Eventually(t, "every component to be running again", harness.DeploymentBudget,
+	h.Eventually(t, "every component to be running again", harness.DecisionBudget,
 		func(ctx context.Context) error {
 			for _, component := range append([]string{"rscserver"}, watchers...) {
 				pods, err := h.ComponentPods(ctx, component)

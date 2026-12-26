@@ -62,7 +62,10 @@ func createTOTPAuthenticator(t *testing.T,
 	sess *harness.AuthSession, displayName string) *authv1.Authenticator {
 	t.Helper()
 
-	authn, err := sess.C().CreateAuthenticator(sess.Ctx(t.Context()),
+	ctx, cancel := context.WithTimeout(t.Context(), propagationBudget)
+	defer cancel()
+
+	authn, err := sess.C().CreateAuthenticator(sess.Ctx(ctx),
 		&authv1.CreateAuthenticatorRequest{
 			Type:        authv1.Authenticator_Status_TOTP,
 			DisplayName: displayName,
@@ -80,7 +83,10 @@ func beginTOTPRegistration(t *testing.T,
 	sess *harness.AuthSession, authn *authv1.Authenticator) string {
 	t.Helper()
 
-	begin, err := sess.C().RegisterAuthenticatorBegin(sess.Ctx(t.Context()),
+	ctx, cancel := context.WithTimeout(t.Context(), propagationBudget)
+	defer cancel()
+
+	begin, err := sess.C().RegisterAuthenticatorBegin(sess.Ctx(ctx),
 		&authv1.RegisterAuthenticatorBeginRequest{
 			AuthenticatorRef: authenticatorRef(authn),
 		})
@@ -98,23 +104,33 @@ func registerTOTPAuthenticator(t *testing.T,
 
 	authn := createTOTPAuthenticator(t, sess, displayName)
 	secret := beginTOTPRegistration(t, sess, authn)
+	finishTOTPRegistration(t, sess, authn, secret)
 
-	_, err := sess.C().RegisterAuthenticatorFinish(sess.Ctx(t.Context()),
+	return authn, secret
+}
+
+func finishTOTPRegistration(t *testing.T, sess *harness.AuthSession, authn *authv1.Authenticator, secret string) {
+	t.Helper()
+
+	ctx, cancel := context.WithTimeout(t.Context(), propagationBudget)
+	defer cancel()
+	_, err := sess.C().RegisterAuthenticatorFinish(sess.Ctx(ctx),
 		&authv1.RegisterAuthenticatorFinishRequest{
 			AuthenticatorRef: authenticatorRef(authn),
 			ChallengeResponse: totpResponse(
 				harness.TOTPCode(t, secret, harness.TOTPStep(time.Now()))),
 		})
 	require.Nil(t, err, "could not finish the TOTP registration")
-
-	return authn, secret
 }
 
 func authenticateTOTP(t *testing.T,
 	sess *harness.AuthSession, authn *authv1.Authenticator, code string) (*authv1.SessionToken, error) {
 	t.Helper()
 
-	begin, err := sess.C().AuthenticateAuthenticatorBegin(sess.Ctx(t.Context()),
+	ctx, cancel := context.WithTimeout(t.Context(), propagationBudget)
+	defer cancel()
+
+	begin, err := sess.C().AuthenticateAuthenticatorBegin(sess.Ctx(ctx),
 		&authv1.AuthenticateAuthenticatorBeginRequest{
 			AuthenticatorRef: authenticatorRef(authn),
 		})
@@ -122,7 +138,7 @@ func authenticateTOTP(t *testing.T,
 	require.NotNil(t, begin.ChallengeRequest)
 	require.NotNil(t, begin.ChallengeRequest.GetTotp())
 
-	return sess.C().AuthenticateWithAuthenticator(sess.Ctx(t.Context()),
+	return sess.C().AuthenticateWithAuthenticator(sess.Ctx(ctx),
 		&authv1.AuthenticateWithAuthenticatorRequest{
 			AuthenticatorRef:  authenticatorRef(authn),
 			ChallengeResponse: totpResponse(code),
@@ -136,6 +152,138 @@ func newHumanSession(t *testing.T, h *harness.H) *harness.AuthSession {
 		UserType:    corev1.User_Spec_HUMAN,
 		SessionType: corev1.Session_Status_CLIENT,
 	})
+}
+
+func testAuthorizationStepUp(t *testing.T, h *harness.H) {
+	h.Require(t, capHostPortIngress)
+
+	stepUp := harness.MatchRule("step-up", 0, corev1.Policy_Spec_Rule_DENY,
+		`ctx.service.spec.criticality == "HIGH" && ctx.request.http.path == "/"`)
+	stepUp.Action = &corev1.Policy_Spec_Rule_Action{
+		Type: &corev1.Policy_Spec_Rule_Action_StepUp_{
+			StepUp: &corev1.Policy_Spec_Rule_Action_StepUp{
+				Types:  []corev1.Authenticator_Status_Type{corev1.Authenticator_Status_TOTP},
+				MaxAge: &metav1.Duration{Type: &metav1.Duration_Minutes{Minutes: 5}},
+			},
+		},
+	}
+	policy := h.CreatePolicy(t, &corev1.Policy{
+		Spec: &corev1.Policy_Spec{
+			Rules: []*corev1.Policy_Spec_Rule{harness.AllowAnyRule("allow", 0), stepUp},
+		},
+	})
+	svc := newManagedService(t, h, "nginx", 80)
+	svc.Spec.IsPublic = true
+	svc.Spec.Criticality = corev1.Service_Spec_LOW
+	svc.Spec.Authorization = &corev1.Service_Spec_Authorization{Policies: []string{policy.Metadata.Name}}
+	svc = h.UpdateService(t, svc)
+
+	first := newHumanSession(t, h)
+	second := h.NewAuthSession(t, harness.AuthSessionOpts{
+		User:        first.User,
+		SessionType: corev1.Session_Status_CLIENT,
+	})
+	require.NotEqual(t, first.Name(), second.Name())
+	authn, secret := registerTOTPAuthenticator(t, first, "e2e step-up")
+
+	c := h.HTTPNoRetry().SetBaseURL(h.ServiceURL(svc))
+	t.Cleanup(c.GetClient().CloseIdleConnections)
+	check := func(ctx context.Context, token, path string, want int) error {
+		res, err := c.R().SetContext(ctx).SetAuthToken(token).Get(path)
+		if err != nil {
+			return err
+		}
+		if res.StatusCode() != want {
+			return errors.Wrapf(errUnexpectedStatus(res.StatusCode(), want), "GET %s", path)
+		}
+		if res.Header().Get("X-Octelium-Authenticate") != "" {
+			return errors.New("a non-browser Session received a browser authentication prompt")
+		}
+		return nil
+	}
+
+	before := first.Token().AccessToken
+	other := second.Token().AccessToken
+	h.Eventually(t, "both Sessions to reach the low criticality Service", harness.DecisionBudget,
+		func(ctx context.Context) error {
+			if err := check(ctx, before, "/", http.StatusOK); err != nil {
+				return err
+			}
+			return check(ctx, other, "/", http.StatusOK)
+		})
+
+	svc.Spec.Criticality = corev1.Service_Spec_HIGH
+	h.UpdateService(t, svc)
+	h.Eventually(t, "the protected path to require a step-up on both Sessions", propagationBudget,
+		func(ctx context.Context) error {
+			if err := check(ctx, before, "/", http.StatusForbidden); err != nil {
+				return err
+			}
+			if err := check(ctx, other, "/", http.StatusForbidden); err != nil {
+				return err
+			}
+			return check(ctx, before, "/index.html", http.StatusOK)
+		})
+	require.Equal(t, corev1.Session_Status_AUTHENTICATOR_ACTION_UNSET, first.Session(t).Status.AuthenticatorAction)
+
+	token, err := authenticateTOTP(t, first, authn,
+		harness.TOTPCode(t, secret, harness.TOTPStep(time.Now())+1))
+	require.Nil(t, err)
+	first.SetToken(token)
+	h.Eventually(t, "only the newly authenticated Session to pass the step-up", propagationBudget,
+		func(ctx context.Context) error {
+			if err := check(ctx, token.AccessToken, "/", http.StatusOK); err != nil {
+				return err
+			}
+			if err := check(ctx, before, "/", http.StatusUnauthorized); err != nil {
+				return err
+			}
+			return check(ctx, other, "/", http.StatusForbidden)
+		})
+
+	ctx, cancel := context.WithTimeout(t.Context(), propagationBudget)
+	defer cancel()
+	refreshed, err := first.C().AuthenticateWithRefreshToken(first.Ctx(ctx),
+		&authv1.AuthenticateWithRefreshTokenRequest{})
+	require.Nil(t, err)
+	require.NotEmpty(t, refreshed.AccessToken)
+	require.True(t, token.AccessToken != refreshed.AccessToken, "the refresh must rotate the access token")
+	first.SetToken(refreshed)
+	h.Eventually(t, "the refreshed Session to keep its recent TOTP authentication", propagationBudget,
+		func(ctx context.Context) error {
+			if err := check(ctx, refreshed.AccessToken, "/", http.StatusOK); err != nil {
+				return err
+			}
+			return check(ctx, other, "/", http.StatusForbidden)
+		})
+
+	t.Run("RegistrationAfterRefresh", func(t *testing.T) {
+		pending := createTOTPAuthenticator(t, first, "e2e backup")
+		ctx, cancel := context.WithTimeout(t.Context(), propagationBudget)
+		defer cancel()
+		_, err := second.C().RegisterAuthenticatorBegin(second.Ctx(ctx),
+			&authv1.RegisterAuthenticatorBeginRequest{AuthenticatorRef: authenticatorRef(pending)})
+		require.True(t, grpcerr.IsPermissionDenied(err),
+			"the other Session must authenticate before registering an Authenticator: %+v", err)
+
+		secret := beginTOTPRegistration(t, first, pending)
+		finishTOTPRegistration(t, first, pending, secret)
+		got, err := second.C().GetAuthenticator(second.Ctx(ctx), &metav1.GetOptions{Uid: pending.Metadata.Uid})
+		require.Nil(t, err)
+		require.True(t, got.Status.IsRegistered)
+		require.Nil(t, check(ctx, other, "/", http.StatusForbidden))
+	})
+
+	stepUp.Action.GetStepUp().Types = []corev1.Authenticator_Status_Type{corev1.Authenticator_Status_TPM}
+	policy.Spec.Rules = []*corev1.Policy_Spec_Rule{harness.AllowAnyRule("allow", 0), stepUp}
+	h.UpdatePolicy(t, policy)
+	h.Eventually(t, "a TPM-only Policy to stop accepting the recent TOTP authentication", propagationBudget,
+		func(ctx context.Context) error {
+			if err := check(ctx, refreshed.AccessToken, "/", http.StatusForbidden); err != nil {
+				return err
+			}
+			return check(ctx, refreshed.AccessToken, "/index.html", http.StatusOK)
+		})
 }
 
 func testAuthenticatorRegistration(t *testing.T, h *harness.H) {

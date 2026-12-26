@@ -59,7 +59,7 @@ func (h *H) MustK8sDeployment(t *testing.T, name string) *appsv1.Deployment {
 	return ret
 }
 
-func (h *H) k8sObjectExists(ctx context.Context, name string) (bool, error) {
+func (h *H) K8sObjectExists(ctx context.Context, name string) (bool, error) {
 	if _, err := h.k8sC.CoreV1().ConfigMaps(vutils.K8sNS).
 		Get(ctx, name, k8smetav1.GetOptions{}); err == nil {
 		return true, nil
@@ -119,7 +119,7 @@ func (h *H) WaitK8sObjectsGone(t *testing.T, name string) time.Duration {
 
 	return h.Within(t, fmt.Sprintf("the Kubernetes resources of %s to be collected", name),
 		K8sGCBudget, func(ctx context.Context) error {
-			exists, err := h.k8sObjectExists(ctx, name)
+			exists, err := h.K8sObjectExists(ctx, name)
 			if err != nil {
 				return err
 			}
@@ -187,7 +187,13 @@ func (h *H) Gateways(t *testing.T) []*corev1.Gateway {
 func (h *H) RestartComponent(t *testing.T, component string) time.Duration {
 	t.Helper()
 
-	return h.restartPods(t, component, func(ctx context.Context) ([]k8scorev1.Pod, error) {
+	return h.RestartComponentWithin(t, component, DeploymentBudget)
+}
+
+func (h *H) RestartComponentWithin(t *testing.T, component string, budget time.Duration) time.Duration {
+	t.Helper()
+
+	return h.restartPods(t, component, budget, func(ctx context.Context) ([]k8scorev1.Pod, error) {
 		return h.ComponentPods(ctx, component)
 	})
 }
@@ -195,7 +201,7 @@ func (h *H) RestartComponent(t *testing.T, component string) time.Duration {
 func (h *H) RestartService(t *testing.T, service string) time.Duration {
 	t.Helper()
 
-	return h.restartPods(t, fmt.Sprintf("Service %s", service),
+	return h.restartPods(t, fmt.Sprintf("Service %s", service), DeploymentBudget,
 		func(ctx context.Context) ([]k8scorev1.Pod, error) {
 			return h.ServicePods(ctx, service)
 		})
@@ -204,7 +210,7 @@ func (h *H) RestartService(t *testing.T, service string) time.Duration {
 func (h *H) RestartWorkloads(t *testing.T, components []string, services []string) time.Duration {
 	t.Helper()
 
-	return h.restartPods(t, strings.Join(append(slices.Clone(components), services...), ", "),
+	return h.restartPods(t, strings.Join(append(slices.Clone(components), services...), ", "), DeploymentBudget,
 		func(ctx context.Context) ([]k8scorev1.Pod, error) {
 			var ret []k8scorev1.Pod
 
@@ -228,7 +234,7 @@ func (h *H) RestartWorkloads(t *testing.T, components []string, services []strin
 		})
 }
 
-func (h *H) restartPods(t *testing.T, name string,
+func (h *H) restartPods(t *testing.T, name string, budget time.Duration,
 	get func(context.Context) ([]k8scorev1.Pod, error)) time.Duration {
 	t.Helper()
 
@@ -253,7 +259,7 @@ func (h *H) restartPods(t *testing.T, name string,
 	}
 
 	return h.Within(t, fmt.Sprintf("the %s pods to be replaced", name),
-		DeploymentBudget, func(ctx context.Context) error {
+		budget, func(ctx context.Context) error {
 			pods, err := get(ctx)
 			if err != nil {
 				return err

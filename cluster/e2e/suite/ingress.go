@@ -900,18 +900,13 @@ func testIngressStalledTransfers(t *testing.T, h *harness.H) {
 	}
 }
 
-func testIngressSnapshotRetry(t *testing.T, h *harness.H) {
-	h.Require(t, capHostPortIngress)
-	v := newVigilCtx(t, h)
-	v.record(t, http.StatusOK, "snapshot-retry")
-	v.svc.Spec.IsAnonymous = true
-	v.svc = h.UpdateService(t, v.svc)
-	c := h.HTTPNoRetry()
-	t.Cleanup(c.GetClient().CloseIdleConnections)
-	h.WaitStatus(t, c, h.ServiceURL(v.svc), http.StatusOK)
-	svc := h.CreateService(t, &corev1.Service{
+func newIngressRoute(t *testing.T, h *harness.H, public bool) *corev1.Service {
+	t.Helper()
+
+	return h.CreateService(t, &corev1.Service{
 		Spec: &corev1.Service_Spec{
-			Mode: corev1.Service_Spec_HTTP,
+			Mode:     corev1.Service_Spec_HTTP,
+			IsPublic: public,
 			Config: &corev1.Service_Spec_Config{
 				Upstream: &corev1.Service_Spec_Config_Upstream{
 					Type: &corev1.Service_Spec_Config_Upstream_Url{Url: "http://example.invalid"},
@@ -919,34 +914,73 @@ func testIngressSnapshotRetry(t *testing.T, h *harness.H) {
 			},
 		},
 	})
-	h.MustWaitService(t, svc.Metadata.Name)
+}
+
+func testIngressSnapshotRetry(t *testing.T, h *harness.H) {
+	h.Require(t, capHostPortIngress)
+	v := newVigilCtx(t, h)
+	v.record(t, http.StatusOK, "snapshot-retry")
+	v.svc.Spec.IsAnonymous = true
+	v.svc = h.UpdateService(t, v.svc)
+	c := h.HTTPNoKeepAlive()
+	t.Cleanup(c.GetClient().CloseIdleConnections)
+	h.WaitStatus(t, c, h.ServiceURL(v.svc), http.StatusOK)
+	svc := newIngressRoute(t, h, false)
+	serviceCtx, stop := context.WithTimeout(t.Context(), harness.DecisionBudget)
+	defer stop()
+	require.Nil(t, h.WaitService(serviceCtx, svc.Metadata.Name))
 	h.WaitStatus(t, c, h.ServiceURL(svc), http.StatusNotFound)
 	secret := h.CreateSecret(t, "", "snapshot-retry")
-	db, err := h.ClusterDB(t.Context())
+	ctx, cancel := context.WithTimeout(t.Context(), propagationBudget)
+	defer cancel()
+	db, err := h.ClusterDB(ctx)
 	require.Nil(t, err)
 	var original []byte
-	require.Nil(t, db.QueryRowContext(t.Context(),
-		`SELECT resource FROM octelium_resources WHERE api = $1 AND kind = $2 AND resource->'metadata'->>'uid' = $3`,
+	require.Nil(t, db.QueryRowContext(ctx,
+		`SELECT resource FROM octelium_resources WHERE api = $1 AND kind = $2 AND uid = $3`,
 		ucorev1.API, ucorev1.KindSecret, secret.Metadata.Uid).Scan(&original))
-	restored := false
-	restore := func(ctx context.Context) error {
-		_, err := db.ExecContext(ctx,
-			`UPDATE octelium_resources SET resource = $1::jsonb WHERE api = $2 AND kind = $3 AND resource->'metadata'->>'uid' = $4`,
-			string(original), ucorev1.API, ucorev1.KindSecret, secret.Metadata.Uid)
-		return err
+	writeSecret := func(ctx context.Context, data []byte) error {
+		ctx, cancel := context.WithTimeout(ctx, propagationBudget)
+		defer cancel()
+		result, err := db.ExecContext(ctx,
+			`UPDATE octelium_resources SET resource = $1::jsonb WHERE api = $2 AND kind = $3 AND uid = $4`,
+			string(data), ucorev1.API, ucorev1.KindSecret, secret.Metadata.Uid)
+		if err != nil {
+			return err
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return errors.Errorf("updated %d Secrets, want 1", n)
+		}
+		return nil
 	}
+	restored := false
 	t.Cleanup(func() {
 		if !restored {
-			ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
-			defer cancel()
-			assert.Nil(t, restore(ctx))
+			assert.Nil(t, writeSecret(context.Background(), original))
 		}
 	})
-	pods, err := h.ComponentPods(t.Context(), "ingress")
+
+	crt, err := utils_cert.GenerateSelfSignedCert("retry.invalid", []string{"retry.invalid"}, time.Hour)
+	require.Nil(t, err)
+	other, err := utils_cert.GenerateSelfSignedCert("other.invalid", []string{"other.invalid"}, time.Hour)
+	require.Nil(t, err)
+	mismatched := &corev1.Secret{}
+	require.Nil(t, pbutils.UnmarshalJSON(original, mismatched))
+	mismatched.Metadata.SystemLabels = map[string]string{"octelium-cert": "true"}
+	ucorev1.ToSecret(mismatched).SetCertificate(string(crt.MustGetCertPEM()), string(other.MustGetPrivateKeyPEM()))
+	require.True(t, vutils.IsCertReady(mismatched))
+	data, err := pbutils.MarshalJSON(mismatched, false)
+	require.Nil(t, err)
+
+	pods, err := h.ComponentPods(ctx, "ingress")
 	require.Nil(t, err)
 	since := k8smetav1.NewTime(time.Now())
-	result, err := db.ExecContext(t.Context(),
-		`UPDATE octelium_resources SET resource = jsonb_set(jsonb_set(resource, '{metadata,systemLabels}', '{"octelium-cert":"true"}'::jsonb), '{data}', '{"value":123}'::jsonb) WHERE api = $1 AND kind = $2 AND resource->'metadata'->>'uid' = $3`,
+	result, err := db.ExecContext(ctx,
+		`UPDATE octelium_resources SET resource = jsonb_set(jsonb_set(resource, '{metadata,systemLabels}', '{"octelium-cert":"true"}'::jsonb), '{data}', '{"value":123}'::jsonb) WHERE api = $1 AND kind = $2 AND uid = $3`,
 		ucorev1.API, ucorev1.KindSecret, secret.Metadata.Uid)
 	require.Nil(t, err)
 	changed, err := result.RowsAffected()
@@ -954,28 +988,41 @@ func testIngressSnapshotRetry(t *testing.T, h *harness.H) {
 	require.Equal(t, int64(1), changed)
 	svc.Spec.IsPublic = true
 	svc = h.UpdateService(t, svc)
-	h.Eventually(t, "every ingress controller to report a failed snapshot", harness.DecisionBudget,
-		func(ctx context.Context) error {
-			for _, pod := range pods {
-				limit := int64(256 * 1024)
-				logs, err := h.K8sC().CoreV1().Pods(vutils.K8sNS).GetLogs(pod.Name, &k8scorev1.PodLogOptions{
-					Container: pod.Spec.Containers[0].Name, SinceTime: &since, LimitBytes: &limit,
-				}).DoRaw(ctx)
-				if err != nil {
-					return err
+	waitForLog := func(message string) {
+		t.Helper()
+		h.Eventually(t, "every ingress controller to report "+message, harness.DecisionBudget,
+			func(ctx context.Context) error {
+				for _, pod := range pods {
+					limit := int64(256 * 1024)
+					logs, err := h.K8sC().CoreV1().Pods(vutils.K8sNS).GetLogs(pod.Name, &k8scorev1.PodLogOptions{
+						Container: pod.Spec.Containers[0].Name, SinceTime: &since, LimitBytes: &limit,
+					}).DoRaw(ctx)
+					if err != nil {
+						return err
+					}
+					if !strings.Contains(string(logs), message) {
+						return errors.Errorf("the ingress controller %s has not reported %s", pod.Name, message)
+					}
 				}
-				if !strings.Contains(string(logs), "Failed to perform Envoy snapshot") {
-					return errors.Errorf("the ingress controller %s has not reported a failed snapshot", pod.Name)
-				}
-			}
-			return nil
-		})
+				return nil
+			})
+	}
+	waitForLog("Failed to perform Envoy snapshot")
 	h.GetStatus(t, c, h.ServiceURL(svc), http.StatusNotFound)
 	h.GetStatus(t, c, h.ServiceURL(v.svc), http.StatusOK)
-	require.Nil(t, restore(t.Context()))
-	restored = true
+
+	require.Nil(t, writeSecret(t.Context(), data))
+	if !h.Scenario.Install.IngressFrontProxy {
+		waitForLog("The TLS certificate cannot be used")
+	}
 	h.WaitStatus(t, c, h.ServiceURL(svc), http.StatusUnauthorized)
 	h.GetStatus(t, c, h.ServiceURL(v.svc), http.StatusOK)
+	svc.Spec.IsPublic = false
+	svc = h.UpdateService(t, svc)
+	h.WaitStatus(t, c, h.ServiceURL(svc), http.StatusNotFound)
+	h.GetStatus(t, c, h.ServiceURL(v.svc), http.StatusOK)
+	require.Nil(t, writeSecret(t.Context(), original))
+	restored = true
 	after, err := h.ComponentPods(t.Context(), "ingress")
 	require.Nil(t, err)
 	require.Len(t, after, len(pods))
@@ -999,32 +1046,13 @@ func testIngressSnapshotContinuousEvents(t *testing.T, h *harness.H) {
 	c := h.HTTPNoKeepAlive()
 	t.Cleanup(c.GetClient().CloseIdleConnections)
 	h.WaitStatus(t, c, h.ServiceURL(v.svc), http.StatusOK)
-	svc := h.CreateService(t, &corev1.Service{
-		Spec: &corev1.Service_Spec{
-			Mode: corev1.Service_Spec_HTTP,
-			Config: &corev1.Service_Spec_Config{
-				Upstream: &corev1.Service_Spec_Config_Upstream{
-					Type: &corev1.Service_Spec_Config_Upstream_Url{Url: "http://example.invalid"},
-				},
-			},
-		},
-	})
+	svc := newIngressRoute(t, h, false)
 	h.MustWaitService(t, svc.Metadata.Name)
 	h.WaitStatus(t, c, h.ServiceURL(svc), http.StatusNotFound)
 	var services []*corev1.Service
 	var updates [4]atomic.Int64
 	for range len(updates) {
-		current := h.CreateService(t, &corev1.Service{
-			Spec: &corev1.Service_Spec{
-				Mode:     corev1.Service_Spec_HTTP,
-				IsPublic: true,
-				Config: &corev1.Service_Spec_Config{
-					Upstream: &corev1.Service_Spec_Config_Upstream{
-						Type: &corev1.Service_Spec_Config_Upstream_Url{Url: "http://example.invalid"},
-					},
-				},
-			},
-		})
+		current := newIngressRoute(t, h, true)
 		h.MustWaitService(t, current.Metadata.Name)
 		services = append(services, current)
 	}
@@ -1124,16 +1152,7 @@ func testIngressXDSBlackhole(t *testing.T, h *harness.H) {
 	}
 	c := h.HTTPNoRetry()
 	t.Cleanup(c.GetClient().CloseIdleConnections)
-	svc := h.CreateService(t, &corev1.Service{
-		Spec: &corev1.Service_Spec{
-			Mode: corev1.Service_Spec_HTTP,
-			Config: &corev1.Service_Spec_Config{
-				Upstream: &corev1.Service_Spec_Config_Upstream{
-					Type: &corev1.Service_Spec_Config_Upstream_Url{Url: "http://example.invalid"},
-				},
-			},
-		},
-	})
+	svc := newIngressRoute(t, h, false)
 	h.MustWaitService(t, svc.Metadata.Name)
 	h.WaitStatus(t, c, h.ServiceURL(svc), http.StatusNotFound)
 	k8sSvc, err := h.K8sC().CoreV1().Services(vutils.K8sNS).Get(t.Context(), "octelium-ingress", k8smetav1.GetOptions{})
