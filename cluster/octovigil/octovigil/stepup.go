@@ -32,10 +32,31 @@ func getStepUp(rule *corev1.Policy_Spec_Rule) *corev1.Policy_Spec_Rule_Action_St
 	return rule.Action.GetStepUp()
 }
 
+func isWorkloadUser(reqCtxMap map[string]any) bool {
+	usr, _ := reqCtxMap["user"].(map[string]any)
+	spec, _ := usr["spec"].(map[string]any)
+
+	return spec["type"] == corev1.User_Spec_WORKLOAD.String()
+}
+
+func isStepUpIgnored(stepUp *corev1.Policy_Spec_Rule_Action_StepUp, isWorkload bool) bool {
+	if !isWorkload {
+		return false
+	}
+
+	switch stepUp.UserType {
+	case corev1.Policy_Spec_Rule_Action_StepUp_USER_TYPE_UNSET,
+		corev1.Policy_Spec_Rule_Action_StepUp_HUMAN:
+		return true
+	default:
+		return false
+	}
+}
+
 func isStepUpSatisfied(sess *corev1.Session, stepUp *corev1.Policy_Spec_Rule_Action_StepUp, now time.Time) bool {
 	isSatisfied := func(itm *corev1.Session_Status_Authentication) bool {
 		authn := itm.GetInfo().GetAuthenticator()
-		if authn == nil || !slices.Contains(stepUp.Types, authn.Type) || !itm.SetAt.IsValid() {
+		if authn == nil || !slices.Contains(stepUp.AuthenticatorTypes, authn.Type) || !itm.SetAt.IsValid() {
 			return false
 		}
 
@@ -50,7 +71,7 @@ func isStepUpSatisfied(sess *corev1.Session, stepUp *corev1.Policy_Spec_Rule_Act
 
 func canStepUp(sess *corev1.Session, stepUp *corev1.Policy_Spec_Rule_Action_StepUp) bool {
 	return slices.ContainsFunc(getUsableAuthenticatorTypes(sess), func(typ corev1.Authenticator_Status_Type) bool {
-		return slices.Contains(stepUp.Types, typ)
+		return slices.Contains(stepUp.AuthenticatorTypes, typ)
 	})
 }
 

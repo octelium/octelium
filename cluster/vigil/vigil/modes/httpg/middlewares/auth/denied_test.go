@@ -546,7 +546,7 @@ func newStepUpReason(types ...corev1.Authenticator_Status_Type) *corev1.AccessLo
 		Details: &corev1.AccessLog_Entry_Common_Reason_Details{
 			Type: &corev1.AccessLog_Entry_Common_Reason_Details_PolicyMatch_{
 				PolicyMatch: &corev1.AccessLog_Entry_Common_Reason_Details_PolicyMatch{
-					StepUp: &corev1.Policy_Spec_Rule_Action_StepUp{Types: types},
+					StepUp: &corev1.Policy_Spec_Rule_Action_StepUp{AuthenticatorTypes: types},
 				},
 			},
 		},

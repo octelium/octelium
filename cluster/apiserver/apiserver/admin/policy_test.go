@@ -351,8 +351,8 @@ func TestPolicyRuleAction(t *testing.T) {
 		return &corev1.Policy_Spec_Rule_Action{
 			Type: &corev1.Policy_Spec_Rule_Action_StepUp_{
 				StepUp: &corev1.Policy_Spec_Rule_Action_StepUp{
-					Types:  types,
-					MaxAge: maxAge,
+					AuthenticatorTypes: types,
+					MaxAge:             maxAge,
 				},
 			},
 		}

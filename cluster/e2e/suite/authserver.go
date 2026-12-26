@@ -162,8 +162,8 @@ func testAuthorizationStepUp(t *testing.T, h *harness.H) {
 	stepUp.Action = &corev1.Policy_Spec_Rule_Action{
 		Type: &corev1.Policy_Spec_Rule_Action_StepUp_{
 			StepUp: &corev1.Policy_Spec_Rule_Action_StepUp{
-				Types:  []corev1.Authenticator_Status_Type{corev1.Authenticator_Status_TOTP},
-				MaxAge: &metav1.Duration{Type: &metav1.Duration_Minutes{Minutes: 5}},
+				AuthenticatorTypes: []corev1.Authenticator_Status_Type{corev1.Authenticator_Status_TOTP},
+				MaxAge:             &metav1.Duration{Type: &metav1.Duration_Minutes{Minutes: 5}},
 			},
 		},
 	}
@@ -274,7 +274,7 @@ func testAuthorizationStepUp(t *testing.T, h *harness.H) {
 		require.Nil(t, check(ctx, other, "/", http.StatusForbidden))
 	})
 
-	stepUp.Action.GetStepUp().Types = []corev1.Authenticator_Status_Type{corev1.Authenticator_Status_TPM}
+	stepUp.Action.GetStepUp().AuthenticatorTypes = []corev1.Authenticator_Status_Type{corev1.Authenticator_Status_TPM}
 	policy.Spec.Rules = []*corev1.Policy_Spec_Rule{harness.AllowAnyRule("allow", 0), stepUp}
 	h.UpdatePolicy(t, policy)
 	h.Eventually(t, "a TPM-only Policy to stop accepting the recent TOTP authentication", propagationBudget,

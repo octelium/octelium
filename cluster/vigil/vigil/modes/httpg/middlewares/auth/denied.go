@@ -231,7 +231,7 @@ func getAuthenticatorURL(reqCtx *middlewares.RequestContext) *url.URL {
 	}
 
 	var types []string
-	for _, typ := range stepUp.Types {
+	for _, typ := range stepUp.AuthenticatorTypes {
 		types = append(types, typ.String())
 	}
 
