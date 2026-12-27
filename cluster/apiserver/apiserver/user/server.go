@@ -39,8 +39,9 @@ type Server struct {
 	octeliumC octeliumc.ClientInterface
 
 	userv1.UnimplementedMainServiceServer
-	connServer  *connServer
-	addrManager *upstream.AddressManager
+	connServer   *connServer
+	addrManager  *upstream.AddressManager
+	setupLimiter *setupLimiter
 }
 
 func NewServer(octeliumC octeliumc.ClientInterface) *Server {
@@ -49,7 +50,8 @@ func NewServer(octeliumC octeliumc.ClientInterface) *Server {
 		connServer: &connServer{
 			connectedSessMap: make(map[string]*connectedSession),
 		},
-		addrManager: upstream.NewAddressManager(octeliumC),
+		addrManager:  upstream.NewAddressManager(octeliumC),
+		setupLimiter: newSetupLimiter(setupMaxConcurrent, setupWaitTimeout),
 	}
 }
 

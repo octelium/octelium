@@ -480,6 +480,7 @@ func TestManagedServicePodSpec(t *testing.T) {
 				assert.True(t, *container.SecurityContext.ReadOnlyRootFilesystem)
 				assert.False(t, *container.SecurityContext.AllowPrivilegeEscalation)
 				assert.Equal(t, k8sutils.GetDefaultLimits(), container.Resources.Limits)
+				assert.Contains(t, container.Env, k8scorev1.EnvVar{Name: "GOMEMLIMIT", Value: "660602880"})
 				svc.Status.ManagedService.ReadOnlyFileSystem = false
 				assert.Nil(t, c.newPodSpec(svc).Containers[1].SecurityContext.ReadOnlyRootFilesystem)
 			}
@@ -494,6 +495,7 @@ func TestManagedServiceResources(t *testing.T) {
 		memory int64
 		cpu    int64
 	}{
+		{"Unset", nil, int64(k8sutils.DefaultLimitMemoryMegabytes), int64(k8sutils.DefaultLimitCPUMillicores)},
 		{"Empty", &corev1.Service_Status_ManagedService_ResourceLimit{}, int64(k8sutils.DefaultLimitMemoryMegabytes), int64(k8sutils.DefaultLimitCPUMillicores)},
 		{"Zero", &corev1.Service_Status_ManagedService_ResourceLimit{
 			Memory: &corev1.Service_Status_ManagedService_ResourceLimit_Memory{},
@@ -518,6 +520,14 @@ func TestManagedServiceResources(t *testing.T) {
 			cpu := container.Resources.Limits.Cpu()
 			assert.Equal(t, tc.memory*1024*1024, memory.Value())
 			assert.Equal(t, tc.cpu, cpu.MilliValue())
+			assert.Contains(t, container.Env, k8scorev1.EnvVar{
+				Name:  "GOMEMLIMIT",
+				Value: fmt.Sprintf("%d", tc.memory*1024*1024/10*9),
+			})
+			assert.Contains(t, c.newPodSpec(svc).Containers[0].Env, k8scorev1.EnvVar{
+				Name:  "GOMEMLIMIT",
+				Value: getGoMemoryLimit(getDefaultLimits()),
+			})
 			assert.Equal(t, resource.MustParse("5Mi"), container.Resources.Requests[k8scorev1.ResourceMemory])
 			assert.Equal(t, []k8scorev1.VolumeMount{k8sutils.GetSPIFFEVolumeMount()}, container.VolumeMounts)
 			assert.Contains(t, container.Env, k8scorev1.EnvVar{Name: "OCTELIUM_ENABLE_SPIFFE_CSI", Value: "true"})

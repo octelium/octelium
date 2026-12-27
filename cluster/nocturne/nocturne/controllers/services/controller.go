@@ -521,6 +521,8 @@ func (c *Controller) newPodSpecVigil(svc *corev1.Service) k8scorev1.PodSpec {
 		if svc.Status.ManagedService.Type == "vigil" && svc.Status.ManagedService.Image != "" {
 			ret.Containers[0].Image = svc.Status.ManagedService.Image
 		} else {
+			resources := getManagedResources(svc)
+
 			envVars := append([]k8scorev1.EnvVar{
 				{
 					Name:  "OCTELIUM_SVC_UID",
@@ -537,6 +539,10 @@ func (c *Controller) newPodSpecVigil(svc *corev1.Service) k8scorev1.PodSpec {
 				{
 					Name:  "OCTELIUM_REGION_UID",
 					Value: vutils.GetMyRegionUID(),
+				},
+				{
+					Name:  "GOMEMLIMIT",
+					Value: getGoMemoryLimit(resources.Limits),
 				},
 			}, c.getSPIFFEEnv()...)
 
@@ -562,42 +568,7 @@ func (c *Controller) newPodSpecVigil(svc *corev1.Service) k8scorev1.PodSpec {
 							Add:  []k8scorev1.Capability{"NET_BIND_SERVICE"},
 						},
 					},
-					Resources: func() k8scorev1.ResourceRequirements {
-
-						ret := k8scorev1.ResourceRequirements{
-							Requests: k8scorev1.ResourceList{
-								k8scorev1.ResourceMemory: resource.MustParse("5Mi"),
-								k8scorev1.ResourceCPU:    resource.MustParse("10m"),
-							},
-							Limits: k8sutils.GetDefaultLimits(),
-						}
-						if svc.Status.ManagedService.ResourceLimit == nil {
-							return ret
-						}
-
-						ret.Limits = k8scorev1.ResourceList{
-							k8scorev1.ResourceMemory: func() resource.Quantity {
-								if svc.Status.ManagedService.ResourceLimit.Memory != nil &&
-									svc.Status.ManagedService.ResourceLimit.Memory.Megabytes > 0 {
-									return resource.MustParse(
-										fmt.Sprintf("%dMi", svc.Status.ManagedService.ResourceLimit.Memory.Megabytes))
-								}
-								return resource.MustParse(
-									fmt.Sprintf("%dMi", k8sutils.DefaultLimitMemoryMegabytes))
-							}(),
-							k8scorev1.ResourceCPU: func() resource.Quantity {
-								if svc.Status.ManagedService.ResourceLimit.Cpu != nil &&
-									svc.Status.ManagedService.ResourceLimit.Cpu.Millicores > 0 {
-									return resource.MustParse(
-										fmt.Sprintf("%dm", svc.Status.ManagedService.ResourceLimit.Cpu.Millicores))
-								}
-								return resource.MustParse(
-									fmt.Sprintf("%dm", k8sutils.DefaultLimitCPUMillicores))
-							}(),
-						}
-
-						return ret
-					}(),
+					Resources: resources,
 					LivenessProbe: func() *k8scorev1.Probe {
 						if svc.Status.ManagedService.HealthCheck != nil {
 							switch svc.Status.ManagedService.HealthCheck.Type.(type) {
@@ -799,6 +770,38 @@ func getDefaultLimits() k8scorev1.ResourceList {
 		k8scorev1.ResourceMemory: resource.MustParse("700Mi"),
 		k8scorev1.ResourceCPU:    resource.MustParse("1200m"),
 	}
+}
+
+func getManagedResources(svc *corev1.Service) k8scorev1.ResourceRequirements {
+	limit := svc.Status.ManagedService.ResourceLimit
+
+	ret := k8scorev1.ResourceRequirements{
+		Requests: k8scorev1.ResourceList{
+			k8scorev1.ResourceMemory: resource.MustParse("5Mi"),
+			k8scorev1.ResourceCPU:    resource.MustParse("10m"),
+		},
+		Limits: k8sutils.GetDefaultLimits(),
+	}
+	if limit == nil {
+		return ret
+	}
+
+	ret.Limits = k8scorev1.ResourceList{
+		k8scorev1.ResourceMemory: func() resource.Quantity {
+			if limit.Memory != nil && limit.Memory.Megabytes > 0 {
+				return resource.MustParse(fmt.Sprintf("%dMi", limit.Memory.Megabytes))
+			}
+			return resource.MustParse(fmt.Sprintf("%dMi", k8sutils.DefaultLimitMemoryMegabytes))
+		}(),
+		k8scorev1.ResourceCPU: func() resource.Quantity {
+			if limit.Cpu != nil && limit.Cpu.Millicores > 0 {
+				return resource.MustParse(fmt.Sprintf("%dm", limit.Cpu.Millicores))
+			}
+			return resource.MustParse(fmt.Sprintf("%dm", k8sutils.DefaultLimitCPUMillicores))
+		}(),
+	}
+
+	return ret
 }
 
 func getGoMemoryLimit(limits k8scorev1.ResourceList) string {

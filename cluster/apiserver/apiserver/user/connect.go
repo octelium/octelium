@@ -88,14 +88,7 @@ func (s *Server) Connect(stream userv1.MainService_ConnectServer) error {
 		return serr.InvalidArg("First message must be initialize")
 	}
 
-	if i.Session.Status.Connection != nil {
-		zap.L().Debug("There is an old active Connection on this Session. Disconnecting it first...")
-		if _, err := s.doDisconnect(ctx, i); err != nil {
-			return err
-		}
-	}
-
-	connState, curConn, err := s.doInitConnect(ctx, req)
+	connState, curConn, err := s.setupConnection(ctx, i, req)
 	if err != nil {
 		return err
 	}
@@ -164,6 +157,26 @@ func (s *Server) Connect(stream userv1.MainService_ConnectServer) error {
 			lastSeenTimer.Reset(getNextLastSeenUpdateInterval(err))
 		}
 	}
+}
+
+func (s *Server) setupConnection(ctx context.Context, i *userctx.UserCtx,
+	req *userv1.ConnectRequest_Initialize) (
+	*userv1.ConnectResponse, *corev1.Session_Status_Connection, error) {
+
+	release, err := s.setupLimiter.acquire(ctx)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer release()
+
+	if i.Session.Status.Connection != nil {
+		zap.L().Debug("There is an old active Connection on this Session. Disconnecting it first...")
+		if _, err := s.doDisconnect(ctx, i); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	return s.doInitConnect(ctx, req)
 }
 
 func getLastSeenUpdateInterval() time.Duration {
