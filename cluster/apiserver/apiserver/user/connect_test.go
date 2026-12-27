@@ -29,6 +29,7 @@ import (
 	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/apis/main/userv1"
 	"github.com/octelium/octelium/apis/rsc/rcorev1"
+	"github.com/octelium/octelium/apis/rsc/rlockv1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/tests"
@@ -1314,10 +1315,19 @@ func (c *failingCoreC) GetService(ctx context.Context,
 type failingOcteliumC struct {
 	octeliumc.ClientInterface
 	coreC *failingCoreC
+	lockC rlockv1.MainServiceClient
 }
 
 func (c *failingOcteliumC) CoreC() rcorev1.ResourceServiceClient {
 	return c.coreC
+}
+
+func (c *failingOcteliumC) LockC() rlockv1.MainServiceClient {
+	if c.lockC != nil {
+		return c.lockC
+	}
+
+	return c.ClientInterface.LockC()
 }
 
 func TestDoInitConnectReleaseAddresses(t *testing.T) {

@@ -20,6 +20,7 @@ import (
 	"context"
 	"net/url"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/octelium/octelium/apis/cluster/cclusterv1"
@@ -134,24 +135,30 @@ func AddAddressToConnectionWithClusterConfig(ctx context.Context,
 }
 
 const (
-	lockTTL            = 30 * time.Second
-	lockWait           = 10 * time.Second
-	lockSectionTimeout = 15 * time.Second
-	unlockTimeout      = 5 * time.Second
+	lockTTL             = 5 * time.Second
+	lockRefreshInterval = 1 * time.Second
+	lockRefreshTimeout  = 2 * time.Second
+	lockWait            = 10 * time.Second
+	lockSectionTimeout  = 15 * time.Second
+	unlockTimeout       = 5 * time.Second
 )
 
 func getLockKey() []byte {
 	return []byte("sys-conn-addr")
 }
 
+func getLockTTL() *metav1.Duration {
+	return &metav1.Duration{
+		Type: &metav1.Duration_Seconds{
+			Seconds: uint32(lockTTL / time.Second),
+		},
+	}
+}
+
 func doLock(ctx context.Context, octeliumC octeliumc.ClientInterface) ([]byte, error) {
 	res, err := octeliumC.LockC().Lock(ctx, &rlockv1.LockRequest{
 		Key: getLockKey(),
-		Ttl: &metav1.Duration{
-			Type: &metav1.Duration_Seconds{
-				Seconds: uint32(lockTTL / time.Second),
-			},
-		},
+		Ttl: getLockTTL(),
 		Wait: &metav1.Duration{
 			Type: &metav1.Duration_Seconds{
 				Seconds: uint32(lockWait / time.Second),
@@ -182,6 +189,64 @@ func doUnlock(ctx context.Context, octeliumC octeliumc.ClientInterface, leaseID 
 
 }
 
+func doRefreshLock(ctx context.Context,
+	octeliumC octeliumc.ClientInterface, leaseID []byte) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, lockRefreshTimeout)
+	defer cancel()
+
+	res, err := octeliumC.LockC().Refresh(ctx, &rlockv1.RefreshRequest{
+		Key:     getLockKey(),
+		LeaseID: leaseID,
+		Ttl:     getLockTTL(),
+	})
+	if err != nil {
+		return false, err
+	}
+
+	return res.Refreshed, nil
+}
+
+func startLockRefresh(ctx context.Context,
+	octeliumC octeliumc.ClientInterface, leaseID []byte) func() {
+	ctx, cancel := context.WithCancel(ctx)
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		runLockRefresh(ctx, octeliumC, leaseID)
+	})
+
+	return func() {
+		cancel()
+		wg.Wait()
+	}
+}
+
+func runLockRefresh(ctx context.Context,
+	octeliumC octeliumc.ClientInterface, leaseID []byte) {
+	ticker := time.NewTicker(lockRefreshInterval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			isHeld, err := doRefreshLock(ctx, octeliumC, leaseID)
+			if ctx.Err() != nil {
+				return
+			}
+			if err != nil {
+				zap.L().Warn("Could not doRefreshLock", zap.Error(err))
+				continue
+			}
+			if !isHeld {
+				zap.L().Warn("The sys-conn lock is no longer held")
+				return
+			}
+		}
+	}
+}
+
 func updateConnInfo(ctx context.Context, octeliumC octeliumc.ClientInterface,
 	updateFn func(connInfo *cclusterv1.ClusterConnInfo) bool) error {
 
@@ -194,6 +259,9 @@ func updateConnInfo(ctx context.Context, octeliumC octeliumc.ClientInterface,
 
 	ctx, cancel := context.WithTimeout(ctx, lockSectionTimeout)
 	defer cancel()
+
+	stopLockRefresh := startLockRefresh(ctx, octeliumC, leaseID)
+	defer stopLockRefresh()
 
 	cfg, err := octeliumC.CoreC().GetConfig(ctx, &rmetav1.GetOptions{Name: "sys:conn-info"})
 	if err != nil {

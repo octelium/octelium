@@ -26,15 +26,20 @@ import (
 	"github.com/octelium/octelium/apis/cluster/cclusterv1"
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
+	"github.com/octelium/octelium/apis/rsc/rcorev1"
+	"github.com/octelium/octelium/apis/rsc/rlockv1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/admin"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/user"
+	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/octelium/octelium/cluster/common/tests/tstuser"
 	"github.com/octelium/octelium/cluster/common/upstream"
 	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/octelium/octelium/pkg/utils/utilrand"
+	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
+	"google.golang.org/grpc"
 )
 
 func TestAddressToConnection(t *testing.T) {
@@ -417,4 +422,174 @@ func TestAddressManagerConcurrent(t *testing.T) {
 
 	assert.Equal(t, len(sessList)/2, len(getExpected()))
 	assert.ElementsMatch(t, getExpected(), getActiveIndexes())
+}
+
+type tstLockC struct {
+	octeliumc.ClientInterface
+	rlockv1.MainServiceClient
+	rcorev1.ResourceServiceClient
+
+	key          []byte
+	failUnlock   bool
+	getConfigDur time.Duration
+}
+
+func newTstLockC(octeliumC octeliumc.ClientInterface, key []byte) *tstLockC {
+	return &tstLockC{
+		ClientInterface:       octeliumC,
+		MainServiceClient:     octeliumC.LockC(),
+		ResourceServiceClient: octeliumC.CoreC(),
+		key:                   key,
+	}
+}
+
+func (c *tstLockC) LockC() rlockv1.MainServiceClient {
+	return c
+}
+
+func (c *tstLockC) CoreC() rcorev1.ResourceServiceClient {
+	return c
+}
+
+func (c *tstLockC) Lock(ctx context.Context,
+	in *rlockv1.LockRequest, opts ...grpc.CallOption) (*rlockv1.LockResponse, error) {
+	in.Key = c.key
+
+	return c.MainServiceClient.Lock(ctx, in, opts...)
+}
+
+func (c *tstLockC) Refresh(ctx context.Context,
+	in *rlockv1.RefreshRequest, opts ...grpc.CallOption) (*rlockv1.RefreshResponse, error) {
+	in.Key = c.key
+
+	return c.MainServiceClient.Refresh(ctx, in, opts...)
+}
+
+func (c *tstLockC) Unlock(ctx context.Context,
+	in *rlockv1.UnlockRequest, opts ...grpc.CallOption) (*rlockv1.UnlockResponse, error) {
+	if c.failUnlock {
+		return nil, errors.Errorf("failed")
+	}
+	in.Key = c.key
+
+	return c.MainServiceClient.Unlock(ctx, in, opts...)
+}
+
+func (c *tstLockC) GetConfig(ctx context.Context,
+	in *rmetav1.GetOptions, opts ...grpc.CallOption) (*corev1.Config, error) {
+	time.Sleep(c.getConfigDur)
+
+	return c.ResourceServiceClient.GetConfig(ctx, in, opts...)
+}
+
+func TestAddressManagerLock(t *testing.T) {
+
+	ctx := context.Background()
+
+	tst, err := tests.Initialize(nil)
+	assert.Nil(t, err)
+	t.Cleanup(func() {
+		tst.Destroy()
+	})
+
+	lockKey := utilrand.GetRandomBytesMust(16)
+	octeliumC := newTstLockC(tst.C.OcteliumC, lockKey)
+
+	cc, err := octeliumC.CoreV1Utils().GetClusterConfig(ctx)
+	assert.Nil(t, err)
+
+	newSess := func() *corev1.Session {
+		return &corev1.Session{
+			Metadata: &metav1.Metadata{
+				Name: utilrand.GetRandomStringCanonical(8),
+			},
+			Status: &corev1.Session_Status{
+				Connection: &corev1.Session_Status_Connection{
+					Type: corev1.Session_Status_Connection_WIREGUARD,
+				},
+			},
+		}
+	}
+
+	tryLock := func() bool {
+		res, err := octeliumC.LockC().Lock(ctx, &rlockv1.LockRequest{
+			Ttl: &metav1.Duration{
+				Type: &metav1.Duration_Seconds{
+					Seconds: 1,
+				},
+			},
+		})
+		assert.Nil(t, err, "%+v", err)
+		if !res.Acquired {
+			return false
+		}
+
+		_, err = octeliumC.LockC().Unlock(ctx, &rlockv1.UnlockRequest{
+			LeaseID: res.LeaseID,
+		})
+		assert.Nil(t, err, "%+v", err)
+		return true
+	}
+
+	var sessList []*corev1.Session
+
+	{
+		crashedC := newTstLockC(tst.C.OcteliumC, lockKey)
+		crashedC.failUnlock = true
+		sess := newSess()
+		err := upstream.NewAddressManager(crashedC).AddAddress(ctx, sess, cc)
+		assert.Nil(t, err, "%+v", err)
+		assert.False(t, tryLock())
+		sessList = append(sessList, sess)
+
+		m := upstream.NewAddressManager(octeliumC)
+		startedAt := time.Now()
+		var wg sync.WaitGroup
+		for range 100 {
+			sess := newSess()
+			sessList = append(sessList, sess)
+			wg.Go(func() {
+				err := m.AddAddress(ctx, sess, cc)
+				assert.Nil(t, err, "%+v", err)
+			})
+		}
+		wg.Wait()
+		assert.True(t, time.Since(startedAt) > 3*time.Second)
+		assert.True(t, time.Since(startedAt) < 8*time.Second)
+	}
+
+	{
+		slowC := newTstLockC(tst.C.OcteliumC, lockKey)
+		slowC.getConfigDur = 7 * time.Second
+		sess, otherSess := newSess(), newSess()
+		sessList = append(sessList, sess, otherSess)
+
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			err := upstream.NewAddressManager(slowC).AddAddress(ctx, sess, cc)
+			assert.Nil(t, err, "%+v", err)
+		})
+
+		time.Sleep(6 * time.Second)
+		assert.False(t, tryLock())
+		assert.Equal(t, 0, len(otherSess.Status.Connection.Addresses))
+
+		err := upstream.NewAddressManager(octeliumC).AddAddress(ctx, otherSess, cc)
+		assert.Nil(t, err, "%+v", err)
+		wg.Wait()
+		assert.True(t, tryLock())
+	}
+
+	var expected []upstream.ConnIndex
+	for _, sess := range sessList {
+		expected = append(expected, upstream.GetConnectionIndexes(sess)...)
+	}
+	assert.Equal(t, len(sessList), len(expected))
+
+	_, err = upstream.ReleaseConnIndexes(ctx, octeliumC,
+		func(active []upstream.ConnIndex) []upstream.ConnIndex {
+			assert.ElementsMatch(t, expected, active)
+			return nil
+		})
+	assert.Nil(t, err, "%+v", err)
 }

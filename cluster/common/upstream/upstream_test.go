@@ -156,8 +156,9 @@ func TestDoLock(t *testing.T) {
 	assert.Equal(t, lockTTL, umetav1.ToDuration(req.Ttl).ToGo())
 	assert.Equal(t, lockWait, umetav1.ToDuration(req.Wait).ToGo())
 
-	assert.True(t, lockSectionTimeout < lockTTL)
-	assert.True(t, lockSectionTimeout+unlockTimeout < lockTTL)
+	assert.True(t, lockTTL <= lockWait/2)
+	assert.True(t, lockRefreshInterval+lockRefreshTimeout < lockTTL)
+	assert.True(t, 3*lockRefreshInterval < lockTTL)
 }
 
 func TestDoUnlockCanceledContext(t *testing.T) {

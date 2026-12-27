@@ -20,6 +20,8 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -37,6 +39,9 @@ import (
 	"github.com/octelium/octelium/pkg/utils/utilrand"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -545,6 +550,78 @@ func TestConnectReconnectAcrossReplicasKeepsNewConnection(t *testing.T) {
 	require.Nil(t, err)
 	assert.True(t, stored.Status.IsConnected, "the end of the first stream must not disconnect the second Connection")
 	second.stop(t)
+}
+
+type tstCrashedLockC struct {
+	rlockv1.MainServiceClient
+	key       []byte
+	isCrashed atomic.Bool
+}
+
+func (c *tstCrashedLockC) Lock(ctx context.Context,
+	in *rlockv1.LockRequest, opts ...grpc.CallOption) (*rlockv1.LockResponse, error) {
+	in.Key = c.key
+	return c.MainServiceClient.Lock(ctx, in, opts...)
+}
+
+func (c *tstCrashedLockC) Refresh(ctx context.Context,
+	in *rlockv1.RefreshRequest, opts ...grpc.CallOption) (*rlockv1.RefreshResponse, error) {
+	in.Key = c.key
+	return c.MainServiceClient.Refresh(ctx, in, opts...)
+}
+
+func (c *tstCrashedLockC) Unlock(ctx context.Context,
+	in *rlockv1.UnlockRequest, opts ...grpc.CallOption) (*rlockv1.UnlockResponse, error) {
+	if c.isCrashed.Load() {
+		return nil, status.Error(codes.Unavailable, "crashed")
+	}
+	in.Key = c.key
+	return c.MainServiceClient.Unlock(ctx, in, opts...)
+}
+
+func TestConnectAfterCrashedLockHolder(t *testing.T) {
+	tst, err := tests.Initialize(nil)
+	require.Nil(t, err)
+	t.Cleanup(func() { tst.Destroy() })
+	coreC := &failingCoreC{ResourceServiceClient: tst.C.OcteliumC.CoreC()}
+	lockC := &tstCrashedLockC{
+		MainServiceClient: tst.C.OcteliumC.LockC(),
+		key:               utilrand.GetRandomBytesMust(16),
+	}
+	octeliumC := &failingOcteliumC{ClientInterface: tst.C.OcteliumC, coreC: coreC, lockC: lockC}
+	crashedS, s := NewServer(octeliumC), NewServer(octeliumC)
+	_, adminS := newFakeServers(tst.C)
+
+	const total = 20
+	usrs := make([]*tstuser.User, total+1)
+	for i := range usrs {
+		usr, err := tstuser.NewUserWithType(tst.C.OcteliumC, adminS, s, nil, corev1.User_Spec_HUMAN, corev1.Session_Status_CLIENT)
+		require.Nil(t, err, "%+v", err)
+		usrs[i] = usr
+	}
+
+	lockC.isCrashed.Store(true)
+	_, err = crashedS.DoInitConnect(usrs[total].Ctx(), &userv1.ConnectRequest_Initialize{})
+	require.Nil(t, err, "%+v", err)
+	lockC.isCrashed.Store(false)
+
+	startedAt := time.Now()
+	conns := make([]*testReliabilityConnectStream, total)
+	var wg sync.WaitGroup
+	for i := range conns {
+		wg.Go(func() {
+			conns[i] = startTestReliabilityConnect(t, s, usrs[i].Ctx())
+		})
+	}
+	wg.Wait()
+	assert.True(t, time.Since(startedAt) > 3*time.Second)
+	assert.True(t, time.Since(startedAt) < 8*time.Second)
+	assert.Equal(t, total+1, len(getTestReliabilityActiveIndexes(t, tst)))
+
+	for _, conn := range conns {
+		conn.stop(t)
+	}
+	assert.Equal(t, 1, len(getTestReliabilityActiveIndexes(t, tst)))
 }
 
 func TestConnectReliabilityKnownIssues(t *testing.T) {

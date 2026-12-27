@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -44,20 +45,27 @@ type fakeAddressC struct {
 	rcorev1.ResourceServiceClient
 	rlockv1.MainServiceClient
 
-	mu       sync.Mutex
-	connInfo *cclusterv1.ClusterConnInfo
-	version  int
-	leaseID  string
+	mu             sync.Mutex
+	connInfo       *cclusterv1.ClusterConnInfo
+	version        int
+	leaseKey       string
+	leaseID        string
+	leaseExpiresAt time.Time
 
-	locks   int
-	unlocks int
-	gets    int
-	updates int
+	locks     int
+	unlocks   int
+	expired   int
+	refreshes int
+	gets      int
+	updates   int
+	conflicts int
 
-	latency  time.Duration
-	lockFn   func(ctx context.Context) error
-	getFn    func(ctx context.Context) error
-	updateFn func(ctx context.Context) error
+	latency   time.Duration
+	lockFn    func(ctx context.Context) error
+	unlockFn  func(ctx context.Context) error
+	refreshFn func(ctx context.Context) error
+	getFn     func(ctx context.Context) error
+	updateFn  func(ctx context.Context) error
 }
 
 func newFakeAddressC() *fakeAddressC {
@@ -90,7 +98,7 @@ func (c *fakeAddressC) Lock(ctx context.Context,
 			return nil, err
 		}
 
-		if leaseID := c.tryLock(); leaseID != "" {
+		if leaseID := c.tryLock(in.Key, umetav1.ToDuration(in.Ttl).ToGo()); leaseID != "" {
 			return &rlockv1.LockResponse{
 				Acquired: true,
 				LeaseID:  []byte(leaseID),
@@ -105,32 +113,88 @@ func (c *fakeAddressC) Lock(ctx context.Context,
 	}
 }
 
-func (c *fakeAddressC) tryLock() string {
+func (c *fakeAddressC) tryLock(key []byte, ttl time.Duration) string {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	c.setExpiredLease()
 	if c.leaseID != "" {
 		return ""
 	}
 
 	c.locks++
+	c.leaseKey = string(key)
 	c.leaseID = fmt.Sprintf("lease-%d", c.locks)
+	c.leaseExpiresAt = time.Now().Add(ttl)
 
 	return c.leaseID
+}
+
+func (c *fakeAddressC) setExpiredLease() {
+	if c.leaseID == "" || c.leaseExpiresAt.IsZero() || time.Now().Before(c.leaseExpiresAt) {
+		return
+	}
+
+	c.leaseID = ""
+	c.leaseExpiresAt = time.Time{}
+	c.expired++
+}
+
+func (c *fakeAddressC) isLocked() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.setExpiredLease()
+
+	return c.leaseID != ""
+}
+
+func (c *fakeAddressC) Refresh(ctx context.Context,
+	in *rlockv1.RefreshRequest, opts ...grpc.CallOption) (*rlockv1.RefreshResponse, error) {
+	time.Sleep(c.latency)
+
+	c.mu.Lock()
+	c.refreshes++
+	c.mu.Unlock()
+
+	if c.refreshFn != nil {
+		if err := c.refreshFn(ctx); err != nil {
+			return nil, err
+		}
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	c.setExpiredLease()
+	if c.leaseKey != string(in.Key) || c.leaseID != string(in.LeaseID) {
+		return &rlockv1.RefreshResponse{}, nil
+	}
+
+	c.leaseExpiresAt = time.Now().Add(umetav1.ToDuration(in.Ttl).ToGo())
+
+	return &rlockv1.RefreshResponse{Refreshed: true}, nil
 }
 
 func (c *fakeAddressC) Unlock(ctx context.Context,
 	in *rlockv1.UnlockRequest, opts ...grpc.CallOption) (*rlockv1.UnlockResponse, error) {
 	time.Sleep(c.latency)
+	if c.unlockFn != nil {
+		if err := c.unlockFn(ctx); err != nil {
+			return nil, err
+		}
+	}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	if c.leaseID != string(in.LeaseID) {
+	c.setExpiredLease()
+	if c.leaseKey != string(in.Key) || c.leaseID != string(in.LeaseID) {
 		return &rlockv1.UnlockResponse{}, nil
 	}
 
 	c.leaseID = ""
+	c.leaseExpiresAt = time.Time{}
 	c.unlocks++
 
 	return &rlockv1.UnlockResponse{Released: true}, nil
@@ -181,6 +245,7 @@ func (c *fakeAddressC) UpdateConfig(ctx context.Context,
 	defer c.mu.Unlock()
 
 	if in.Metadata.ResourceVersion != fmt.Sprintf("%d", c.version) {
+		c.conflicts++
 		return nil, errors.Errorf("The Config has already changed")
 	}
 
@@ -253,10 +318,11 @@ func assertAddressManagerIdle(t *testing.T, m *AddressManager, c *fakeAddressC) 
 	assert.False(t, m.isRunning)
 	assert.Equal(t, 0, len(m.pending))
 
+	assert.False(t, c.isLocked())
+
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	assert.Equal(t, "", c.leaseID)
-	assert.Equal(t, c.locks, c.unlocks)
+	assert.Equal(t, c.locks, c.unlocks+c.expired)
 }
 
 func TestAddressManager(t *testing.T) {
@@ -413,6 +479,7 @@ func TestAddressManagerGroup(t *testing.T) {
 		wg.Wait()
 
 		assert.Equal(t, 2, c.updates)
+		assert.Equal(t, 0, c.refreshes)
 		assert.ElementsMatch(t, getTestAddressIndexes(append(sessList, added)), c.getActive())
 		assert.Equal(t, total/2+1, len(c.getActive()))
 
@@ -532,6 +599,356 @@ func TestAddressManagerLockNotAcquired(t *testing.T) {
 
 		assert.Equal(t, GetConnectionIndexes(late), c.getActive())
 		assertAddressManagerIdle(t, m, c)
+	})
+}
+
+func TestAddressManagerCrashedHolder(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		heldFor time.Duration
+	}{
+		{
+			name: "acquired",
+		},
+		{
+			name:    "refreshed",
+			heldFor: 3 * lockTTL,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				c := newFakeAddressC()
+				m := NewAddressManager(c)
+				cc := newTestAddressClusterConfig()
+
+				leaseID, err := doLock(ctx, c)
+				assert.Nil(t, err, "%+v", err)
+				stopLockRefresh := startLockRefresh(ctx, c, leaseID)
+				time.Sleep(tc.heldFor)
+				assert.True(t, c.isLocked())
+				stopLockRefresh()
+
+				startedAt := time.Now()
+				sessList := make([]*corev1.Session, 100)
+				var wg sync.WaitGroup
+				for i := range sessList {
+					sessList[i] = newTestAddressSess(corev1.Session_Status_Connection_WIREGUARD)
+					wg.Go(func() {
+						err := m.AddAddress(ctx, sessList[i], cc)
+						assert.Nil(t, err, "%+v", err)
+					})
+				}
+				wg.Wait()
+
+				assert.True(t, time.Since(startedAt) >= lockTTL-lockRefreshInterval)
+				assert.True(t, time.Since(startedAt) < lockTTL+time.Second)
+				assert.Equal(t, 1, c.expired)
+				assert.Equal(t, 1, c.updates)
+				assert.ElementsMatch(t, getTestAddressIndexes(sessList), c.getActive())
+				assertAddressManagerIdle(t, m, c)
+			})
+		})
+	}
+}
+
+func TestAddressManagerRepeatedCrashes(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		c := newFakeAddressC()
+		c.latency = 10 * time.Millisecond
+		cc := newTestAddressClusterConfig()
+		managers := []*AddressManager{NewAddressManager(c), NewAddressManager(c)}
+
+		var wg sync.WaitGroup
+		for i := range 5 {
+			wg.Go(func() {
+				time.Sleep(time.Duration(i) * 15 * time.Second)
+				_, err := doLock(ctx, c)
+				assert.Nil(t, err, "%+v", err)
+			})
+		}
+
+		sessList := make([]*corev1.Session, 500)
+		for i := range sessList {
+			sessList[i] = newTestAddressSess(corev1.Session_Status_Connection_WIREGUARD)
+			wg.Go(func() {
+				time.Sleep(time.Duration(rand.IntN(75000)) * time.Millisecond)
+
+				startedAt := time.Now()
+				err := managers[i%len(managers)].AddAddress(ctx, sessList[i], cc)
+				assert.Nil(t, err, "%+v", err)
+				assert.True(t, time.Since(startedAt) < lockTTL+time.Second)
+			})
+		}
+		wg.Wait()
+
+		assert.Equal(t, 5, c.expired)
+		assert.Equal(t, 0, c.conflicts)
+		assert.ElementsMatch(t, getTestAddressIndexes(sessList), c.getActive())
+		for _, m := range managers {
+			assertAddressManagerIdle(t, m, c)
+		}
+	})
+}
+
+func TestAddressManagerSlowHolder(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		c := newFakeAddressC()
+		m := NewAddressManager(c)
+		other := NewAddressManager(c)
+		cc := newTestAddressClusterConfig()
+
+		var isStarted atomic.Bool
+		c.getFn = func(ctx context.Context) error {
+			if isStarted.CompareAndSwap(false, true) {
+				time.Sleep(lockSectionTimeout - time.Second)
+			}
+			return ctx.Err()
+		}
+
+		var wg sync.WaitGroup
+		slowSess := newTestAddressSess(corev1.Session_Status_Connection_WIREGUARD)
+		wg.Go(func() {
+			err := m.AddAddress(ctx, slowSess, cc)
+			assert.Nil(t, err, "%+v", err)
+		})
+
+		time.Sleep(lockTTL + time.Second)
+		assert.True(t, c.isLocked())
+		sess := newTestAddressSess(corev1.Session_Status_Connection_WIREGUARD)
+		err := other.AddAddress(ctx, sess, cc)
+		assert.Nil(t, err, "%+v", err)
+		wg.Wait()
+
+		assert.Equal(t, 0, c.expired)
+		assert.Equal(t, 0, c.conflicts)
+		assert.Equal(t, 2, c.updates)
+		assert.True(t, c.refreshes >= 12)
+		assert.ElementsMatch(t,
+			getTestAddressIndexes([]*corev1.Session{slowSess, sess}), c.getActive())
+		assertAddressManagerIdle(t, m, c)
+		assertAddressManagerIdle(t, other, c)
+	})
+}
+
+func TestAddressManagerHungHolder(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		unlockFn func(ctx context.Context) error
+		expired  int
+	}{
+		{
+			name: "unlocked",
+		},
+		{
+			name: "notUnlocked",
+			unlockFn: func(ctx context.Context) error {
+				<-ctx.Done()
+				return ctx.Err()
+			},
+			expired: 1,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				c := newFakeAddressC()
+				c.unlockFn = tc.unlockFn
+				c.getFn = func(ctx context.Context) error {
+					<-ctx.Done()
+					return ctx.Err()
+				}
+				m := NewAddressManager(c)
+				cc := newTestAddressClusterConfig()
+
+				startedAt := time.Now()
+				sess := newTestAddressSess(corev1.Session_Status_Connection_WIREGUARD)
+				err := m.AddAddress(ctx, sess, cc)
+				assert.ErrorIs(t, err, context.DeadlineExceeded)
+				assert.True(t, time.Since(startedAt) < lockSectionTimeout+unlockTimeout+time.Second)
+				refreshes := c.refreshes
+				assert.True(t, refreshes >= 13)
+
+				synctest.Wait()
+				c.unlockFn = nil
+				c.getFn = nil
+				startedAt = time.Now()
+				err = m.AddAddress(ctx, sess, cc)
+				assert.Nil(t, err, "%+v", err)
+				assert.True(t, time.Since(startedAt) < time.Second)
+
+				assert.Equal(t, refreshes, c.refreshes)
+				assert.Equal(t, tc.expired, c.expired)
+				assert.Equal(t, GetConnectionIndexes(sess), c.getActive())
+				assertAddressManagerIdle(t, m, c)
+			})
+		})
+	}
+}
+
+func TestAddressManagerFailedUnlock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := t.Context()
+		c := newFakeAddressC()
+		c.unlockFn = func(ctx context.Context) error {
+			return errors.Errorf("failed")
+		}
+		m := NewAddressManager(c)
+		cc := newTestAddressClusterConfig()
+
+		var sessList []*corev1.Session
+		for range 3 {
+			startedAt := time.Now()
+			sess := newTestAddressSess(corev1.Session_Status_Connection_WIREGUARD)
+			err := m.AddAddress(ctx, sess, cc)
+			assert.Nil(t, err, "%+v", err)
+			assert.True(t, time.Since(startedAt) < lockTTL+time.Second)
+			sessList = append(sessList, sess)
+		}
+
+		assert.Equal(t, 0, c.unlocks)
+		assert.Equal(t, 0, c.refreshes)
+		assert.ElementsMatch(t, getTestAddressIndexes(sessList), c.getActive())
+		assertAddressManagerIdle(t, m, c)
+	})
+}
+
+func TestAddressManagerFailedRefresh(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		refreshFn func(ctx context.Context, idx int) error
+		isLost    bool
+	}{
+		{
+			name: "recovered",
+			refreshFn: func(ctx context.Context, idx int) error {
+				if idx%4 != 0 {
+					return errors.Errorf("failed")
+				}
+				return nil
+			},
+		},
+		{
+			name: "failed",
+			refreshFn: func(ctx context.Context, idx int) error {
+				return errors.Errorf("failed")
+			},
+			isLost: true,
+		},
+		{
+			name: "hung",
+			refreshFn: func(ctx context.Context, idx int) error {
+				<-ctx.Done()
+				return ctx.Err()
+			},
+			isLost: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				c := newFakeAddressC()
+				c.refreshFn = func(ctx context.Context) error {
+					return tc.refreshFn(ctx, c.refreshes)
+				}
+				m := NewAddressManager(c)
+				other := NewAddressManager(c)
+				cc := newTestAddressClusterConfig()
+
+				var isStarted atomic.Bool
+				c.updateFn = func(ctx context.Context) error {
+					if isStarted.CompareAndSwap(false, true) {
+						time.Sleep(lockTTL + 3*time.Second)
+					}
+					return ctx.Err()
+				}
+
+				var wg sync.WaitGroup
+				slowSess := newTestAddressSess(corev1.Session_Status_Connection_WIREGUARD)
+				wg.Go(func() {
+					err := m.AddAddress(ctx, slowSess, cc)
+					if tc.isLost {
+						assert.NotNil(t, err)
+						assert.Equal(t, 0, len(slowSess.Status.Connection.Addresses))
+					} else {
+						assert.Nil(t, err, "%+v", err)
+					}
+				})
+
+				time.Sleep(time.Second)
+				sess := newTestAddressSess(corev1.Session_Status_Connection_WIREGUARD)
+				err := other.AddAddress(ctx, sess, cc)
+				assert.Nil(t, err, "%+v", err)
+				wg.Wait()
+
+				if tc.isLost {
+					assert.Equal(t, 1, c.expired)
+					assert.Equal(t, 1, c.conflicts)
+
+					err := m.AddAddress(ctx, slowSess, cc)
+					assert.Nil(t, err, "%+v", err)
+				} else {
+					assert.Equal(t, 0, c.expired)
+					assert.Equal(t, 0, c.conflicts)
+				}
+
+				assert.Equal(t, 2, c.updates)
+				assert.ElementsMatch(t,
+					getTestAddressIndexes([]*corev1.Session{slowSess, sess}), c.getActive())
+				assertAddressManagerIdle(t, m, c)
+				assertAddressManagerIdle(t, other, c)
+			})
+		})
+	}
+}
+
+func TestAddressManagerHungRefresh(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newFakeAddressC()
+		c.getFn = func(ctx context.Context) error {
+			time.Sleep(lockRefreshInterval + 500*time.Millisecond)
+			return ctx.Err()
+		}
+		c.refreshFn = func(ctx context.Context) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}
+		m := NewAddressManager(c)
+
+		startedAt := time.Now()
+		sess := newTestAddressSess(corev1.Session_Status_Connection_WIREGUARD)
+		err := m.AddAddress(t.Context(), sess, newTestAddressClusterConfig())
+		assert.Nil(t, err, "%+v", err)
+		assert.True(t, time.Since(startedAt) < lockRefreshInterval+600*time.Millisecond)
+		assert.Equal(t, 1, c.refreshes)
+		assert.Equal(t, GetConnectionIndexes(sess), c.getActive())
+		assertAddressManagerIdle(t, m, c)
+	})
+}
+
+func TestAddressManagerLostLock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newFakeAddressC()
+		c.getFn = func(ctx context.Context) error {
+			c.mu.Lock()
+			c.leaseID = "other"
+			c.leaseExpiresAt = time.Time{}
+			c.mu.Unlock()
+
+			time.Sleep(lockSectionTimeout - time.Second)
+			return ctx.Err()
+		}
+		m := NewAddressManager(c)
+
+		sess := newTestAddressSess(corev1.Session_Status_Connection_WIREGUARD)
+		err := m.AddAddress(t.Context(), sess, newTestAddressClusterConfig())
+		assert.Nil(t, err, "%+v", err)
+		assert.Equal(t, 1, c.refreshes)
+		assert.Equal(t, 0, c.unlocks)
+		assert.Equal(t, "other", c.leaseID)
+		assert.Equal(t, GetConnectionIndexes(sess), c.getActive())
 	})
 }
 
