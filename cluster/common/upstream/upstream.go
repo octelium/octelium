@@ -382,15 +382,17 @@ func getListenerPort(sess *corev1.Session) (int, error) {
 		return 0, errors.Errorf("Nil ServiceOptions of Conn %s. THIS SHOULD NOT HAPPEN", sess.Metadata.Name)
 	}
 
-	for i := conn.ServiceOptions.PortStart; i < conn.ServiceOptions.PortStart+10000; i++ {
+	portStart := int(conn.ServiceOptions.PortStart)
 
-		if !slices.ContainsFunc(sess.Status.Connection.Upstreams,
-			func(itm *corev1.Session_Status_Connection_Upstream) bool {
-				return itm.Port == i
-			}) {
-			return int(i), nil
+	var isUsed [10000]bool
+	for _, itm := range conn.Upstreams {
+		if idx := int(itm.Port) - portStart; idx >= 0 && idx < len(isUsed) {
+			isUsed[idx] = true
 		}
+	}
 
+	if idx := slices.Index(isUsed[:], false); idx >= 0 {
+		return portStart + idx, nil
 	}
 
 	return 0, errors.Errorf("Could not choose port for Session: %s", sess.Metadata.Name)

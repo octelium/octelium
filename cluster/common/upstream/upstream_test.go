@@ -77,8 +77,12 @@ func TestListenerPort(t *testing.T) {
 	port, err = getListenerPort(sess)
 	assert.Nil(t, err)
 	assert.Equal(t, 15001, port)
-	for i := int32(15000); i < 25000; i++ {
-		sess.Status.Connection.Upstreams = append(sess.Status.Connection.Upstreams, &corev1.Session_Status_Connection_Upstream{Port: i})
+	sess.Status.Connection.Upstreams = []*corev1.Session_Status_Connection_Upstream{{Port: 0}, {Port: 14999}, {Port: 25000}, {Port: 65535}}
+	for i := 15000; i < 25000; i++ {
+		port, err = getListenerPort(sess)
+		assert.Nil(t, err)
+		assert.Equal(t, i, port)
+		sess.Status.Connection.Upstreams = append(sess.Status.Connection.Upstreams, &corev1.Session_Status_Connection_Upstream{Port: int32(port)})
 	}
 	_, err = getListenerPort(sess)
 	assert.NotNil(t, err)

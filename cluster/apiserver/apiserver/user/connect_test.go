@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -44,6 +45,7 @@ import (
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap"
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -1247,6 +1249,7 @@ type failingCoreC struct {
 	updatedSessionFn func()
 	getSessionFn     func() error
 	getServiceFn     func() error
+	listServiceFn    func(in *rmetav1.ListOptions) error
 	updateConfigs    int
 }
 
@@ -1348,6 +1351,26 @@ func (c *failingCoreC) GetService(ctx context.Context,
 	}
 
 	return c.ResourceServiceClient.GetService(ctx, in, opts...)
+}
+
+func (c *failingCoreC) setListServiceFn(fn func(in *rmetav1.ListOptions) error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.listServiceFn = fn
+}
+
+func (c *failingCoreC) ListService(ctx context.Context,
+	in *rmetav1.ListOptions, opts ...grpc.CallOption) (*corev1.ServiceList, error) {
+	c.mu.Lock()
+	fn := c.listServiceFn
+	c.mu.Unlock()
+	if fn != nil {
+		if err := fn(in); err != nil {
+			return nil, err
+		}
+	}
+
+	return c.ResourceServiceClient.ListService(ctx, in, opts...)
 }
 
 type failingOcteliumC struct {
@@ -1466,6 +1489,218 @@ func TestDoInitConnectReleaseAddresses(t *testing.T) {
 		assert.Equal(t, 1, len(conn.Addresses))
 		assert.Equal(t, len(before)+1, len(getActiveIndexes()))
 	}
+}
+
+func TestDoInitConnectHostedServices(t *testing.T) {
+	ctx := context.Background()
+
+	tst, err := tests.Initialize(nil)
+	require.Nil(t, err, "%+v", err)
+	t.Cleanup(func() {
+		tst.Destroy()
+	})
+	t.Cleanup(zap.ReplaceGlobals(zap.NewNop()))
+
+	coreC := &failingCoreC{
+		ResourceServiceClient: tst.C.OcteliumC.CoreC(),
+	}
+	usrSrv := NewServer(&failingOcteliumC{
+		ClientInterface: tst.C.OcteliumC,
+		coreC:           coreC,
+	})
+	_, adminSrv := newFakeServers(tst.C)
+
+	newUsr := func() *tstuser.User {
+		ret, err := tstuser.NewUserWithType(tst.C.OcteliumC, adminSrv, usrSrv, nil,
+			corev1.User_Spec_HUMAN, corev1.Session_Status_CLIENT)
+		require.Nil(t, err, "%+v", err)
+		return ret
+	}
+
+	newSvcs := func(usr *tstuser.User, count, size int) []*corev1.Service {
+		svc, err := adminSrv.CreateService(ctx, &corev1.Service{
+			Metadata: &metav1.Metadata{
+				Name: utilrand.GetRandomStringCanonical(8),
+			},
+			Spec: &corev1.Service_Spec{
+				Mode: corev1.Service_Spec_HTTP,
+				Config: &corev1.Service_Spec_Config{
+					Upstream: &corev1.Service_Spec_Config_Upstream{
+						Type: &corev1.Service_Spec_Config_Upstream_Url{
+							Url: "https://example.com",
+						},
+						User: usr.Usr.Metadata.Name,
+					},
+				},
+			},
+		})
+		require.Nil(t, err, "%+v", err)
+
+		first, err := tst.C.OcteliumC.CoreC().GetService(ctx, &rmetav1.GetOptions{Uid: svc.Metadata.Uid})
+		require.Nil(t, err, "%+v", err)
+
+		ret := []*corev1.Service{first}
+		for i := 1; i < count; i++ {
+			req := pbutils.Clone(first).(*corev1.Service)
+			req.Metadata = &metav1.Metadata{
+				Name:        fmt.Sprintf("%s-%d.default", usr.Usr.Metadata.Name, i),
+				SpecLabels:  first.Metadata.SpecLabels,
+				Description: strings.Repeat("a", size),
+			}
+			svc, err := tst.C.OcteliumC.CoreC().CreateService(ctx, req)
+			require.Nil(t, err, "%+v", err)
+			ret = append(ret, svc)
+		}
+		return ret
+	}
+
+	deleteSvcs := func(svcs []*corev1.Service) error {
+		for _, svc := range svcs {
+			if _, err := tst.C.OcteliumC.CoreC().DeleteService(ctx,
+				&rmetav1.DeleteOptions{Uid: svc.Metadata.Uid}); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
+	connect := func(usr *tstuser.User, svcs ...*corev1.Service) ([]*userv1.HostedService, error) {
+		opts := &userv1.ConnectRequest_Initialize_ServiceOptions{
+			ServeAll: len(svcs) == 0,
+		}
+		for _, svc := range svcs {
+			opts.Services = append(opts.Services, &userv1.ConnectRequest_Initialize_ServiceOptions_Service{
+				Name: svc.Metadata.Name,
+			})
+		}
+
+		resp, err := usrSrv.DoInitConnect(usr.Ctx(), &userv1.ConnectRequest_Initialize{
+			ServiceOptions: opts,
+		})
+		return resp.GetState().GetServiceOptions().GetServices(), err
+	}
+
+	getPages := func() func() []uint32 {
+		var ret []uint32
+		coreC.setListServiceFn(func(in *rmetav1.ListOptions) error {
+			ret = append(ret, in.Page)
+			return nil
+		})
+		return func() []uint32 {
+			coreC.setListServiceFn(nil)
+			return ret
+		}
+	}
+
+	requireHosted := func(t *testing.T, usr *tstuser.User,
+		hosted []*userv1.HostedService, svcs []*corev1.Service) {
+		t.Helper()
+
+		usr.Resync()
+		require.True(t, usr.Session.Status.IsConnected)
+		upstreams := usr.Session.Status.Connection.Upstreams
+		require.Equal(t, len(svcs), len(hosted))
+		require.Equal(t, len(svcs), len(upstreams))
+		for i, svc := range svcs {
+			require.Equal(t, svc.Metadata.Name, hosted[i].Name)
+			require.Equal(t, uint32(23000+i), hosted[i].Port)
+			require.Equal(t, svc.Metadata.Uid, upstreams[i].ServiceRef.Uid)
+			require.Equal(t, int32(23000+i), upstreams[i].Port)
+		}
+	}
+
+	disconnect := func(t *testing.T, usr *tstuser.User) {
+		t.Helper()
+		_, err := usrSrv.Disconnect(usr.Ctx(), &userv1.DisconnectRequest{})
+		require.Nil(t, err, "%+v", err)
+		usr.Resync()
+	}
+
+	usr := newUsr()
+	svcs := newSvcs(usr, 2*hostedServicesPageSize+1, 5000)
+
+	otherUsr := newUsr()
+	otherSvcs := newSvcs(otherUsr, 6, 1024*1024)
+
+	t.Run("pages", func(t *testing.T) {
+		pages := getPages()
+		hosted, err := connect(usr)
+		require.Nil(t, err, "%+v", err)
+		assert.Equal(t, []uint32{0, 1, 2}, pages())
+		requireHosted(t, usr, hosted, svcs)
+		disconnect(t, usr)
+	})
+
+	t.Run("requested", func(t *testing.T) {
+		requested := []*corev1.Service{svcs[0], svcs[hostedServicesPageSize], svcs[len(svcs)-1]}
+		hosted, err := connect(usr, requested...)
+		require.Nil(t, err, "%+v", err)
+		requireHosted(t, usr, hosted, requested)
+		disconnect(t, usr)
+	})
+
+	t.Run("large-page", func(t *testing.T) {
+		pages := getPages()
+		hosted, err := connect(otherUsr)
+		require.Nil(t, err, "%+v", err)
+		assert.Equal(t, []uint32{0}, pages())
+		requireHosted(t, otherUsr, hosted, otherSvcs)
+		disconnect(t, otherUsr)
+	})
+
+	for _, tc := range []struct {
+		name string
+		page uint32
+		code codes.Code
+	}{
+		{name: "first-page-error", page: 0, code: codes.Internal},
+		{name: "first-page-not-found", page: 0, code: codes.NotFound},
+		{name: "later-page-error", page: 1, code: codes.Internal},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := getTestReliabilityActiveIndexes(t, tst)
+			coreC.setListServiceFn(func(in *rmetav1.ListOptions) error {
+				if in.Page == tc.page {
+					return status.Error(tc.code, "failed")
+				}
+				return nil
+			})
+			_, err := connect(usr)
+			coreC.setListServiceFn(nil)
+			assert.Equal(t, tc.code, status.Code(err))
+			assert.ElementsMatch(t, before, getTestReliabilityActiveIndexes(t, tst))
+
+			usr.Resync()
+			assert.False(t, usr.Session.Status.IsConnected)
+			assert.Nil(t, usr.Session.Status.Connection)
+		})
+	}
+
+	t.Run("full-last-page", func(t *testing.T) {
+		require.Nil(t, deleteSvcs(svcs[2*hostedServicesPageSize:]))
+		svcs = svcs[:2*hostedServicesPageSize]
+
+		pages := getPages()
+		hosted, err := connect(usr)
+		require.Nil(t, err, "%+v", err)
+		assert.Equal(t, []uint32{0, 1}, pages())
+		requireHosted(t, usr, hosted, svcs)
+		disconnect(t, usr)
+	})
+
+	t.Run("removed-page", func(t *testing.T) {
+		coreC.setListServiceFn(func(in *rmetav1.ListOptions) error {
+			if in.Page == 1 {
+				return deleteSvcs(svcs[hostedServicesPageSize:])
+			}
+			return nil
+		})
+		hosted, err := connect(usr)
+		coreC.setListServiceFn(nil)
+		require.Nil(t, err, "%+v", err)
+		requireHosted(t, usr, hosted, svcs[:hostedServicesPageSize])
+		disconnect(t, usr)
+	})
 }
 
 func TestDoInitConnectConflict(t *testing.T) {

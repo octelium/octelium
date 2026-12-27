@@ -42,6 +42,7 @@ import (
 	"github.com/octelium/octelium/pkg/utils/utilrand"
 	"go.uber.org/zap"
 	"golang.zx2c4.com/wireguard/wgctrl/wgtypes"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -57,6 +58,9 @@ const (
 
 	connectMaxAttempts    = 5
 	disconnectMaxAttempts = 5
+
+	hostedServicesPageSize    = 500
+	hostedServicesMaxPageSize = 32 * 1024 * 1024
 )
 
 func checkIfCanConnect(i *userctx.UserCtx) error {
@@ -554,26 +558,9 @@ func (s *Server) doInitConnect(ctx context.Context,
 		svcOpts := req.ServiceOptions
 
 		if svcOpts.ServeAll || len(svcOpts.Services) > 0 {
-
-			svcs, err := s.octeliumC.CoreC().ListService(ctx, &rmetav1.ListOptions{
-				SpecLabels: map[string]string{
-					fmt.Sprintf("host-user-%s", i.User.Metadata.Name): i.User.Metadata.Uid,
-				},
-			})
-			if err != nil {
+			if err := s.setConnectionUpstreams(ctx, i.User, sess); err != nil {
 				return nil, nil, serr.InternalWithErr(err)
 			}
-			zap.L().Debug("Found candidate Services to serve by User",
-				zap.Int("len", len(svcs.Items)), zap.String("user", i.User.Metadata.Name))
-
-			for _, svc := range svcs.Items {
-				if upstream.ServeService(svc, sess) {
-					if err := upstream.SetConnectionUpstreams(ctx, s.octeliumC, sess, svc); err != nil {
-						return nil, nil, serr.InternalWithErr(err)
-					}
-				}
-			}
-
 		}
 	}
 
@@ -596,6 +583,40 @@ func (s *Server) doInitConnect(ctx context.Context,
 	}
 
 	return connState, sess.Status.Connection, nil
+}
+
+func (s *Server) setConnectionUpstreams(ctx context.Context, usr *corev1.User, sess *corev1.Session) error {
+	for page := uint32(0); ; page++ {
+		svcs, err := s.octeliumC.CoreC().ListService(ctx, &rmetav1.ListOptions{
+			SpecLabels: map[string]string{
+				fmt.Sprintf("host-user-%s", usr.Metadata.Name): usr.Metadata.Uid,
+			},
+			Paginate:     true,
+			Page:         page,
+			ItemsPerPage: hostedServicesPageSize,
+		}, grpc.MaxCallRecvMsgSize(hostedServicesMaxPageSize))
+		if err != nil {
+			if page > 0 && grpcerr.IsNotFound(err) {
+				return nil
+			}
+			return err
+		}
+
+		zap.L().Debug("Found candidate Services to serve by User",
+			zap.Int("len", len(svcs.Items)), zap.Uint32("page", page), zap.String("user", usr.Metadata.Name))
+
+		for _, svc := range svcs.Items {
+			if upstream.ServeService(svc, sess) {
+				if err := upstream.SetConnectionUpstreams(ctx, s.octeliumC, sess, svc); err != nil {
+					return err
+				}
+			}
+		}
+
+		if svcs.ListResponseMeta == nil || !svcs.ListResponseMeta.HasMore {
+			return nil
+		}
+	}
 }
 
 func (s *Server) setSessionConnection(ctx context.Context, sess *corev1.Session) error {
