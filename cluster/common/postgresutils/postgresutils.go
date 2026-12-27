@@ -17,7 +17,6 @@
 package postgresutils
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"database/sql/driver"
@@ -28,7 +27,6 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"text/template"
 	"time"
 
 	"github.com/lib/pq"
@@ -37,30 +35,63 @@ import (
 	"go.uber.org/zap"
 )
 
-const migrationTmpl = `
-
-{{ range $val := .Tables }}
-CREATE TABLE IF NOT EXISTS {{$val}} (
+const tableTmpl = `CREATE TABLE IF NOT EXISTS %s (
     id BIGSERIAL PRIMARY KEY,
-		uid TEXT UNIQUE NOT NULL,
-		created_at TIMESTAMP WITHOUT TIME ZONE NOT NULL,
-		api TEXT,
-		version TEXT,
-		kind TEXT,
+    uid TEXT UNIQUE NOT NULL,
+    created_at TIMESTAMP WITHOUT TIME ZONE NOT NULL,
+    api TEXT,
+    version TEXT,
+    kind TEXT,
     resource JSONB
-);
+)`
 
-CREATE INDEX IF NOT EXISTS idx_{{$val}}_name ON {{$val}}((resource->'metadata'->>'name'));
-CREATE INDEX IF NOT EXISTS idx_{{$val}}_uid ON {{$val}}((resource->'metadata'->>'uid'));
-CREATE INDEX IF NOT EXISTS idx_{{$val}}_created_at_ts ON {{$val}}(created_at);
-{{ end }}
-`
+const hasIndexTmpl = `SELECT EXISTS (SELECT 1 FROM pg_index AS i JOIN pg_class AS c ON c.oid = i.indexrelid
+	WHERE i.indrelid = to_regclass('%s') AND c.relname = '%s')`
 
-const uniqueNameIndexTmpl = `CREATE UNIQUE INDEX IF NOT EXISTS %s ON %s
-	(api COLLATE "C", version COLLATE "C", kind COLLATE "C", ((resource->'metadata'->>'name')) COLLATE "C")`
+const indexTmpl = `SET LOCAL lock_timeout = '3s';
+SET LOCAL statement_timeout = %d;
+CREATE %s IF NOT EXISTS %s ON %s %s;`
 
-type migrationTmplArgs struct {
-	Tables []string
+const indexAttempts = 3
+const indexRetryInterval = 1 * time.Second
+
+type tableIndex struct {
+	name       string
+	def        string
+	timeout    time.Duration
+	isUnique   bool
+	isOptional bool
+}
+
+var tableIndexes = []*tableIndex{
+	{
+		name:    "name",
+		def:     "((resource->'metadata'->>'name'))",
+		timeout: 90 * time.Second,
+	},
+	{
+		name:    "uid",
+		def:     "((resource->'metadata'->>'uid'))",
+		timeout: 90 * time.Second,
+	},
+	{
+		name:    "created_at_ts",
+		def:     "(created_at)",
+		timeout: 90 * time.Second,
+	},
+	{
+		name: "api_version_kind_name",
+		def: `(api COLLATE "C", version COLLATE "C", kind COLLATE "C",
+	((resource->'metadata'->>'name')) COLLATE "C")`,
+		timeout:  90 * time.Second,
+		isUnique: true,
+	},
+	{
+		name:       "api_version_kind_id",
+		def:        "(api, version, kind, id) WHERE id > 0",
+		timeout:    10 * time.Second,
+		isOptional: true,
+	},
 }
 
 var Tables = []string{
@@ -68,30 +99,12 @@ var Tables = []string{
 }
 
 func Migrate(ctx context.Context, db *sql.DB) error {
-	t, err := template.New("migration-tmpl").Parse(migrationTmpl)
-	if err != nil {
-		return err
-	}
-
-	var tpl bytes.Buffer
-
-	args := migrationTmplArgs{
-		Tables: Tables,
-	}
-
-	if err := t.Execute(&tpl, args); err != nil {
-		panic(err)
-	}
-
-	tmpl := tpl.String()
-
-	_, err = db.ExecContext(ctx, tmpl)
-	if err != nil {
-		return err
-	}
-
 	for _, table := range Tables {
-		if err := migrateUniqueNameIndex(ctx, db, table); err != nil {
+		if err := migrateTable(ctx, db, table); err != nil {
+			return err
+		}
+
+		if err := migrateIndexes(ctx, db, table); err != nil {
 			return err
 		}
 	}
@@ -99,21 +112,86 @@ func Migrate(ctx context.Context, db *sql.DB) error {
 	return nil
 }
 
-func migrateUniqueNameIndex(ctx context.Context, db *sql.DB, table string) error {
-	idxName := fmt.Sprintf("idx_%s_api_version_kind_name", table)
+func migrateTable(ctx context.Context, db *sql.DB, table string) error {
+	sqln := fmt.Sprintf(tableTmpl, table)
 
-	_, err := db.ExecContext(ctx, fmt.Sprintf(uniqueNameIndexTmpl, idxName, table))
-	pqErr := pq.As(err, pqerror.UniqueViolation)
-	if pqErr == nil {
-		return err
+	_, err := db.ExecContext(ctx, sqln)
+	if pq.As(err, pqerror.UniqueViolation, pqerror.DuplicateTable, pqerror.DuplicateObject) != nil {
+		_, err = db.ExecContext(ctx, sqln)
 	}
 
-	if pqErr.Constraint == idxName {
-		zap.L().Error("Could not enforce unique resource names. Duplicate resource names must be removed",
-			zap.String("table", table), zap.String("detail", pqErr.Detail))
+	return err
+}
+
+func migrateIndexes(ctx context.Context, db *sql.DB, table string) error {
+	for _, idx := range tableIndexes {
+		idxName := fmt.Sprintf("idx_%s_%s", table, idx.name)
+
+		err := setIndex(ctx, db, table, idxName, idx)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if err == nil {
+			continue
+		}
+
+		if pqErr := pq.As(err, pqerror.UniqueViolation); pqErr != nil {
+			if pqErr.Constraint == idxName {
+				zap.L().Error("Could not enforce unique resource names. Duplicate resource names must be removed",
+					zap.String("table", table), zap.String("detail", pqErr.Detail))
+			}
+			continue
+		}
+
+		isLocked := pq.As(err, pqerror.LockNotAvailable) != nil
+		if !isLocked && !idx.isOptional && pq.As(err, pqerror.QueryCanceled) == nil {
+			return err
+		}
+
+		zap.L().Warn("Could not create index. Trying again at the next start",
+			zap.String("table", table), zap.String("index", idxName), zap.Error(err))
+
+		if isLocked {
+			return nil
+		}
 	}
 
 	return nil
+}
+
+func setIndex(ctx context.Context, db *sql.DB, table, idxName string, idx *tableIndex) error {
+	kind := "INDEX"
+	if idx.isUnique {
+		kind = "UNIQUE INDEX"
+	}
+
+	var err error
+	for i := range indexAttempts {
+		if i > 0 {
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(indexRetryInterval):
+			}
+		}
+
+		var exists bool
+		if err := db.QueryRowContext(ctx,
+			fmt.Sprintf(hasIndexTmpl, table, idxName)).Scan(&exists); err != nil {
+			return err
+		}
+		if exists {
+			return nil
+		}
+
+		_, err = db.ExecContext(ctx, fmt.Sprintf(indexTmpl,
+			idx.timeout.Milliseconds(), kind, idxName, table, idx.def))
+		if pq.As(err, pqerror.LockNotAvailable) == nil {
+			return err
+		}
+	}
+
+	return err
 }
 
 func IsUniqueViolation(err error) bool {

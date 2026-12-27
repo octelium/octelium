@@ -2199,6 +2199,282 @@ func TestMigrateLegacyDuplicates(t *testing.T) {
 	assert.True(t, proto.Equal(created, items[0]))
 }
 
+func TestMigrateDeadWriter(t *testing.T) {
+	srv := newTestServer(t, nil)
+	ctx := t.Context()
+	usr, err := srv.doCreate(ctx, newTestUser(utilrand.GetRandomStringCanonical(12)), "core", "v1", ucorev1.KindUser)
+	require.Nil(t, err)
+	other, err := srv.doCreate(ctx, newTestUser(utilrand.GetRandomStringCanonical(12)), "core", "v1", ucorev1.KindUser)
+	require.Nil(t, err)
+
+	db, err := postgresutils.NewDB()
+	require.Nil(t, err)
+	defer db.Close()
+	tx, err := db.BeginTx(ctx, nil)
+	require.Nil(t, err)
+	defer tx.Rollback()
+	_, err = tx.ExecContext(ctx, "UPDATE octelium_resources SET kind = kind WHERE uid = $1", other.GetMetadata().Uid)
+	require.Nil(t, err)
+
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	for range 3 {
+		restarted, err := NewServer(ctx, nil)
+		require.Nil(t, err, "%+v", err)
+		defer restarted.Stop()
+		for _, s := range []*Server{srv, restarted} {
+			usr.GetMetadata().DisplayName = utilrand.GetRandomStringCanonical(12)
+			usr, _, err = s.doUpdate(ctx, usr, "core", "v1", ucorev1.KindUser)
+			require.Nil(t, err, "%+v", err)
+			created, err := s.doCreate(ctx, newTestUser(utilrand.GetRandomStringCanonical(12)), "core", "v1", ucorev1.KindUser)
+			require.Nil(t, err, "%+v", err)
+			_, err = s.doDelete(ctx, &rmetav1.DeleteOptions{Uid: created.GetMetadata().Uid}, "core", "v1", ucorev1.KindUser)
+			require.Nil(t, err, "%+v", err)
+		}
+	}
+}
+
+func TestStartupConcurrentNewDatabase(t *testing.T) {
+	db, _ := newStartupDatabase(t)
+	type result struct {
+		server *Server
+		err    error
+	}
+	results := make(chan result, 6)
+	for range 6 {
+		go func() {
+			server, err := NewServer(t.Context(), nil)
+			results <- result{server, err}
+		}()
+	}
+	for range 6 {
+		got := <-results
+		if assert.Nil(t, got.err, "%+v", got.err) {
+			defer got.server.Stop()
+		}
+	}
+	assertUniqueNameIndex(t, db)
+	assertListIndex(t, db)
+}
+
+const listIndex = "idx_octelium_resources_api_version_kind_id"
+
+func assertListIndex(t *testing.T, db *sql.DB) {
+	t.Helper()
+	var def string
+	var valid bool
+	require.Nil(t, db.QueryRowContext(t.Context(), `SELECT pg_get_indexdef(indexrelid), indisvalid
+		FROM pg_index WHERE indexrelid = to_regclass($1)`, listIndex).Scan(&def, &valid))
+	assert.True(t, valid)
+	assert.Contains(t, def, "(api, version, kind, id) WHERE (id > 0)")
+}
+
+func TestMigrateListIndexConcurrent(t *testing.T) {
+	srv := newTestServer(t, nil)
+	ctx := t.Context()
+	assertListIndex(t, srv.db)
+	core, logs := observer.New(zap.WarnLevel)
+	defer zap.ReplaceGlobals(zap.New(core))()
+	for range 5 {
+		_, err := srv.db.ExecContext(ctx, "DROP INDEX "+listIndex)
+		require.Nil(t, err)
+		errs := make(chan error, 8)
+		var wg sync.WaitGroup
+		for range 8 {
+			wg.Go(func() { errs <- postgresutils.Migrate(ctx, srv.db) })
+		}
+		wg.Wait()
+		close(errs)
+		for err := range errs {
+			require.Nil(t, err)
+		}
+		assertListIndex(t, srv.db)
+		assertUniqueNameIndex(t, srv.db)
+	}
+	assert.Zero(t, logs.Len(), "%+v", logs.All())
+}
+
+func TestListIndexUpgrade(t *testing.T) {
+	srv := newTestServer(t, nil)
+	ctx := t.Context()
+	_, err := srv.db.ExecContext(ctx, "DROP INDEX "+listIndex)
+	require.Nil(t, err)
+
+	var legacy []umetav1.ResourceObjectI
+	for range 50 {
+		obj, err := srv.doCreate(ctx, newTestUser(utilrand.GetRandomStringCanonical(12)), "core", "v1", ucorev1.KindUser)
+		require.Nil(t, err)
+		legacy = append(legacy, obj)
+	}
+
+	stopCh := make(chan struct{})
+	liveCh := make(chan []umetav1.ResourceObjectI, 4)
+	var wg sync.WaitGroup
+	for range 4 {
+		wg.Go(func() {
+			var objs []umetav1.ResourceObjectI
+			defer func() { liveCh <- objs }()
+			for {
+				select {
+				case <-stopCh:
+					return
+				default:
+				}
+				obj, err := srv.doCreate(ctx, newTestUser(utilrand.GetRandomStringCanonical(12)), "core", "v1", ucorev1.KindUser)
+				if !assert.Nil(t, err, "%+v", err) {
+					return
+				}
+				obj.GetMetadata().DisplayName = "updated"
+				obj, _, err = srv.doUpdate(ctx, obj, "core", "v1", ucorev1.KindUser)
+				if !assert.Nil(t, err, "%+v", err) {
+					return
+				}
+				objs = append(objs, obj)
+			}
+		})
+	}
+
+	var servers []*Server
+	for range 3 {
+		upgraded, err := NewServer(ctx, nil)
+		require.Nil(t, err)
+		defer upgraded.Stop()
+		assertListIndex(t, upgraded.db)
+		servers = append(servers, upgraded)
+	}
+	close(stopCh)
+	wg.Wait()
+	close(liveCh)
+	want := map[string]umetav1.ResourceObjectI{}
+	for _, obj := range legacy {
+		want[obj.GetMetadata().Uid] = obj
+	}
+	for objs := range liveCh {
+		assert.NotEmpty(t, objs)
+		for _, obj := range objs {
+			want[obj.GetMetadata().Uid] = obj
+		}
+	}
+
+	for _, s := range append(servers, srv) {
+		items, meta, err := s.doList(ctx, &rmetav1.ListOptions{}, "core", "v1", ucorev1.KindUser)
+		require.Nil(t, err)
+		assert.Equal(t, uint32(len(want)), meta.TotalCount)
+		require.Len(t, items, len(want))
+		for i, item := range items {
+			assert.True(t, proto.Equal(want[item.GetMetadata().Uid], item))
+			if i < len(legacy) {
+				assert.Equal(t, legacy[i].GetMetadata().Uid, item.GetMetadata().Uid)
+			}
+		}
+
+		watched, _, _, hasMore, err := s.doListAfterID(ctx, "core", "v1", ucorev1.KindUser, 0, uint(len(want))+1)
+		require.Nil(t, err)
+		assert.False(t, hasMore)
+		require.Len(t, watched, len(want))
+		for i, item := range watched {
+			assert.True(t, proto.Equal(items[i], item))
+		}
+	}
+
+	_, err = srv.doDelete(ctx, &rmetav1.DeleteOptions{Uid: legacy[0].GetMetadata().Uid}, "core", "v1", ucorev1.KindUser)
+	require.Nil(t, err)
+	items, _, err := servers[0].doList(ctx, &rmetav1.ListOptions{}, "core", "v1", ucorev1.KindUser)
+	require.Nil(t, err)
+	assert.Len(t, items, len(want)-1)
+}
+
+func TestListIndexPlans(t *testing.T) {
+	srv := newTestServer(t, nil)
+	ctx := t.Context()
+	const api, version = ucorev1.API, ucorev1.Version
+
+	usr, err := srv.doCreate(ctx, newTestUser(utilrand.GetRandomStringCanonical(12)), api, version, ucorev1.KindUser)
+	require.Nil(t, err)
+	_, err = srv.db.ExecContext(ctx, "ALTER TABLE octelium_resources SET (autovacuum_enabled = false)")
+	require.Nil(t, err)
+	_, err = srv.db.ExecContext(ctx, `INSERT INTO octelium_resources (uid, created_at, api, version, kind, resource)
+		SELECT uid, now(), 'core', 'v1', kind, jsonb_build_object('apiVersion', 'core/v1', 'kind', kind,
+			'metadata', jsonb_build_object('uid', uid, 'name', kind || '-' || i, 'displayName', repeat('a', 200)),
+			'spec', '{}'::jsonb, 'status', '{}'::jsonb)
+		FROM (SELECT i, gen_random_uuid()::text AS uid, CASE WHEN i % 1000 = 0 THEN 'Gateway' ELSE 'User' END AS kind
+			FROM generate_series(1, 5000) AS i) AS items`)
+	require.Nil(t, err)
+
+	db, err := postgresutils.NewDB()
+	require.Nil(t, err)
+	defer db.Close()
+
+	getPlan := func(prefix string, runFn func()) string {
+		_, err := db.ExecContext(ctx, `SELECT pg_terminate_backend(pid) FROM pg_stat_activity
+			WHERE datname = current_database() AND pid <> pg_backend_pid()`)
+		require.Nil(t, err)
+		require.Eventually(t, func() bool { return srv.db.PingContext(ctx) == nil }, 5*time.Second, 10*time.Millisecond)
+		runFn()
+		var query string
+		require.Nil(t, db.QueryRowContext(ctx, `SELECT query FROM pg_stat_activity
+			WHERE datname = current_database() AND pid <> pg_backend_pid() AND query LIKE $1`, prefix+"%").Scan(&query))
+		rows, err := db.QueryContext(ctx, "EXPLAIN "+query)
+		require.Nil(t, err)
+		defer rows.Close()
+		var ret []string
+		for rows.Next() {
+			var line string
+			require.Nil(t, rows.Scan(&line))
+			ret = append(ret, line)
+		}
+		require.Nil(t, rows.Err())
+		return strings.Join(ret, "\n")
+	}
+
+	db.SetMaxOpenConns(1)
+	for _, hasStats := range []bool{false, true} {
+		if hasStats {
+			_, err := db.ExecContext(ctx, "ANALYZE octelium_resources")
+			require.Nil(t, err)
+		}
+
+		for _, req := range []*rmetav1.GetOptions{
+			{Name: usr.GetMetadata().Name},
+			{Uid: usr.GetMetadata().Uid},
+		} {
+			plan := getPlan(`SELECT "resource" FROM`, func() {
+				got, err := srv.doGet(ctx, req, api, version, ucorev1.KindUser)
+				require.Nil(t, err)
+				assert.True(t, proto.Equal(usr, got))
+			})
+			assert.NotContains(t, plan, listIndex, "%t", hasStats)
+			assert.NotContains(t, plan, "Seq Scan", "%t", hasStats)
+		}
+
+		for _, req := range []*rmetav1.ListOptions{
+			{}, {Paginate: true, ItemsPerPage: 2}, {ExcludeSystemHidden: true, ExcludeUserHidden: true},
+			{OrderBy: []*rmetav1.ListOptions_OrderBy{{Type: rmetav1.ListOptions_OrderBy_TYPE_NAME}}},
+			{OrderBy: []*rmetav1.ListOptions_OrderBy{{
+				Type: rmetav1.ListOptions_OrderBy_TYPE_CREATED_AT, Mode: rmetav1.ListOptions_OrderBy_MODE_DESC}}},
+		} {
+			plan := getPlan(`SELECT "resource", count(*)`, func() {
+				_, meta, err := srv.doList(ctx, req, api, version, ucorev1.KindGateway)
+				require.Nil(t, err)
+				assert.Equal(t, uint32(5), meta.TotalCount)
+			})
+			assert.Contains(t, plan, listIndex, "%t %+v", hasStats, req)
+		}
+
+		for _, afterID := range []int64{0, 2500, 1 << 40} {
+			plan := getPlan(`SELECT "id", "resource"`, func() {
+				_, _, _, _, err := srv.doListAfterID(ctx, api, version, ucorev1.KindGateway, afterID, 500)
+				require.Nil(t, err)
+			})
+			if hasStats && afterID == 1<<40 {
+				assert.NotContains(t, plan, "Seq Scan")
+				continue
+			}
+			assert.Contains(t, plan, listIndex, "%t %d", hasStats, afterID)
+		}
+	}
+}
+
 func newStartupDatabase(t *testing.T) (*sql.DB, string) {
 	t.Helper()
 	t.Setenv("PGAPPNAME", "gen011-control")
@@ -2235,7 +2511,7 @@ func newStartupDatabase(t *testing.T) (*sql.DB, string) {
 }
 
 func TestServerStartupQueryContext(t *testing.T) {
-	for _, mode := range []string{"cancel", "deadline", "probe-error", "migration-error", "migration-cancel", "migration-deadline", "successful-startup-context-ends"} {
+	for _, mode := range []string{"cancel", "deadline", "probe-error", "migration-error", "migration-cancel", "migration-deadline", "migrated-locked", "successful-startup-context-ends"} {
 		t.Run(mode, func(t *testing.T) {
 			db, name := newStartupDatabase(t)
 			body := "RETURN 'startup-test';"
@@ -2253,8 +2529,12 @@ func TestServerStartupQueryContext(t *testing.T) {
 				require.NoError(t, err)
 			}
 			var migrationLock *sql.Tx
-			if mode == "migration-cancel" || mode == "migration-deadline" {
+			if mode == "migration-cancel" || mode == "migration-deadline" || mode == "migrated-locked" {
 				require.NoError(t, postgresutils.Migrate(t.Context(), db))
+				if mode != "migrated-locked" {
+					_, err = db.ExecContext(t.Context(), "DROP INDEX "+uniqueNameIndex)
+					require.NoError(t, err)
+				}
 				migrationLock, err = db.BeginTx(t.Context(), nil)
 				require.NoError(t, err)
 				defer migrationLock.Rollback()
@@ -2277,7 +2557,7 @@ func TestServerStartupQueryContext(t *testing.T) {
 				server, err := NewServer(ctx, nil)
 				done <- result{server, err}
 			}()
-			if mode == "cancel" || mode == "deadline" || migrationLock != nil {
+			if mode == "cancel" || mode == "deadline" || mode == "migration-cancel" || mode == "migration-deadline" {
 				require.Eventually(t, func() bool {
 					var count int
 					query := "SELECT count(*) FROM pg_stat_activity WHERE datname = $1 AND application_name = 'gen011-startup' AND query = 'SELECT current_database();' AND state = 'active'"
@@ -2303,7 +2583,7 @@ func TestServerStartupQueryContext(t *testing.T) {
 				}
 				t.Fatal("Resource-server startup ignored the query context")
 			}
-			if mode == "successful-startup-context-ends" {
+			if mode == "successful-startup-context-ends" || mode == "migrated-locked" {
 				require.NoError(t, got.err)
 				require.NotNil(t, got.server)
 				defer got.server.Stop()

@@ -93,6 +93,7 @@ func Phases() []Phase {
 		{"RscServerConcurrentLifecycle", testRscServerConcurrentLifecycle},
 		{"RscServerConcurrentCreate", testRscServerConcurrentCreate},
 		{"RscServerUniqueNames", testRscServerUniqueNames},
+		{"RscServerListIndex", testRscServerListIndex},
 		{"RscServerBlockedWrites", testRscServerBlockedWrites},
 		{"RscServerKindIsolation", testRscServerKindIsolation},
 		{"Nocturne", testNocturne},
@@ -162,6 +163,7 @@ func Phases() []Phase {
 		{"ClusterUpgrade", testClusterUpgrade},
 		{"ComponentHealth", testComponentHealth},
 		{"RscServerResilience", testRscServerResilience},
+		{"RscServerMigration", testRscServerMigration},
 	}
 }
 

@@ -865,6 +865,54 @@ func testRscServerConcurrentCreate(t *testing.T, h *harness.H) {
 	}
 }
 
+func testRscServerListIndex(t *testing.T, h *harness.H) {
+	ctx := t.Context()
+	db, err := h.ClusterDB(ctx)
+	require.Nil(t, err)
+
+	var def string
+	var valid bool
+	require.Nil(t, db.QueryRowContext(ctx, `SELECT pg_get_indexdef(indexrelid), indisvalid
+		FROM pg_index WHERE indexrelid = to_regclass($1)`,
+		"idx_octelium_resources_api_version_kind_id").Scan(&def, &valid))
+	assert.True(t, valid, def)
+	assert.Contains(t, def, "(api, version, kind, id) WHERE (id > 0)")
+
+	var count int
+	require.Nil(t, db.QueryRowContext(ctx,
+		`SELECT count(*) FROM octelium_resources WHERE id <= 0`).Scan(&count))
+	assert.Zero(t, count)
+}
+
+func testRscServerMigration(t *testing.T, h *harness.H) {
+	ctx := t.Context()
+	db, err := h.ClusterDB(ctx)
+	require.Nil(t, err)
+
+	policy := newAllowPolicy(t, h, h.Name())
+	tx, err := db.BeginTx(ctx, nil)
+	require.Nil(t, err)
+	defer tx.Rollback()
+	_, err = tx.ExecContext(ctx,
+		`UPDATE octelium_resources SET kind = kind WHERE uid = $1`, policy.Metadata.Uid)
+	require.Nil(t, err)
+
+	replaced := h.RestartComponentWithin(t, "rscserver", time.Minute)
+	zap.L().Info("rscServer replaced during an open write", zap.Duration("elapsed", replaced))
+
+	h.Eventually(t, "the admin API to answer again", harness.DecisionBudget,
+		func(ctx context.Context) error {
+			_, err := h.CoreC().ListPolicy(ctx, &corev1.ListPolicyOptions{})
+			return err
+		})
+
+	created := newAllowPolicy(t, h, h.Name())
+	created.Metadata.DisplayName = "updated"
+	_, err = h.CoreC().UpdatePolicy(ctx, created)
+	require.Nil(t, err)
+	require.Nil(t, tx.Rollback())
+}
+
 func testRscServerUniqueNames(t *testing.T, h *harness.H) {
 	ctx := t.Context()
 	db, err := h.ClusterDB(ctx)

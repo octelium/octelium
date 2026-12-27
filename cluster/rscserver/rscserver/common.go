@@ -547,6 +547,7 @@ func (s *Server) doList(ctx context.Context,
 	filters = append(filters, goqu.C("api").Eq(api))
 	filters = append(filters, goqu.C("version").Eq(version))
 	filters = append(filters, goqu.C("kind").Eq(kind))
+	filters = append(filters, goqu.C("id").Gt(0))
 
 	if err := checkListOptions(req); err != nil {
 		return nil, nil, rerr.InvalidWithErr(err)
