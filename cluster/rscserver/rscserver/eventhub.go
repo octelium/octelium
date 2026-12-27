@@ -322,10 +322,12 @@ func (h *eventHub) hasSubscribers(streamKey string) bool {
 	return len(h.subs[streamKey]) > 0
 }
 
-func (h *eventHub) dispatch(streamKey, id string, ev *rmetav1.WatchEvent) {
+func (h *eventHub) enqueue(streamKey, id string, ev *rmetav1.WatchEvent) []*eventSubscriber {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+
 	var overflowed []*eventSubscriber
 
-	h.mu.RLock()
 	for sub := range h.subs[streamKey] {
 		if compareStreamIDs(id, sub.barrierID) <= 0 {
 			continue
@@ -335,9 +337,12 @@ func (h *eventHub) dispatch(streamKey, id string, ev *rmetav1.WatchEvent) {
 			overflowed = append(overflowed, sub)
 		}
 	}
-	h.mu.RUnlock()
 
-	for _, sub := range overflowed {
+	return overflowed
+}
+
+func (h *eventHub) dispatch(streamKey, id string, ev *rmetav1.WatchEvent) {
+	for _, sub := range h.enqueue(streamKey, id, ev) {
 		zap.L().Warn("Watch subscriber queue is full. Closing the subscriber",
 			zap.String("stream", streamKey))
 		h.unsubscribe(sub)
@@ -377,7 +382,9 @@ func parseWatchEventMessage(api, version, kind string, msg redis.XMessage) (*rme
 	return ev, nil
 }
 
-func (h *eventHub) handleMessage(streamKey, api, version, kind string, msg redis.XMessage) error {
+func (h *eventHub) handleMessage(streamKey, api, version, kind string, msg redis.XMessage) (err error) {
+	defer vutils.RecoverErr(&err)
+
 	ev, err := parseWatchEventMessage(api, version, kind, msg)
 	if err != nil {
 		return err
@@ -433,40 +440,51 @@ func (h *eventHub) checkGaps(ctx context.Context) {
 	h.mu.RUnlock()
 
 	for _, streamKey := range streamKeys {
-		cursor, ok := h.getCursor(streamKey)
-		if !ok || cursor == streamIDZero {
-			continue
+		if err := h.checkGap(ctx, streamKey); err != nil {
+			zap.L().Debug("Could not check the Watch stream for gaps",
+				zap.String("stream", streamKey), zap.Error(err))
 		}
+	}
+}
 
-		lastID, err := h.getLastID(ctx, streamKey)
-		if err != nil {
-			continue
-		}
+func (h *eventHub) checkGap(ctx context.Context, streamKey string) (err error) {
+	defer vutils.RecoverErr(&err)
 
-		if compareStreamIDs(lastID, cursor) < 0 {
-			zap.L().Warn("The Watch stream is behind the current position. It was lost or recreated. Closing all its subscribers",
-				zap.String("stream", streamKey),
-				zap.String("cursor", cursor), zap.String("lastID", lastID))
+	cursor, ok := h.getCursor(streamKey)
+	if !ok || cursor == streamIDZero {
+		return nil
+	}
 
-			h.closeStream(streamKey)
-			continue
-		}
+	lastID, err := h.getLastID(ctx, streamKey)
+	if err != nil {
+		return err
+	}
 
-		firstID, err := h.getFirstID(ctx, streamKey)
-		if err != nil || firstID == "" {
-			continue
-		}
-
-		if compareStreamIDs(firstID, cursor) <= 0 {
-			continue
-		}
-
-		zap.L().Warn("The Watch stream was trimmed past the current position. Closing all its subscribers",
+	if compareStreamIDs(lastID, cursor) < 0 {
+		zap.L().Warn("The Watch stream is behind the current position. It was lost or recreated. Closing all its subscribers",
 			zap.String("stream", streamKey),
-			zap.String("cursor", cursor), zap.String("firstID", firstID))
+			zap.String("cursor", cursor), zap.String("lastID", lastID))
 
 		h.closeStream(streamKey)
+		return nil
 	}
+
+	firstID, err := h.getFirstID(ctx, streamKey)
+	if err != nil {
+		return err
+	}
+
+	if firstID == "" || compareStreamIDs(firstID, cursor) <= 0 {
+		return nil
+	}
+
+	zap.L().Warn("The Watch stream was trimmed past the current position. Closing all its subscribers",
+		zap.String("stream", streamKey),
+		zap.String("cursor", cursor), zap.String("firstID", firstID))
+
+	h.closeStream(streamKey)
+
+	return nil
 }
 
 func (h *eventHub) closeStream(streamKey string) {
@@ -491,7 +509,21 @@ func (h *eventHub) sleep(ctx context.Context, d time.Duration) {
 	}
 }
 
-func (h *eventHub) doRead(ctx context.Context) error {
+func (h *eventHub) readStreams(ctx context.Context, conn *redis.Conn, args []string) (_ []redis.XStream, err error) {
+	defer vutils.RecoverErr(&err)
+	defer onPanic(h.closeAll)
+
+	return conn.XRead(ctx, &redis.XReadArgs{
+		Streams: args,
+		Count:   streamReadCount,
+		Block:   streamReadBlock,
+	}).Result()
+}
+
+func (h *eventHub) doRead(ctx context.Context) (err error) {
+	defer vutils.RecoverErr(&err)
+	defer onPanic(h.closeAll)
+
 	generation := h.readGeneration.Load()
 
 	args := h.getReadArgs()
@@ -501,6 +533,12 @@ func (h *eventHub) doRead(ctx context.Context) error {
 	}
 
 	conn := h.redisC.Conn()
+	isReading := false
+	defer func() {
+		if !isReading {
+			conn.Close()
+		}
+	}()
 
 	clientID, err := conn.ClientID(ctx).Result()
 	if err != nil {
@@ -525,19 +563,15 @@ func (h *eventHub) doRead(ctx context.Context) error {
 	}()
 
 	if h.readGeneration.Load() != generation {
-		conn.Close()
 		return nil
 	}
 
 	resCh := make(chan *streamReadResult, 1)
+	isReading = true
 	go func() {
 		defer conn.Close()
 
-		res, err := conn.XRead(readCtx, &redis.XReadArgs{
-			Streams: args,
-			Count:   streamReadCount,
-			Block:   streamReadBlock,
-		}).Result()
+		res, err := h.readStreams(readCtx, conn, args)
 
 		resCh <- &streamReadResult{
 			res: res,

@@ -164,6 +164,9 @@ func (s *Server) doExec(ctx context.Context, sqln string, sqlargs ...any) (sql.R
 		return nil, getDBErr(ctx, err)
 	}
 	defer conn.Close()
+	defer onPanic(func() {
+		dropDBConn(conn)
+	})
 
 	ret, err := conn.ExecContext(ctx, sqln, sqlargs...)
 	if err != nil {
@@ -172,15 +175,19 @@ func (s *Server) doExec(ctx context.Context, sqln string, sqlargs ...any) (sql.R
 		}
 
 		if postgresutils.IsReadOnly(err) {
-			conn.Raw(func(any) error {
-				return driver.ErrBadConn
-			})
+			dropDBConn(conn)
 		}
 
 		return nil, getDBWriteErr(ctx, err)
 	}
 
 	return ret, nil
+}
+
+func dropDBConn(conn *sql.Conn) {
+	conn.Raw(func(any) error {
+		return driver.ErrBadConn
+	})
 }
 
 func getDBErr(ctx context.Context, err error) error {

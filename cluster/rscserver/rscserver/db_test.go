@@ -55,12 +55,13 @@ import (
 )
 
 type tstDBProxy struct {
-	mu       sync.Mutex
-	addr     string
-	lis      net.Listener
-	conns    map[net.Conn]struct{}
-	frozen   map[net.Conn]struct{}
-	loseResp []byte
+	mu          sync.Mutex
+	addr        string
+	lis         net.Listener
+	conns       map[net.Conn]struct{}
+	frozen      map[net.Conn]struct{}
+	loseResp    []byte
+	corruptResp []byte
 }
 
 func newTstDBProxy(t *testing.T) *tstDBProxy {
@@ -147,6 +148,29 @@ func (p *tstDBProxy) takeLoseResponse(data []byte) bool {
 	return true
 }
 
+func (p *tstDBProxy) setCorruptResponse(tag string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.corruptResp = append([]byte(tag), 0)
+}
+
+func (p *tstDBProxy) corrupt(data []byte) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	if len(p.corruptResp) == 0 {
+		return
+	}
+
+	idx := bytes.Index(data, p.corruptResp)
+	if idx < 0 {
+		return
+	}
+
+	data[idx+len(p.corruptResp)-1] = 'x'
+	p.corruptResp = nil
+}
+
 func (p *tstDBProxy) serve(conn net.Conn) {
 	defer conn.Close()
 
@@ -175,6 +199,7 @@ func (p *tstDBProxy) serve(conn net.Conn) {
 				return
 			default:
 			}
+			p.corrupt(buf[:n])
 			if _, err := conn.Write(buf[:n]); err != nil {
 				return
 			}

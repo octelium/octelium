@@ -258,7 +258,7 @@ func (s *Server) Run(ctx context.Context) error {
 		return err
 	}
 	if err := s.setSecretManager(ctx); err != nil {
-		zap.L().Warn("Could not setSecretManager", zap.Error(err))
+		return errors.Wrap(err, "Could not set the secret manager")
 	}
 
 	if err := func() error {

@@ -19,6 +19,7 @@ package rscserver
 import (
 	"context"
 	"regexp"
+	"strings"
 
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/common/vutils"
@@ -68,7 +69,9 @@ func getRequestInfo(u string) (*regexResult, error) {
 	return ret, nil
 }
 
-func (s *Server) handleUnaryRequest(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+func (s *Server) handleUnaryRequest(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
+	defer recoverRequest(info.FullMethod, &err)
+
 	i, err := getRequestInfo(info.FullMethod)
 	if err != nil {
 		return handler(ctx, req)
@@ -87,6 +90,10 @@ func (s *Server) handleUnaryRequest(ctx context.Context, req any, info *grpc.Una
 		}
 		return metric.WithAttributes(attrs...)
 	}
+
+	defer onPanic(func() {
+		s.commonMetrics.atRequestEnd(startedAt.AsTime(), commonAttrs(errPanic, strings.ToLower(i.verb)))
+	})
 
 	switch i.verb {
 	case "Get":
@@ -121,7 +128,9 @@ func (s *Server) handleUnaryRequest(ctx context.Context, req any, info *grpc.Una
 	}
 }
 
-func (s *Server) handleStreamRequest(srv any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+func (s *Server) handleStreamRequest(srv any, stream grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) (err error) {
+	defer recoverRequest(info.FullMethod, &err)
+
 	i, err := getRequestInfo(info.FullMethod)
 	if err != nil {
 		return handler(srv, stream)

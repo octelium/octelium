@@ -77,6 +77,17 @@ func (s *Server) publishWatchEvent(ctx context.Context, api, version, kind strin
 	return nil
 }
 
+func (s *Server) resyncAfterPanic(ctx context.Context, itm umetav1.ResourceObjectI, api, version, kind string) {
+	zap.L().Warn("A write did not complete because of a panic. Closing all the stream subscribers to force resync",
+		zap.String("api", api), zap.String("version", version), zap.String("kind", kind))
+
+	if s.eventHub != nil {
+		s.eventHub.closeStream(getRscStreamKey(api, version, kind))
+	}
+
+	s.doInvalidateCache(ctx, itm, api, version, kind)
+}
+
 func (s *Server) publishMessage(ctx context.Context, api, version, kind string, msg proto.Message) error {
 
 	data, err := pbutils.Marshal(msg)
