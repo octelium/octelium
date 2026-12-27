@@ -222,7 +222,7 @@ func (c *tstPanic) requireDisconnected(t *testing.T, usr *tstuser.User) {
 	usr.Resync()
 	assert.False(t, usr.Session.Status.IsConnected)
 	assert.Nil(t, usr.Session.Status.Connection)
-	assert.Equal(t, 0, len(c.s.setupLimiter.slots))
+	requireTstSetupLimiterIdle(t, c.s.setupLimiter)
 
 	c.s.connServer.RLock()
 	defer c.s.connServer.RUnlock()

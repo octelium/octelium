@@ -163,17 +163,14 @@ func (s *Server) setupConnection(ctx context.Context, i *userctx.UserCtx,
 	req *userv1.ConnectRequest_Initialize) (
 	*userv1.ConnectResponse, *corev1.Session_Status_Connection, error) {
 
-	release, err := s.setupLimiter.acquire(ctx)
+	release, err := s.setupLimiter.acquire(ctx, i.Session.Metadata.Uid)
 	if err != nil {
 		return nil, nil, err
 	}
 	defer release()
 
-	if i.Session.Status.Connection != nil {
-		zap.L().Debug("There is an old active Connection on this Session. Disconnecting it first...")
-		if _, err := s.doDisconnect(ctx, i); err != nil {
-			return nil, nil, err
-		}
+	if _, err := s.doDisconnect(ctx, i); err != nil {
+		return nil, nil, err
 	}
 
 	return s.doInitConnect(ctx, req)
@@ -701,21 +698,19 @@ func (s *Server) tryDisconnectConnection(ctx context.Context, i *userctx.UserCtx
 
 	upstream.SetDisconnected(sess, pbutils.Now())
 
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), connectStateTimeout)
+	defer cancel()
+
 	if _, err := s.octeliumC.CoreC().UpdateSession(ctx, sess); err != nil {
 		return nil, serr.InternalWithErr(err)
 	}
 
-	{
-		ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), connectStateTimeout)
-		defer cancel()
-
-		s.releaseConnectionAddresses(ctx, &corev1.Session{
-			Metadata: sess.Metadata,
-			Status: &corev1.Session_Status{
-				Connection: conn,
-			},
-		})
-	}
+	s.releaseConnectionAddresses(ctx, &corev1.Session{
+		Metadata: sess.Metadata,
+		Status: &corev1.Session_Status{
+			Connection: conn,
+		},
+	})
 
 	zap.L().Debug("Successfully disconnected Session", zap.String("sess", i.Session.Metadata.Name))
 

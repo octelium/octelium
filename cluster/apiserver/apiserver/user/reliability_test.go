@@ -624,6 +624,22 @@ func TestConnectAfterCrashedLockHolder(t *testing.T) {
 	assert.Equal(t, 1, len(getTestReliabilityActiveIndexes(t, tst)))
 }
 
+func TestConnectStaleSessionSnapshotReleasesPreviousAddresses(t *testing.T) {
+	tst, err := tests.Initialize(nil)
+	require.Nil(t, err)
+	t.Cleanup(func() { tst.Destroy() })
+	s, adminS := newFakeServers(tst.C)
+	usr, err := tstuser.NewUserWithType(tst.C.OcteliumC, adminS, s, nil, corev1.User_Spec_HUMAN, corev1.Session_Status_CLIENT)
+	require.Nil(t, err)
+	before := getTestReliabilityActiveIndexes(t, tst)
+	_, err = s.DoInitConnect(usr.Ctx(), &userv1.ConnectRequest_Initialize{})
+	require.Nil(t, err)
+	stream := startTestReliabilityConnect(t, s, usr.Ctx())
+	stream.stop(t)
+	assert.ElementsMatch(t, before, getTestReliabilityActiveIndexes(t, tst),
+		"a Connection replaced through a stale Session snapshot keeps its addresses allocated")
+}
+
 func TestConnectReliabilityKnownIssues(t *testing.T) {
 	if os.Getenv("OCTELIUM_TEST_KNOWN_ISSUES") != "true" {
 		t.Skip("set OCTELIUM_TEST_KNOWN_ISSUES=true to run unresolved regressions listed in tmp/client-reliability-report.md")
@@ -642,20 +658,5 @@ func TestConnectReliabilityKnownIssues(t *testing.T) {
 				"the Disconnect of the previous Connection is delivered to the new one and only clock ordering protects the client")
 		case <-time.After(500 * time.Millisecond):
 		}
-	})
-	t.Run("RL-25-stale-session-snapshot-leaks-previous-addresses", func(t *testing.T) {
-		tst, err := tests.Initialize(nil)
-		require.Nil(t, err)
-		t.Cleanup(func() { tst.Destroy() })
-		s, adminS := newFakeServers(tst.C)
-		usr, err := tstuser.NewUserWithType(tst.C.OcteliumC, adminS, s, nil, corev1.User_Spec_HUMAN, corev1.Session_Status_CLIENT)
-		require.Nil(t, err)
-		before := getTestReliabilityActiveIndexes(t, tst)
-		_, err = s.DoInitConnect(usr.Ctx(), &userv1.ConnectRequest_Initialize{})
-		require.Nil(t, err)
-		stream := startTestReliabilityConnect(t, s, usr.Ctx())
-		stream.stop(t)
-		assert.ElementsMatch(t, before, getTestReliabilityActiveIndexes(t, tst),
-			"a Connection replaced through a stale Session snapshot keeps its addresses allocated")
 	})
 }

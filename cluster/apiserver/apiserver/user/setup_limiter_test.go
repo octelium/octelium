@@ -18,6 +18,8 @@ package user
 
 import (
 	"context"
+	"fmt"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -28,19 +30,35 @@ import (
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/admin"
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/octelium/octelium/cluster/common/tests/tstuser"
+	"github.com/octelium/octelium/pkg/utils/utilrand"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
 
+func getTstSetupLimiterActive(l *setupLimiter) int {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.active
+}
+
+func requireTstSetupLimiterIdle(t *testing.T, l *setupLimiter) {
+	t.Helper()
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	require.Equal(t, 0, l.active)
+	require.Equal(t, 0, len(l.sessions))
+	require.Equal(t, 0, len(l.queue))
+}
+
 func TestSetupLimiter(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		l := newSetupLimiter(2, 10*time.Second)
 
-		releaseFirst, err := l.acquire(t.Context())
+		releaseFirst, err := l.acquire(t.Context(), "first")
 		require.Nil(t, err)
-		releaseSecond, err := l.acquire(t.Context())
+		releaseSecond, err := l.acquire(t.Context(), "second")
 		require.Nil(t, err)
 
 		type result struct {
@@ -51,7 +69,7 @@ func TestSetupLimiter(t *testing.T) {
 		resCh := make(chan result, 3)
 		for i := range 3 {
 			go func() {
-				release, err := l.acquire(t.Context())
+				release, err := l.acquire(t.Context(), fmt.Sprintf("sess-%d", i))
 				resCh <- result{idx: i, release: release, err: err}
 			}()
 			synctest.Wait()
@@ -82,10 +100,10 @@ func TestSetupLimiter(t *testing.T) {
 		assert.Equal(t, codes.ResourceExhausted, status.Code(third.err))
 		assert.Nil(t, third.release)
 
-		assert.Equal(t, 2, len(l.slots))
+		assert.Equal(t, 2, l.active)
 		first.release()
 		second.release()
-		assert.Equal(t, 0, len(l.slots))
+		requireTstSetupLimiterIdle(t, l)
 	})
 }
 
@@ -93,7 +111,7 @@ func TestSetupLimiterCanceled(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		l := newSetupLimiter(1, 10*time.Second)
 
-		release, err := l.acquire(t.Context())
+		release, err := l.acquire(t.Context(), "first")
 		require.Nil(t, err)
 
 		errCh := make(chan error, 1)
@@ -102,7 +120,7 @@ func TestSetupLimiterCanceled(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		go func() {
-			_, err := l.acquire(ctx)
+			_, err := l.acquire(ctx, "second")
 			errCh <- err
 		}()
 		synctest.Wait()
@@ -113,15 +131,15 @@ func TestSetupLimiterCanceled(t *testing.T) {
 
 		ctx, cancel = context.WithTimeout(t.Context(), 2*time.Second)
 		defer cancel()
-		_, err = l.acquire(ctx)
+		_, err = l.acquire(ctx, "second")
 		assert.Equal(t, codes.DeadlineExceeded, status.Code(err))
 		assert.Equal(t, 2*time.Second, time.Since(startedAt))
 
-		assert.Equal(t, 1, len(l.slots))
+		assert.Equal(t, 1, l.active)
 		release()
-		assert.Equal(t, 0, len(l.slots))
+		requireTstSetupLimiterIdle(t, l)
 
-		release, err = l.acquire(t.Context())
+		release, err = l.acquire(t.Context(), "second")
 		require.Nil(t, err)
 		release()
 	})
@@ -133,9 +151,9 @@ func TestSetupLimiterConcurrent(t *testing.T) {
 		l := newSetupLimiter(setupMaxConcurrent, setupWaitTimeout)
 
 		var active, maxActive, done atomic.Int64
-		for range total {
+		for i := range total {
 			go func() {
-				release, err := l.acquire(t.Context())
+				release, err := l.acquire(t.Context(), fmt.Sprintf("sess-%d", i))
 				if !assert.Nil(t, err) {
 					return
 				}
@@ -156,7 +174,326 @@ func TestSetupLimiterConcurrent(t *testing.T) {
 		synctest.Wait()
 		assert.Equal(t, int64(total), done.Load())
 		assert.Equal(t, int64(setupMaxConcurrent), maxActive.Load())
-		assert.Equal(t, 0, len(l.slots))
+		requireTstSetupLimiterIdle(t, l)
+	})
+}
+
+type tstSetupLimiterRequest struct {
+	name    string
+	cancel  context.CancelFunc
+	release func()
+	err     error
+	doneCh  chan struct{}
+}
+
+type tstSetupLimiter struct {
+	l       *setupLimiter
+	started []string
+}
+
+func (c *tstSetupLimiter) acquire(t *testing.T, sessUID, name string) *tstSetupLimiterRequest {
+	t.Helper()
+	ctx, cancel := context.WithCancel(t.Context())
+	ret := &tstSetupLimiterRequest{
+		name:   name,
+		cancel: cancel,
+		doneCh: make(chan struct{}),
+	}
+	go func() {
+		defer close(ret.doneCh)
+		ret.release, ret.err = c.l.acquire(ctx, sessUID)
+		if ret.err == nil {
+			c.started = append(c.started, name)
+		}
+	}()
+	synctest.Wait()
+	return ret
+}
+
+func (r *tstSetupLimiterRequest) isWaiting() bool {
+	select {
+	case <-r.doneCh:
+		return false
+	default:
+		return true
+	}
+}
+
+func (r *tstSetupLimiterRequest) finish(t *testing.T) {
+	t.Helper()
+	require.False(t, r.isWaiting(), "%s", r.name)
+	require.Nil(t, r.err, "%s", r.name)
+	r.release()
+	synctest.Wait()
+}
+
+func TestSetupLimiterSameSession(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := &tstSetupLimiter{l: newSetupLimiter(4, 10*time.Second)}
+
+		first := c.acquire(t, "busy", "first")
+		second := c.acquire(t, "busy", "second")
+		third := c.acquire(t, "busy", "third")
+		other := c.acquire(t, "other", "other")
+		assert.Equal(t, []string{"first", "other"}, c.started)
+		assert.Equal(t, 2, c.l.active)
+		other.finish(t)
+
+		time.Sleep(4 * time.Second)
+		synctest.Wait()
+		assert.True(t, second.isWaiting())
+		assert.True(t, third.isWaiting())
+
+		first.finish(t)
+		assert.Equal(t, []string{"first", "other", "third"}, c.started)
+		assert.True(t, second.isWaiting())
+		assert.Equal(t, 1, c.l.active)
+
+		third.finish(t)
+		assert.True(t, second.isWaiting())
+		requireTstSetupLimiterIdle(t, c.l)
+
+		time.Sleep(6 * time.Second)
+		synctest.Wait()
+		assert.False(t, second.isWaiting())
+		assert.Equal(t, codes.Aborted, status.Code(second.err))
+		assert.Nil(t, second.release)
+		requireTstSetupLimiterIdle(t, c.l)
+
+		fourth := c.acquire(t, "busy", "fourth")
+		fourth.finish(t)
+		requireTstSetupLimiterIdle(t, c.l)
+	})
+}
+
+func TestSetupLimiterSameSessionKeepsPlace(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := &tstSetupLimiter{l: newSetupLimiter(1, 10*time.Second)}
+
+		active := c.acquire(t, "active", "active")
+		oldAttempt := c.acquire(t, "client", "client-old")
+		other := c.acquire(t, "other", "other")
+		time.Sleep(3 * time.Second)
+		newAttempt := c.acquire(t, "client", "client-new")
+
+		active.finish(t)
+		assert.Equal(t, []string{"active", "client-new"}, c.started)
+		newAttempt.finish(t)
+		assert.Equal(t, []string{"active", "client-new", "other"}, c.started)
+		other.finish(t)
+
+		assert.True(t, oldAttempt.isWaiting())
+		time.Sleep(7 * time.Second)
+		synctest.Wait()
+		assert.Equal(t, codes.Aborted, status.Code(oldAttempt.err))
+		requireTstSetupLimiterIdle(t, c.l)
+	})
+}
+
+func TestSetupLimiterSameSessionTakesTurns(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := &tstSetupLimiter{l: newSetupLimiter(1, time.Minute)}
+
+		cur := c.acquire(t, "busy", "busy-0")
+		var others []*tstSetupLimiterRequest
+		for i := range 5 {
+			others = append(others, c.acquire(t, fmt.Sprintf("sess-%d", i), fmt.Sprintf("sess-%d", i)))
+			for range 20 {
+				c.acquire(t, "busy", "busy-replaced")
+			}
+		}
+		next := c.acquire(t, "busy", "busy-1")
+		assert.Equal(t, 6, len(c.l.sessions))
+		assert.Equal(t, 5, len(c.l.queue))
+
+		cur.finish(t)
+		for _, other := range others {
+			other.finish(t)
+		}
+		next.finish(t)
+		assert.Equal(t, []string{"busy-0", "sess-0", "sess-1", "sess-2", "sess-3", "sess-4", "busy-1"}, c.started)
+		requireTstSetupLimiterIdle(t, c.l)
+		time.Sleep(time.Minute)
+	})
+}
+
+func TestSetupLimiterSameSessionCanceled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := &tstSetupLimiter{l: newSetupLimiter(1, 10*time.Second)}
+
+		active := c.acquire(t, "active", "active")
+		first := c.acquire(t, "client", "client-first")
+		other := c.acquire(t, "other", "other")
+
+		first.cancel()
+		synctest.Wait()
+		assert.Equal(t, codes.Canceled, status.Code(first.err))
+
+		second := c.acquire(t, "client", "client-second")
+		assert.Equal(t, 2, len(c.l.queue))
+		active.finish(t)
+		assert.Equal(t, []string{"active", "client-second"}, c.started)
+
+		third := c.acquire(t, "client", "client-third")
+		third.cancel()
+		synctest.Wait()
+		assert.Equal(t, codes.Canceled, status.Code(third.err))
+
+		second.finish(t)
+		assert.Equal(t, []string{"active", "client-second", "other"}, c.started)
+
+		gone := c.acquire(t, "gone", "gone")
+		gone.cancel()
+		synctest.Wait()
+		last := c.acquire(t, "last", "last")
+		other.finish(t)
+		assert.Equal(t, []string{"active", "client-second", "other", "last"}, c.started)
+		last.finish(t)
+		requireTstSetupLimiterIdle(t, c.l)
+	})
+}
+
+func TestSetupLimiterSameSessionReplacedAndCanceled(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := &tstSetupLimiter{l: newSetupLimiter(1, 10*time.Second)}
+
+		active := c.acquire(t, "client", "active")
+		replaced := c.acquire(t, "client", "replaced")
+		newest := c.acquire(t, "client", "newest")
+		replaced.cancel()
+		synctest.Wait()
+		assert.Equal(t, codes.Canceled, status.Code(replaced.err))
+
+		active.finish(t)
+		assert.Equal(t, []string{"active", "newest"}, c.started)
+		newest.finish(t)
+		requireTstSetupLimiterIdle(t, c.l)
+	})
+}
+
+func TestSetupLimiterSameSessionNewestLeaves(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := &tstSetupLimiter{l: newSetupLimiter(1, 10*time.Second)}
+
+		active := c.acquire(t, "client", "active")
+		first := c.acquire(t, "client", "first")
+		second := c.acquire(t, "client", "second")
+		third := c.acquire(t, "client", "third")
+		third.cancel()
+		synctest.Wait()
+		assert.Equal(t, codes.Canceled, status.Code(third.err))
+
+		active.finish(t)
+		assert.Equal(t, []string{"active", "second"}, c.started)
+		assert.True(t, first.isWaiting())
+		second.finish(t)
+		requireTstSetupLimiterIdle(t, c.l)
+
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		assert.Equal(t, codes.Aborted, status.Code(first.err))
+	})
+}
+
+func TestSetupLimiterSameSessionTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := &tstSetupLimiter{l: newSetupLimiter(4, 10*time.Second)}
+
+		active := c.acquire(t, "client", "active")
+		replaced := c.acquire(t, "client", "replaced")
+		time.Sleep(4 * time.Second)
+		waiting := c.acquire(t, "client", "waiting")
+		time.Sleep(6 * time.Second)
+		synctest.Wait()
+		assert.Equal(t, codes.Aborted, status.Code(replaced.err))
+		assert.True(t, waiting.isWaiting())
+		time.Sleep(4 * time.Second)
+		synctest.Wait()
+		assert.Equal(t, codes.ResourceExhausted, status.Code(waiting.err))
+		assert.Equal(t, 1, c.l.active)
+
+		active.finish(t)
+		requireTstSetupLimiterIdle(t, c.l)
+		c.acquire(t, "client", "next").finish(t)
+		requireTstSetupLimiterIdle(t, c.l)
+	})
+}
+
+func TestSetupLimiterStoppedWhileStarting(t *testing.T) {
+	l := newSetupLimiter(1, time.Minute)
+
+	first := l.startWaiting("first")
+	second := l.startWaiting("second")
+	<-first
+	assert.False(t, l.stopWaiting("first", first))
+	<-second
+	assert.Equal(t, 1, l.active)
+
+	next := l.startWaiting("second")
+	assert.False(t, l.stopWaiting("second", second))
+	<-next
+	assert.Equal(t, 1, l.active)
+
+	l.release("second")
+	requireTstSetupLimiterIdle(t, l)
+}
+
+func TestSetupLimiterRandom(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const limit = 8
+		const totalSessions = 40
+		l := newSetupLimiter(limit, 500*time.Millisecond)
+
+		var mu sync.Mutex
+		var active, maxActive int
+		activeSessions := make(map[string]int)
+		results := make(map[codes.Code]int)
+
+		var wg sync.WaitGroup
+		for i := range 4000 {
+			sessUID := fmt.Sprintf("sess-%d", i%totalSessions)
+			if i%4 == 0 {
+				sessUID = "busy"
+			}
+			delay := time.Duration(utilrand.GetRandomRangeMath(0, 5000)) * time.Millisecond
+			hold := time.Duration(utilrand.GetRandomRangeMath(1, 80)) * time.Millisecond
+			timeout := time.Duration(utilrand.GetRandomRangeMath(1, 1000)) * time.Millisecond
+			wg.Go(func() {
+				time.Sleep(delay)
+				ctx, cancel := context.WithTimeout(t.Context(), timeout)
+				defer cancel()
+
+				release, err := l.acquire(ctx, sessUID)
+				mu.Lock()
+				results[status.Code(err)]++
+				if err != nil {
+					mu.Unlock()
+					return
+				}
+				active++
+				maxActive = max(maxActive, active)
+				activeSessions[sessUID]++
+				assert.Equal(t, 1, activeSessions[sessUID])
+				mu.Unlock()
+
+				time.Sleep(hold)
+
+				mu.Lock()
+				active--
+				activeSessions[sessUID]--
+				mu.Unlock()
+				release()
+			})
+		}
+		wg.Wait()
+
+		assert.Equal(t, limit, maxActive)
+		requireTstSetupLimiterIdle(t, l)
+		assert.True(t, results[codes.OK] > 0)
+		assert.True(t, results[codes.Aborted] > 0)
+		assert.True(t, results[codes.DeadlineExceeded] > 0)
+		assert.Equal(t, 4000, results[codes.OK]+results[codes.Aborted]+
+			results[codes.DeadlineExceeded]+results[codes.ResourceExhausted])
 	})
 }
 
@@ -290,7 +627,7 @@ func TestConnectSetupLimit(t *testing.T) {
 		requireTstSetupState(t, conn)
 	}
 	assert.True(t, c.maxActive.Load() <= 2, "%d", c.maxActive.Load())
-	assert.Equal(t, 0, len(c.s.setupLimiter.slots))
+	requireTstSetupLimiterIdle(t, c.s.setupLimiter)
 	assert.Equal(t, total, len(getTestReliabilityActiveIndexes(t, c.tst)))
 	for _, usr := range usrs {
 		usr.Resync()
@@ -347,7 +684,7 @@ func TestConnectSetupLimitCanceled(t *testing.T) {
 	}
 	secondConn.cancel()
 	assert.Equal(t, codes.Canceled, status.Code(requireTstSetupErr(t, secondConn)))
-	assert.Equal(t, 1, len(c.s.setupLimiter.slots))
+	assert.Equal(t, 1, getTstSetupLimiterActive(c.s.setupLimiter))
 
 	close(c.unblock)
 	requireTstSetupState(t, firstConn)
@@ -527,7 +864,7 @@ func TestConnectSetupLimitReleasedAfterErrors(t *testing.T) {
 			stream.ctx = tc.usr.Ctx()
 			stream.requests <- &userv1.ConnectRequest{Type: &userv1.ConnectRequest_Initialize_{Initialize: tc.req}}
 			assert.Equal(t, tc.code, status.Code(c.s.Connect(stream)))
-			assert.Equal(t, 0, len(c.s.setupLimiter.slots))
+			requireTstSetupLimiterIdle(t, c.s.setupLimiter)
 		})
 	}
 
@@ -540,9 +877,174 @@ func TestConnectSetupLimitReleasedAfterErrors(t *testing.T) {
 
 func TestConnectSetupLimitDefault(t *testing.T) {
 	s := NewServer(nil)
-	assert.Equal(t, setupMaxConcurrent, cap(s.setupLimiter.slots))
+	assert.Equal(t, setupMaxConcurrent, s.setupLimiter.limit)
 	assert.Equal(t, setupWaitTimeout, s.setupLimiter.waitTimeout)
 
 	const oldClientStateTimeout = 20 * time.Second
 	assert.True(t, setupWaitTimeout <= oldClientStateTimeout*3/4)
+}
+
+func (c *tstSetupLimit) requireWaiting(t *testing.T, usr *tstuser.User, count int) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		c.s.setupLimiter.mu.Lock()
+		defer c.s.setupLimiter.mu.Unlock()
+		sess, ok := c.s.setupLimiter.sessions[usr.Session.Metadata.Uid]
+		return ok && len(sess.waiting) == count
+	}, 10*time.Second, 5*time.Millisecond)
+}
+
+func TestConnectSameSession(t *testing.T) {
+	c := newTstSetupLimit(t, 2, 4*time.Second)
+	usr, other := c.newUser(t), c.newUser(t)
+
+	c.block()
+	firstConn := c.connect(usr.Ctx())
+	c.waitEntered(t, 1)
+	secondConn := c.connect(usr.Ctx())
+	c.requireWaiting(t, usr, 1)
+	thirdConn := c.connect(usr.Ctx())
+	c.requireWaiting(t, usr, 2)
+	otherConn := c.connect(other.Ctx())
+	c.waitEntered(t, 1)
+	assert.Equal(t, 2, getTstSetupLimiterActive(c.s.setupLimiter))
+	assert.Equal(t, 2, len(getTestReliabilityActiveIndexes(t, c.tst)))
+
+	close(c.unblock)
+	requireTstSetupState(t, otherConn)
+	requireTstSetupState(t, firstConn)
+	requireTstSetupState(t, thirdConn)
+	assert.Equal(t, codes.Aborted, status.Code(requireTstSetupErr(t, secondConn)))
+
+	select {
+	case msg := <-firstConn.stream.sent:
+		assert.NotNil(t, msg.GetDisconnect())
+	case <-time.After(10 * time.Second):
+		require.FailNow(t, "the replaced connection must be told to stop")
+	}
+	firstConn.stop(t)
+
+	usr.Resync()
+	assert.True(t, usr.Session.Status.IsConnected)
+	assert.Equal(t, uint32(2), usr.Session.Status.TotalConnections)
+	assert.Equal(t, 2, len(getTestReliabilityActiveIndexes(t, c.tst)))
+	requireTstBroadcast(t, c.s, thirdConn)
+
+	thirdConn.stop(t)
+	otherConn.stop(t)
+	requireTstSetupLimiterIdle(t, c.s.setupLimiter)
+	assert.Equal(t, 0, len(getTestReliabilityActiveIndexes(t, c.tst)))
+}
+
+func TestConnectSameSessionAfterDeadAttempt(t *testing.T) {
+	c := newTstSetupLimit(t, 2, time.Minute)
+	usr := c.newUser(t)
+
+	c.block()
+	deadConn := c.connect(usr.Ctx())
+	c.waitEntered(t, 1)
+	nextConn := c.connect(usr.Ctx())
+	c.requireWaiting(t, usr, 1)
+	deadConn.stream.sendErr = status.Error(codes.Canceled, "canceled")
+	deadConn.cancel()
+
+	close(c.unblock)
+	assert.NotNil(t, <-deadConn.done)
+	requireTstSetupState(t, nextConn)
+	usr.Resync()
+	assert.True(t, usr.Session.Status.IsConnected)
+	assert.Equal(t, 1, len(getTestReliabilityActiveIndexes(t, c.tst)))
+	requireTstBroadcast(t, c.s, nextConn)
+
+	nextConn.stop(t)
+	requireTstSetupLimiterIdle(t, c.s.setupLimiter)
+	assert.Equal(t, 0, len(getTestReliabilityActiveIndexes(t, c.tst)))
+}
+
+func TestConnectOutdatedSession(t *testing.T) {
+	c := newTstSetupLimit(t, 2, time.Minute)
+	usr := c.newUser(t)
+
+	var prevConn *testReliabilityConnectStream
+	for range 4 {
+		ctx := usr.Ctx()
+		assert.Nil(t, usr.Session.Status.Connection)
+
+		conn := c.connect(ctx)
+		requireTstSetupState(t, conn)
+		assert.Equal(t, 1, len(getTestReliabilityActiveIndexes(t, c.tst)))
+		if prevConn != nil {
+			prevConn.stop(t)
+		}
+		assert.Equal(t, 1, len(getTestReliabilityActiveIndexes(t, c.tst)))
+		prevConn = conn
+	}
+
+	usr.Resync()
+	assert.True(t, usr.Session.Status.IsConnected)
+	outdated := usr.Ctx()
+	prevConn.stop(t)
+	assert.Equal(t, 0, len(getTestReliabilityActiveIndexes(t, c.tst)))
+
+	conn := c.connect(outdated)
+	requireTstSetupState(t, conn)
+	conn.stop(t)
+	assert.Equal(t, 0, len(getTestReliabilityActiveIndexes(t, c.tst)))
+}
+
+func TestConnectBusySession(t *testing.T) {
+	c := newTstSetupLimit(t, 4, 10*time.Second)
+	busy := c.newUser(t)
+	var usrs []*tstuser.User
+	for range 10 {
+		usrs = append(usrs, c.newUser(t))
+	}
+
+	ctx, cancel := context.WithCancel(busy.Ctx())
+	defer cancel()
+	var connected atomic.Int64
+	var wg sync.WaitGroup
+	for range 30 {
+		wg.Go(func() {
+			for ctx.Err() == nil {
+				conn := c.connect(ctx)
+				select {
+				case <-conn.stream.sent:
+					connected.Add(1)
+					conn.cancel()
+					<-conn.done
+				case err := <-conn.done:
+					conn.cancel()
+					if ctx.Err() == nil {
+						assert.Contains(t, []codes.Code{codes.Aborted, codes.ResourceExhausted}, status.Code(err), "%+v", err)
+					}
+				}
+			}
+		})
+	}
+
+	for range 3 {
+		var conns []*testReliabilityConnectStream
+		for _, usr := range usrs {
+			conns = append(conns, c.connect(usr.Ctx()))
+		}
+		for _, conn := range conns {
+			requireTstSetupState(t, conn)
+		}
+		for _, conn := range conns {
+			conn.stop(t)
+		}
+	}
+
+	require.Eventually(t, func() bool {
+		return connected.Load() >= 3
+	}, 10*time.Second, 10*time.Millisecond)
+	cancel()
+	wg.Wait()
+
+	busy.Resync()
+	assert.False(t, busy.Session.Status.IsConnected)
+	assert.Nil(t, busy.Session.Status.Connection)
+	requireTstSetupLimiterIdle(t, c.s.setupLimiter)
+	assert.Equal(t, 0, len(getTestReliabilityActiveIndexes(t, c.tst)))
 }

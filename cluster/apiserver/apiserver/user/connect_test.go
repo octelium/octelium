@@ -1243,6 +1243,7 @@ type failingCoreC struct {
 	mu               sync.Mutex
 	updateSessionErr error
 	updateSessionFn  func(in *corev1.Session)
+	updatedSessionFn func()
 	getServiceFn     func() error
 	updateConfigs    int
 }
@@ -1268,6 +1269,12 @@ func (c *failingCoreC) setUpdateSessionFn(fn func(in *corev1.Session)) {
 	c.updateSessionFn = fn
 }
 
+func (c *failingCoreC) setUpdatedSessionFn(fn func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.updatedSessionFn = fn
+}
+
 func (c *failingCoreC) setErrs(updateSessionErr, getServiceErr error) {
 	c.setHooks(updateSessionErr, func() error {
 		return getServiceErr
@@ -1286,6 +1293,7 @@ func (c *failingCoreC) UpdateSession(ctx context.Context,
 	c.mu.Lock()
 	err := c.updateSessionErr
 	fn := c.updateSessionFn
+	updatedFn := c.updatedSessionFn
 	c.mu.Unlock()
 	if err != nil {
 		return nil, err
@@ -1295,7 +1303,15 @@ func (c *failingCoreC) UpdateSession(ctx context.Context,
 		fn(in)
 	}
 
-	return c.ResourceServiceClient.UpdateSession(ctx, in, opts...)
+	ret, err := c.ResourceServiceClient.UpdateSession(ctx, in, opts...)
+	if err == nil && updatedFn != nil {
+		updatedFn()
+		if err := ctx.Err(); err != nil {
+			return nil, status.FromContextError(err).Err()
+		}
+	}
+
+	return ret, err
 }
 
 func (c *failingCoreC) GetService(ctx context.Context,
@@ -1543,6 +1559,52 @@ func TestDisconnectReleaseAddresses(t *testing.T) {
 		assert.False(t, sess.Status.IsConnected)
 		assert.Nil(t, sess.Status.Connection)
 		assert.Equal(t, 0, len(getActiveIndexes()))
+	}
+}
+
+func TestDisconnectCanceledContext(t *testing.T) {
+	c := newTstSetupLimit(t, 2, time.Minute)
+
+	for _, tc := range []struct {
+		name string
+		fn   func(ctx context.Context) error
+	}{
+		{
+			name: "disconnect",
+			fn: func(ctx context.Context) error {
+				_, err := c.s.Disconnect(ctx, &userv1.DisconnectRequest{})
+				return err
+			},
+		},
+		{
+			name: "connect",
+			fn: func(ctx context.Context) error {
+				err := <-c.connect(ctx).done
+				assert.NotNil(t, err)
+				return nil
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			usr := c.newUser(t)
+			conn := c.connect(usr.Ctx())
+			requireTstSetupState(t, conn)
+			usr.Resync()
+			assert.Equal(t, 1, len(getTestReliabilityActiveIndexes(t, c.tst)))
+
+			ctx, cancel := context.WithCancel(usr.Ctx())
+			defer cancel()
+			c.coreC.setUpdatedSessionFn(cancel)
+			defer c.coreC.setUpdatedSessionFn(nil)
+			assert.Nil(t, tc.fn(ctx))
+
+			usr.Resync()
+			assert.False(t, usr.Session.Status.IsConnected)
+			assert.Nil(t, usr.Session.Status.Connection)
+			assert.Equal(t, 0, len(getTestReliabilityActiveIndexes(t, c.tst)))
+			requireTstSetupLimiterIdle(t, c.s.setupLimiter)
+			conn.stop(t)
+		})
 	}
 }
 
