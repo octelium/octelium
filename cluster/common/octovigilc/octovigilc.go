@@ -24,6 +24,7 @@ import (
 
 	grpc_retry "github.com/grpc-ecosystem/go-grpc-middleware/v2/interceptors/retry"
 	"github.com/octelium/octelium/apis/cluster/coctovigilv1"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/spiffec"
 	"github.com/octelium/octelium/pkg/utils/ldflags"
 	"google.golang.org/grpc"
@@ -83,6 +84,7 @@ func getDialOpts() []grpc.DialOption {
 	}
 
 	unaryMiddlewares := []grpc.UnaryClientInterceptor{
+		metrics.UnaryClientInterceptor(),
 		grpc_retry.UnaryClientInterceptor(
 			grpc_retry.WithMax(unaryTries),
 			grpc_retry.WithBackoff(grpc_retry.BackoffLinearWithJitter(100*time.Millisecond, 0.2)),

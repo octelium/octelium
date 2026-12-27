@@ -39,6 +39,8 @@ import (
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/admin"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/user"
 	"github.com/octelium/octelium/cluster/common/components"
+	"github.com/octelium/octelium/cluster/common/metrics"
+	"github.com/octelium/octelium/cluster/common/metrics/metricstest"
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/octelium/octelium/cluster/common/tests/tstuser"
 	"github.com/octelium/octelium/cluster/common/userctx"
@@ -278,6 +280,7 @@ func TestGRPCServerErrors(t *testing.T) {
 		{status.Error(codes.DeadlineExceeded, "deadline"), codes.DeadlineExceeded, "deadline"},
 	} {
 		t.Run(tc.code.String(), func(t *testing.T) {
+			r := metricstest.New(t)
 			_, client := newShutdownTestServer(t, &shutdownTestServer{
 				connectFn: func(stream userv1.MainService_ConnectServer) error {
 					if tc.err == nil {
@@ -293,6 +296,8 @@ func TestGRPCServerErrors(t *testing.T) {
 			_, err := client.GetStatus(t.Context(), &userv1.GetStatusRequest{})
 			assert.Equal(t, tc.code, status.Code(err), "%+v", err)
 			assert.Equal(t, tc.msg, status.Convert(err).Message())
+			assert.Equal(t, 1, r.GetCount(metrics.RPCServerCallDuration.Definition,
+				metrics.AttrRPCMethod.String(strings.TrimPrefix(userv1.MainService_GetStatus_FullMethodName, "/"))))
 
 			stream, err := client.Connect(t.Context())
 			assert.Nil(t, err, "%+v", err)
@@ -334,6 +339,7 @@ func TestGRPCServerPanic(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			r := metricstest.New(t)
 			core, logs := observer.New(zap.ErrorLevel)
 			defer zap.ReplaceGlobals(zap.New(core))()
 
@@ -405,6 +411,12 @@ func TestGRPCServerPanic(t *testing.T) {
 
 			_, err = client.GetStatus(t.Context(), &userv1.GetStatusRequest{})
 			assert.Nil(t, err, "%+v", err)
+
+			assert.Equal(t, 20.0, r.GetValue(metrics.PanicRecoveries.Definition))
+			assert.Equal(t, 10, r.GetCount(metrics.RPCServerCallDuration.Definition,
+				metrics.AttrRPCStatusCode.String("INTERNAL"), metrics.AttrErrorType.String("INTERNAL")))
+			assert.Equal(t, 1, r.GetCount(metrics.RPCServerCallDuration.Definition,
+				metrics.AttrRPCStatusCode.String("OK")))
 
 			entries := logs.All()
 			assert.Equal(t, 20, len(entries))

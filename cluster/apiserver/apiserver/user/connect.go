@@ -31,6 +31,7 @@ import (
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/serr"
 	"github.com/octelium/octelium/cluster/common/apivalidation"
 	"github.com/octelium/octelium/cluster/common/grpcutils"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/upstream"
 	"github.com/octelium/octelium/cluster/common/userctx"
 	"github.com/octelium/octelium/cluster/common/vutils"
@@ -93,8 +94,12 @@ func (s *Server) Connect(stream userv1.MainService_ConnectServer) error {
 		return serr.InvalidArg("First message must be initialize")
 	}
 
+	connType := getConnectionType(req)
+	startedAt := time.Now()
+
 	connState, curConn, err := s.setupConnection(ctx, i, req)
 	if err != nil {
+		recordConnectionSetup(ctx, connType, startedAt, err)
 		return err
 	}
 
@@ -104,19 +109,25 @@ func (s *Server) Connect(stream userv1.MainService_ConnectServer) error {
 		if _, err := s.doDisconnectConnection(ctx, i, curConn); err != nil {
 			zap.L().Warn("Could not disconnect the Connection",
 				zap.String("name", i.Session.Metadata.Name), zap.Error(err))
+			if !grpcerr.IsNotFound(err) {
+				metrics.ConnectionCleanupFailures.Add(ctx, 1)
+			}
 		}
 	}()
 
 	if err := stream.Send(connState); err != nil {
+		recordConnectionSetup(ctx, connType, startedAt, errSendState)
 		return serr.InternalWithErr(err)
 	}
+
+	recordConnectionSetup(ctx, connType, startedAt, nil)
 
 	zap.L().Debug("Starting the connect loop", zap.String("sessionName", i.Session.Metadata.Name))
 
 	lastSeenTimer := time.NewTimer(getLastSeenUpdateInterval())
 	defer lastSeenTimer.Stop()
 
-	cs := s.connServer.addConnectedSess(stream.Context(), i.Session, curConn, stream)
+	cs := s.connServer.addConnectedSess(stream.Context(), i, curConn, stream)
 	defer s.connServer.removeConnectedSess(cs)
 
 	recvErrCh := make(chan error, 1)
@@ -156,6 +167,7 @@ func (s *Server) Connect(stream userv1.MainService_ConnectServer) error {
 			if !isActive {
 				zap.L().Debug("The Connection is no longer active. Exiting the loop",
 					zap.String("name", i.Session.Metadata.Name))
+				cs.setCloseReason(metrics.ConnectionClosureReasonDisconnected)
 				return nil
 			}
 
@@ -174,11 +186,22 @@ func (s *Server) setupConnection(ctx context.Context, i *userctx.UserCtx,
 	}
 	defer release()
 
+	s.connServer.setDisplaced(i.Session.Metadata.Uid)
+
 	if _, err := s.doDisconnect(ctx, i); err != nil {
 		return nil, nil, err
 	}
 
 	return s.doInitConnect(ctx, req)
+}
+
+func getConnectionType(req *userv1.ConnectRequest_Initialize) corev1.Session_Status_Connection_Type {
+	switch req.ConnectionType {
+	case userv1.ConnectRequest_Initialize_QUICV0:
+		return corev1.Session_Status_Connection_QUICV0
+	default:
+		return corev1.Session_Status_Connection_WIREGUARD
+	}
 }
 
 func getLastSeenUpdateInterval() time.Duration {
@@ -460,15 +483,8 @@ func (s *Server) doInitConnect(ctx context.Context,
 	}
 
 	sess.Status.Connection = &corev1.Session_Status_Connection{
-		StartedAt: pbutils.Now(),
-		Type: func() corev1.Session_Status_Connection_Type {
-			switch req.ConnectionType {
-			case userv1.ConnectRequest_Initialize_QUICV0:
-				return corev1.Session_Status_Connection_QUICV0
-			default:
-				return corev1.Session_Status_Connection_WIREGUARD
-			}
-		}(),
+		StartedAt:         pbutils.Now(),
+		Type:              getConnectionType(req),
 		PublishedServices: publishedServices,
 		IgnoreDNS:         req.IgnoreDNS,
 

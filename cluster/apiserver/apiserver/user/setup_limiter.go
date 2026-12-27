@@ -32,6 +32,13 @@ const (
 	setupWaitTimeout   = 10 * time.Second
 )
 
+var (
+	errSetupReplaced = status.Error(codes.Aborted,
+		"The connection was replaced by a newer connection of the same Session")
+	errSetupTimeout = status.Error(codes.ResourceExhausted,
+		"Too many connections are currently being set up")
+)
+
 type setupLimiter struct {
 	limit       int
 	waitTimeout time.Duration
@@ -75,13 +82,11 @@ func (l *setupLimiter) acquire(ctx context.Context, sessUID string) (func(), err
 	if isReplaced := l.stopWaiting(sessUID, startCh); isReplaced {
 		zap.L().Debug("The Connection setup was replaced by a newer one of the same Session",
 			zap.String("sessUID", sessUID))
-		return nil, status.Errorf(codes.Aborted,
-			"The connection was replaced by a newer connection of the same Session")
+		return nil, errSetupReplaced
 	}
 
 	zap.L().Warn("Timed out while waiting to set up a Connection", zap.String("sessUID", sessUID))
-	return nil, status.Errorf(codes.ResourceExhausted,
-		"Too many connections are currently being set up")
+	return nil, errSetupTimeout
 }
 
 func (l *setupLimiter) startWaiting(sessUID string) chan struct{} {

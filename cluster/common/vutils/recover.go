@@ -17,8 +17,10 @@
 package vutils
 
 import (
+	"context"
 	"runtime/debug"
 
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/pkg/errors"
 	"go.uber.org/zap"
 )
@@ -32,6 +34,7 @@ func RecoverErr(err *error) {
 	zap.L().Error("Recovered from a panic",
 		zap.Any("panic", r),
 		zap.ByteString("stack", debug.Stack()))
+	metrics.PanicRecoveries.Add(context.Background(), 1)
 
 	*err = errors.Errorf("Recovered from a panic: %v", r)
 }

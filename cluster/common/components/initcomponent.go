@@ -148,6 +148,8 @@ func RunComponent(runFn func(ctx context.Context) error, o *RunComponentOpts) {
 
 	err := runFn(ctx)
 	if err != nil {
-		zap.L().Fatal("main err", zap.Error(err))
+		zap.L().WithOptions(zap.WithFatalHook(&exitHook{})).Fatal("main err", zap.Error(err))
 	}
+
+	runExitFns()
 }

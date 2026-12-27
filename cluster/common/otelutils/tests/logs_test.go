@@ -27,6 +27,7 @@ import (
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/cluster/common/components/otelcore"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/otelutils"
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/octelium/octelium/pkg/common/pbutils"
@@ -125,8 +126,7 @@ func TestServer(t *testing.T) {
 	otel.SetLoggerProvider(logProvider)
 	otel.SetMeterProvider(metricsProvider)
 
-	err = otelutils.SetProcessMetrics(ctx)
-	assert.Nil(t, err)
+	metrics.ObserveProcess()
 
 	for i := 0; i < 5; i++ {
 		logEntry := &corev1.AccessLog{

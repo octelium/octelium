@@ -20,6 +20,8 @@ import (
 	"testing"
 
 	"github.com/octelium/octelium/apis/main/corev1"
+	"github.com/octelium/octelium/cluster/common/metrics"
+	"github.com/octelium/octelium/cluster/common/metrics/metricstest"
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/zap"
@@ -84,6 +86,7 @@ func TestRecoverErr(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			r := metricstest.New(t)
 			core, logs := observer.New(zap.ErrorLevel)
 			defer zap.ReplaceGlobals(zap.New(core))()
 
@@ -98,11 +101,13 @@ func TestRecoverErr(t *testing.T) {
 			entries := logs.All()
 			assert.Equal(t, 1, len(entries))
 			assert.Contains(t, string(entries[0].ContextMap()["stack"].(string)), "TestRecoverErr")
+			assert.Equal(t, 1.0, r.GetValue(metrics.PanicRecoveries.Definition))
 		})
 	}
 }
 
 func TestRecoverErrNoPanic(t *testing.T) {
+	r := metricstest.New(t)
 	core, logs := observer.New(zap.DebugLevel)
 	defer zap.ReplaceGlobals(zap.New(core))()
 
@@ -116,4 +121,5 @@ func TestRecoverErrNoPanic(t *testing.T) {
 	}
 
 	assert.Equal(t, 0, logs.Len())
+	assert.Empty(t, r.ListPoints(metrics.PanicRecoveries.Definition))
 }

@@ -22,6 +22,7 @@ import (
 
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/cluster/common/components"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/spiffec"
 	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/pkg/common/pbutils"
@@ -32,7 +33,7 @@ import (
 	"go.opentelemetry.io/otel/log"
 	sdklog "go.opentelemetry.io/otel/sdk/log"
 	"go.opentelemetry.io/otel/sdk/resource"
-	semconv "go.opentelemetry.io/otel/semconv/v1.4.0"
+	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 )
@@ -44,8 +45,10 @@ func getResource(ctx context.Context) (*resource.Resource, error) {
 
 	ret := resource.NewWithAttributes(
 		semconv.SchemaURL,
-		semconv.ServiceNameKey.String("octelium"),
-		semconv.ServiceVersionKey.String("1.0.0"),
+		semconv.ServiceNamespace(components.MyComponentNamespace()),
+		semconv.ServiceName(components.MyComponentType()),
+		semconv.ServiceInstanceID(components.MyComponentUID()),
+		semconv.ServiceVersion(ldflags.GetVersion()),
 		attribute.String("octelium.component.type", components.MyComponentType()),
 		attribute.String("octelium.component.uid", components.MyComponentUID()),
 		attribute.String("octelium.component.namespace", components.MyComponentNamespace()),
@@ -79,7 +82,17 @@ func CreateLoggerProvider(ctx context.Context, addr string) (*sdklog.LoggerProvi
 		return nil, err
 	}
 
-	exporter, err := otlploggrpc.New(ctx, otlploggrpc.WithGRPCConn(conn))
+	return newLoggerProvider(ctx, conn)
+}
+
+func newLoggerProvider(ctx context.Context, conn *grpc.ClientConn) (*sdklog.LoggerProvider, error) {
+
+	accessExporter, err := otlploggrpc.New(ctx, otlploggrpc.WithGRPCConn(conn))
+	if err != nil {
+		return nil, err
+	}
+
+	componentExporter, err := otlploggrpc.New(ctx, otlploggrpc.WithGRPCConn(conn))
 	if err != nil {
 		return nil, err
 	}
@@ -91,7 +104,10 @@ func CreateLoggerProvider(ctx context.Context, addr string) (*sdklog.LoggerProvi
 
 	loggerProvider := sdklog.NewLoggerProvider(
 		sdklog.WithResource(resource),
-		sdklog.WithProcessor(sdklog.NewBatchProcessor(&logExporter{Exporter: exporter})),
+		sdklog.WithProcessor(&logProcessor{
+			access:    newLogQueue(metrics.LogTypeAccess, accessExporter),
+			component: newLogQueue(metrics.LogTypeComponent, componentExporter),
+		}),
 	)
 
 	return loggerProvider, nil
@@ -104,22 +120,32 @@ const (
 
 type logExporter struct {
 	sdklog.Exporter
+	stats *logStats
 }
 
 func (e *logExporter) Export(ctx context.Context, records []sdklog.Record) error {
+	e.stats.onDequeue(len(records))
+
 	var err error
 	var start, size int
 
 	for i := range records {
 		recordSize := getRecordSize(&records[i])
 		if i > start && size+recordSize > maxExportSize {
-			err = errors.Join(err, e.Exporter.Export(ctx, records[start:i]))
+			err = errors.Join(err, e.doExport(ctx, records[start:i]))
 			start, size = i, 0
 		}
 		size += recordSize
 	}
 
-	return errors.Join(err, e.Exporter.Export(ctx, records[start:]))
+	return errors.Join(err, e.doExport(ctx, records[start:]))
+}
+
+func (e *logExporter) doExport(ctx context.Context, records []sdklog.Record) error {
+	err := e.Exporter.Export(ctx, records)
+	e.stats.onExport(ctx, len(records), err)
+
+	return err
 }
 
 func getRecordSize(record *sdklog.Record) int {
@@ -165,8 +191,12 @@ func getValueSize(v attribute.Value) int {
 	return ret
 }
 
-func GetLogger() log.Logger {
-	return otel.Logger("default")
+func getAccessLogger() log.Logger {
+	return otel.Logger(accessLoggerName)
+}
+
+func getComponentLogger() log.Logger {
+	return otel.Logger(componentLoggerName)
 }
 
 func EmitAccessLog(in *corev1.AccessLog) {
@@ -191,5 +221,5 @@ func EmitAccessLog(in *corev1.AccessLog) {
 
 	ret.SetBody(body)
 
-	GetLogger().Emit(context.Background(), ret)
+	getAccessLogger().Emit(context.Background(), ret)
 }

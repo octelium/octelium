@@ -28,6 +28,8 @@ import (
 
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
+	"github.com/octelium/octelium/cluster/common/metrics"
+	"github.com/octelium/octelium/cluster/common/metrics/metricstest"
 	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -107,7 +109,7 @@ func TestLoggerProviderLifecycle(t *testing.T) {
 		record.SetSeverity(log.SeverityInfo)
 		record.SetBody(attribute.MapValue(attribute.String("message", "exported")))
 		record.AddAttributes(attribute.Int("sequence", i))
-		GetLogger().Emit(ctx, record)
+		getComponentLogger().Emit(ctx, record)
 	}
 	require.Nil(t, provider.ForceFlush(ctx))
 	require.Len(t, exporter.records, 6)
@@ -119,10 +121,7 @@ func TestLoggerProviderLifecycle(t *testing.T) {
 		assert.Equal(t, log.SeverityInfo, record.Severity())
 		assert.Equal(t, attribute.MapValue(attribute.String("message", "exported")), record.Body())
 		assert.True(t, resource.Equal(record.Resource()))
-		value, ok := record.Resource().Set().Value("service.name")
-		assert.True(t, ok)
-		assert.Equal(t, "octelium", value.AsString())
-		assert.Equal(t, "default", record.InstrumentationScope().Name)
+		assert.Equal(t, componentLoggerName, record.InstrumentationScope().Name)
 		require.Equal(t, 1, record.AttributesLen())
 		record.WalkAttributes(func(kv attribute.KeyValue) bool {
 			assert.Equal(t, attribute.Key("sequence"), kv.Key)
@@ -138,7 +137,7 @@ func TestLoggerProviderLifecycle(t *testing.T) {
 	for range 3 {
 		record := log.Record{}
 		record.SetBody(attribute.StringValue("shutdown"))
-		GetLogger().Emit(ctx, record)
+		getComponentLogger().Emit(ctx, record)
 	}
 	require.Nil(t, provider.Shutdown(ctx))
 	assert.True(t, exporter.stopped.Load())
@@ -150,7 +149,7 @@ func TestLoggerProviderLifecycle(t *testing.T) {
 	for len(exporter.batchSizes) > 0 {
 		assert.LessOrEqual(t, <-exporter.batchSizes, 4)
 	}
-	GetLogger().Emit(ctx, log.Record{})
+	getComponentLogger().Emit(ctx, log.Record{})
 	assert.Empty(t, exporter.records)
 }
 
@@ -206,8 +205,12 @@ func TestLogExporter(t *testing.T) {
 				records:    make(chan sdklog.Record, 16),
 				batchSizes: make(chan int, 16),
 			}
-			exporter := &logExporter{Exporter: inner}
+			r := metricstest.New(t)
+			exporter := &logExporter{Exporter: inner, stats: newLogStats(metrics.LogTypeAccess, 16)}
 			require.Nil(t, exporter.Export(t.Context(), tc.records))
+			assert.Equal(t, float64(len(tc.records)), r.GetValue(metrics.LogRecords.Definition,
+				metrics.AttrLogType.String(metrics.LogTypeAccess),
+				metrics.AttrOutcome.String(metrics.OutcomeSuccess)))
 
 			close(inner.batchSizes)
 			var batches []int
@@ -226,14 +229,17 @@ func TestLogExporter(t *testing.T) {
 
 	t.Run("Error", func(t *testing.T) {
 		want := errors.New("export failed")
-		exporter := &logExporter{Exporter: &testLogExporter{err: want}}
+		exporter := &logExporter{
+			Exporter: &testLogExporter{err: want},
+			stats:    newLogStats(metrics.LogTypeAccess, 16),
+		}
 		assert.ErrorIs(t, exporter.Export(t.Context(), newRecords(10)), want)
 		assert.ErrorIs(t, exporter.Export(t.Context(), newRecords(2*mib, 2*mib, 2*mib)), want)
 	})
 
 	t.Run("Shutdown", func(t *testing.T) {
 		inner := &testLogExporter{}
-		exporter := &logExporter{Exporter: inner}
+		exporter := &logExporter{Exporter: inner, stats: newLogStats(metrics.LogTypeAccess, 16)}
 		assert.Nil(t, exporter.ForceFlush(t.Context()))
 		assert.Nil(t, exporter.Shutdown(t.Context()))
 		assert.True(t, inner.stopped.Load())

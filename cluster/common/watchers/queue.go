@@ -19,27 +19,63 @@ package watchers
 import (
 	"context"
 	"sync"
+	"time"
 )
+
+type queueItem struct {
+	fn         func(ctx context.Context)
+	enqueuedAt time.Time
+}
+
+type itemQueue struct {
+	pending  []queueItem
+	oldestAt time.Time
+}
 
 type keyedQueue struct {
 	mu       sync.Mutex
-	queues   map[string][]func(ctx context.Context)
+	queues   map[string]*itemQueue
 	barriers map[string]chan struct{}
 }
 
 func (q *keyedQueue) enqueue(ctx context.Context, key string, fn func(ctx context.Context)) {
+	now := time.Now()
+
 	q.mu.Lock()
 	if q.queues == nil {
-		q.queues = make(map[string][]func(ctx context.Context))
+		q.queues = make(map[string]*itemQueue)
 	}
 
-	pending, isRunning := q.queues[key]
-	q.queues[key] = append(pending, fn)
+	itm, isRunning := q.queues[key]
+	if !isRunning {
+		itm = &itemQueue{
+			oldestAt: now,
+		}
+		q.queues[key] = itm
+	}
+	itm.pending = append(itm.pending, queueItem{
+		fn:         fn,
+		enqueuedAt: now,
+	})
 	q.mu.Unlock()
 
 	if !isRunning {
 		go q.run(ctx, key)
 	}
+}
+
+func (q *keyedQueue) getOldestAt() time.Time {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+
+	var ret time.Time
+	for _, itm := range q.queues {
+		if ret.IsZero() || itm.oldestAt.Before(ret) {
+			ret = itm.oldestAt
+		}
+	}
+
+	return ret
 }
 
 func (q *keyedQueue) hasBarrier(name string) bool {
@@ -94,17 +130,18 @@ func (q *keyedQueue) next(key string) (func(ctx context.Context), bool) {
 	q.mu.Lock()
 	defer q.mu.Unlock()
 
-	pending := q.queues[key]
-	if len(pending) == 0 {
+	itm := q.queues[key]
+	if len(itm.pending) == 0 {
 		delete(q.queues, key)
 		return nil, false
 	}
 
-	fn := pending[0]
-	pending[0] = nil
-	q.queues[key] = pending[1:]
+	ret := itm.pending[0]
+	itm.pending[0] = queueItem{}
+	itm.pending = itm.pending[1:]
+	itm.oldestAt = ret.enqueuedAt
 
-	return fn, true
+	return ret.fn, true
 }
 
 func (q *keyedQueue) run(ctx context.Context, key string) {

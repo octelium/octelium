@@ -24,12 +24,17 @@ import (
 )
 
 type Opts struct {
-	OcteliumC octeliumc.ClientInterface
+	OcteliumC   octeliumc.ClientInterface
+	MetricsOnly bool
 }
 
 func Run(ctx context.Context, opts *Opts) error {
 	if opts == nil {
 		opts = &Opts{}
+	}
+
+	if opts.MetricsOnly {
+		return otelutils.RunMetrics(ctx)
 	}
 
 	if err := otelutils.RunOTEL(ctx); err != nil {

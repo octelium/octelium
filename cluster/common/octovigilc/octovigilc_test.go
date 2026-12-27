@@ -21,12 +21,15 @@ import (
 	"context"
 	"encoding/binary"
 	"net"
+	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
 
 	"github.com/octelium/octelium/apis/cluster/coctovigilv1"
+	"github.com/octelium/octelium/cluster/common/metrics"
+	"github.com/octelium/octelium/cluster/common/metrics/metricstest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/net/http2"
@@ -341,6 +344,25 @@ func TestNewClient(t *testing.T) {
 	}
 
 	assert.NotNil(t, c.InternalC())
+}
+
+func TestMetrics(t *testing.T) {
+	r := metricstest.New(t)
+
+	d := &testDialer{}
+	d.setBackends(0, newTestBackend(t, 0, GetServerKeepaliveOpts()...))
+	c := newTestClient(t, d)
+
+	require.Nil(t, doAuthorize(c))
+	_, err := c.Evaluate(t.Context(), &coctovigilv1.EvaluateRequest{})
+	require.Equal(t, codes.Unimplemented, status.Code(err))
+
+	def := metrics.RPCClientCallDuration.Definition
+	assert.Equal(t, 1, r.GetCount(def,
+		metrics.AttrRPCMethod.String(strings.TrimPrefix(coctovigilv1.InternalService_Authorize_FullMethodName, "/")),
+		metrics.AttrRPCStatusCode.String("OK")))
+	assert.Equal(t, 1, r.GetCount(def, metrics.AttrErrorType.String("UNIMPLEMENTED")))
+	assert.Equal(t, 2, r.GetCount(def))
 }
 
 func TestKeepalive(t *testing.T) {

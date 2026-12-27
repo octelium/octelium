@@ -63,6 +63,8 @@ type Watcher struct {
 	mu       sync.Mutex
 	isClosed bool
 
+	outOfSyncAt time.Time
+
 	newObjFn func() (umetav1.ResourceObjectI, error)
 
 	opts Opts
@@ -126,8 +128,12 @@ func (w *Watcher) Run(parent context.Context) error {
 	w.cancelFn = cancel
 	w.mu.Unlock()
 
+	w.setOutOfSync()
+	defaultLagTracker.add(w)
+
 	go func() {
 		defer cancel()
+		defer defaultLagTracker.remove(w)
 
 		failN := 0
 
@@ -139,10 +145,14 @@ func (w *Watcher) Run(parent context.Context) error {
 				return
 			}
 
+			w.setOutOfSync()
+
 			if errors.Is(err, errResync) {
 				failN = 0
 				continue
 			}
+
+			w.recordReconnect(ctx, err)
 
 			if time.Since(startedAt) > healthyStreamDuration {
 				failN = 0
@@ -216,7 +226,7 @@ func (w *Watcher) doRun(ctx context.Context) error {
 				return errResync
 			}
 
-			return errors.Errorf("Watch stream for %s/%s terminated: %+v", w.api, w.kind, err)
+			return errors.Wrapf(err, "Watch stream for %s/%s terminated", w.api, w.kind)
 		}
 
 		if err := w.doProcess(ctx, watchObj); err != nil {
@@ -225,7 +235,10 @@ func (w *Watcher) doRun(ctx context.Context) error {
 				zap.String("kind", w.kind),
 				zap.String("version", w.version),
 				zap.Error(err))
+			w.recordEventFailure(ctx)
 		}
+
+		w.checkInSync()
 
 		switch watchObj.GetInitialState().GetType() {
 		case rmetav1.WatchEvent_InitialState_TYPE_START:
@@ -441,6 +454,7 @@ func (w *Watcher) dispatch(ctx context.Context, md *metav1.Metadata, fn func(ctx
 				zap.String("uid", uid),
 				zap.Error(err))
 
+			w.recordEventFailure(ctx)
 			w.store.forget(uid, resourceVersion)
 		}
 	})

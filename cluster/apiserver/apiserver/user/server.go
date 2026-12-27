@@ -19,12 +19,15 @@ package user
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/userv1"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/upstream"
+	"github.com/octelium/octelium/cluster/common/userctx"
 	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/pkg/common/pbutils"
 	"go.uber.org/zap"
@@ -46,7 +49,7 @@ type Server struct {
 }
 
 func NewServer(octeliumC octeliumc.ClientInterface) *Server {
-	return &Server{
+	ret := &Server{
 		octeliumC: octeliumC,
 		connServer: &connServer{
 			connectedSessMap: make(map[string]*connectedSession),
@@ -54,6 +57,14 @@ func NewServer(octeliumC octeliumc.ClientInterface) *Server {
 		addrManager:  upstream.NewAddressManager(octeliumC),
 		setupLimiter: newSetupLimiter(setupMaxConcurrent, setupWaitTimeout),
 	}
+
+	ret.connServer.observeActiveConnections()
+
+	return ret
+}
+
+func (s *Server) SetShuttingDown() {
+	s.connServer.isShuttingDown.Store(true)
 }
 
 func (s *Server) ConnServer() ConnServerI {
@@ -69,18 +80,30 @@ type ConnServerI interface {
 }
 
 type connectedSession struct {
-	sess   *corev1.Session
-	conn   *corev1.Session_Status_Connection
-	l3Mode corev1.Session_Status_Connection_L3Mode
-	stream userv1.MainService_ConnectServer
+	sess     *corev1.Session
+	conn     *corev1.Session_Status_Connection
+	l3Mode   corev1.Session_Status_Connection_L3Mode
+	userType corev1.User_Spec_Type
+	stream   userv1.MainService_ConnectServer
 
 	sendCh chan *userv1.ConnectResponse
 	ctx    context.Context
 	cancel context.CancelFunc
+
+	closeReason atomic.Pointer[string]
 }
 
 func (cs *connectedSession) Done() <-chan struct{} {
 	return cs.ctx.Done()
+}
+
+func (cs *connectedSession) setCloseReason(reason string) {
+	cs.closeReason.CompareAndSwap(nil, &reason)
+}
+
+func (cs *connectedSession) close(reason string) {
+	cs.setCloseReason(reason)
+	cs.cancel()
 }
 
 func (cs *connectedSession) enqueue(msg *userv1.ConnectResponse) bool {
@@ -93,6 +116,7 @@ func (cs *connectedSession) enqueue(msg *userv1.ConnectResponse) bool {
 }
 
 func (cs *connectedSession) displace() {
+	cs.setCloseReason(metrics.ConnectionClosureReasonDisplaced)
 	cs.enqueue(&userv1.ConnectResponse{
 		CreatedAt: pbutils.Now(),
 		Event: &userv1.ConnectResponse_Disconnect_{
@@ -128,7 +152,9 @@ func (cs *connectedSession) runSendLoop() {
 func (cs *connectedSession) send(msg *userv1.ConnectResponse) (err error) {
 	defer vutils.RecoverErr(&err)
 
-	timer := time.AfterFunc(sessionSendTimeout, cs.cancel)
+	timer := time.AfterFunc(sessionSendTimeout, func() {
+		cs.close(metrics.ConnectionClosureReasonUnresponsive)
+	})
 	defer timer.Stop()
 
 	return cs.stream.Send(msg)
@@ -137,24 +163,27 @@ func (cs *connectedSession) send(msg *userv1.ConnectResponse) (err error) {
 type connServer struct {
 	sync.RWMutex
 	connectedSessMap map[string]*connectedSession
+	isShuttingDown   atomic.Bool
 }
 
 func (s *connServer) addConnectedSess(
 	streamCtx context.Context,
-	sess *corev1.Session,
+	i *userctx.UserCtx,
 	conn *corev1.Session_Status_Connection,
 	stream userv1.MainService_ConnectServer,
 ) *connectedSession {
 	ctx, cancel := context.WithCancel(streamCtx)
+	sess := i.Session
 
 	cs := &connectedSession{
-		sess:   sess,
-		conn:   conn,
-		l3Mode: conn.GetL3Mode(),
-		stream: stream,
-		sendCh: make(chan *userv1.ConnectResponse, sessionSendQueueSize),
-		ctx:    ctx,
-		cancel: cancel,
+		sess:     sess,
+		conn:     conn,
+		l3Mode:   conn.GetL3Mode(),
+		userType: i.User.GetSpec().GetType(),
+		stream:   stream,
+		sendCh:   make(chan *userv1.ConnectResponse, sessionSendQueueSize),
+		ctx:      ctx,
+		cancel:   cancel,
 	}
 
 	s.Lock()
@@ -179,6 +208,16 @@ func (s *connServer) removeConnectedSess(cs *connectedSession) {
 	s.Unlock()
 
 	cs.cancel()
+	s.recordConnectionClosure(cs)
+}
+
+func (s *connServer) setDisplaced(sessUID string) {
+	s.RLock()
+	defer s.RUnlock()
+
+	if cs, ok := s.connectedSessMap[sessUID]; ok {
+		cs.setCloseReason(metrics.ConnectionClosureReasonDisplaced)
+	}
 }
 
 func (s *connServer) BroadcastMessage(msg *userv1.ConnectResponse) error {
@@ -199,7 +238,7 @@ func (s *connServer) BroadcastMessage(msg *userv1.ConnectResponse) error {
 		if !conn.enqueue(msg) {
 			zap.L().Warn("Session send queue is full",
 				zap.String("sessUID", conn.sess.Metadata.Uid))
-			conn.cancel()
+			conn.close(metrics.ConnectionClosureReasonUnresponsive)
 		}
 	}
 
@@ -235,7 +274,7 @@ func (s *connServer) BroadcastMessageByL3Mode(
 		if !conn.enqueue(msg) {
 			zap.L().Warn("Session send queue is full",
 				zap.String("sessUID", conn.sess.Metadata.Uid))
-			conn.cancel()
+			conn.close(metrics.ConnectionClosureReasonUnresponsive)
 		}
 	}
 
@@ -256,10 +295,14 @@ func (s *connServer) SendMessage(msg *userv1.ConnectResponse, sessUID string) er
 
 	// zap.L().Debug("Sending unicast msg", zap.Any("msg", msg), zap.String("sessUID", sessUID))
 
+	if msg.GetDisconnect() != nil {
+		conn.setCloseReason(metrics.ConnectionClosureReasonDisconnected)
+	}
+
 	if !conn.enqueue(msg) {
 		zap.L().Warn("Session send queue is full. Dropping msg",
 			zap.String("sessUID", sessUID))
-		conn.cancel()
+		conn.close(metrics.ConnectionClosureReasonUnresponsive)
 	}
 
 	return nil
@@ -284,10 +327,14 @@ func (s *connServer) SendMessageToConnection(msg *userv1.ConnectResponse, sessUI
 		msg.CreatedAt = pbutils.Now()
 	}
 
+	if msg.GetDisconnect() != nil {
+		cs.setCloseReason(metrics.ConnectionClosureReasonDisconnected)
+	}
+
 	if !cs.enqueue(msg) {
 		zap.L().Warn("Session send queue is full. Dropping msg",
 			zap.String("sessUID", sessUID))
-		cs.cancel()
+		cs.close(metrics.ConnectionClosureReasonUnresponsive)
 	}
 
 	return nil

@@ -28,6 +28,7 @@ import (
 	"github.com/octelium/octelium/apis/main/userv1"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/admin"
 	"github.com/octelium/octelium/cluster/common/tests"
+	"github.com/octelium/octelium/cluster/common/userctx"
 	"github.com/octelium/octelium/pkg/utils/utilrand"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -84,10 +85,10 @@ func TestConnServerDisplace(t *testing.T) {
 	}
 
 	first := newFakeConnectStream()
-	firstCS := srv.connServer.addConnectedSess(first.ctx, sess, nil, first)
+	firstCS := srv.connServer.addConnectedSess(first.ctx, &userctx.UserCtx{Session: sess}, nil, first)
 
 	second := newFakeConnectStream()
-	secondCS := srv.connServer.addConnectedSess(second.ctx, sess, nil, second)
+	secondCS := srv.connServer.addConnectedSess(second.ctx, &userctx.UserCtx{Session: sess}, nil, second)
 
 	select {
 	case msg := <-first.sent:
@@ -132,7 +133,7 @@ func TestConnServerBroadcastMessageByL3Mode(t *testing.T) {
 			},
 		}
 		stream := newFakeConnectStream()
-		return stream, srv.connServer.addConnectedSess(stream.ctx, sess, conn, stream)
+		return stream, srv.connServer.addConnectedSess(stream.ctx, &userctx.UserCtx{Session: sess}, conn, stream)
 	}
 
 	v4, v4CS := newConnected(&corev1.Session_Status_Connection{L3Mode: corev1.Session_Status_Connection_V4})

@@ -29,6 +29,7 @@ import (
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/user"
 	"github.com/octelium/octelium/cluster/common/commoninit"
 	"github.com/octelium/octelium/cluster/common/healthcheck"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/userctx"
 	"github.com/octelium/octelium/cluster/common/vutils"
@@ -99,6 +100,7 @@ func Run(ctx context.Context) error {
 	zap.L().Info("API Server is now running")
 	<-ctx.Done()
 	zap.L().Debug("Shutting down gRPC server")
+	usrSrv.SetShuttingDown()
 	if err := stopGRPCServer(s, shutdownTimeout); err != nil {
 		zap.L().Warn("Timed out waiting for gRPC server to stop", zap.Error(err))
 	}
@@ -132,7 +134,7 @@ func newGRPCServer(opts ...grpc.ServerOption) *grpc.Server {
 	return grpc.NewServer(append([]grpc.ServerOption{
 		grpc.ReadBufferSize(32 * 1024),
 		grpc.WaitForHandlers(true),
-		grpc.ChainUnaryInterceptor(unaryErrInterceptor),
+		grpc.ChainUnaryInterceptor(metrics.UnaryServerInterceptor(), unaryErrInterceptor),
 		grpc.ChainStreamInterceptor(streamErrInterceptor),
 	}, opts...)...)
 }
@@ -166,6 +168,7 @@ func getPanicErr(method string, r any) error {
 		zap.String("method", method),
 		zap.Any("panic", r),
 		zap.ByteString("stack", debug.Stack()))
+	metrics.PanicRecoveries.Add(context.Background(), 1)
 
 	return serr.Internal("Panic in the gRPC handler: %v", r)
 }

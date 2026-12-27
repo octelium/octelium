@@ -19,12 +19,16 @@ package otelutils
 import (
 	"context"
 
+	"github.com/octelium/octelium/cluster/common/components"
 	"github.com/octelium/octelium/cluster/common/components/otelcore"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/pkg/grpcerr"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/log"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zapcore"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/connectivity"
 )
 
 type otelErrorHandler struct {
@@ -40,26 +44,63 @@ func (h *otelErrorHandler) Handle(err error) {
 
 func RunOTEL(ctx context.Context) error {
 
-	logProvider, err := CreateLoggerProvider(ctx, "")
+	conn, err := getGRPCConn(ctx, "")
 	if err != nil {
 		return err
 	}
-	metricProvider, err := CreateMetricsProvider(ctx, "")
+
+	if err := runMetrics(ctx, conn); err != nil {
+		return err
+	}
+
+	logProvider, err := newLoggerProvider(ctx, conn)
 	if err != nil {
 		return err
 	}
+
 	otel.SetLoggerProvider(logProvider)
-	otel.SetMeterProvider(metricProvider)
+	components.OnExit(getShutdownFn(conn, logProvider.Shutdown))
 
-	otel.SetErrorHandler(&otelErrorHandler{})
-
-	zap.ReplaceGlobals(newZapLogger(zap.L(), GetLogger()))
-
-	if err := SetProcessMetrics(ctx); err != nil {
-		zap.L().Warn("Could not SetProcessMetrics", zap.Error(err))
-	}
+	zap.ReplaceGlobals(newZapLogger(zap.L(), getComponentLogger()))
 
 	return nil
+}
+
+func RunMetrics(ctx context.Context) error {
+
+	conn, err := getGRPCConn(ctx, "")
+	if err != nil {
+		return err
+	}
+
+	return runMetrics(ctx, conn)
+}
+
+func runMetrics(ctx context.Context, conn *grpc.ClientConn) error {
+
+	metricProvider, err := newMetricsProvider(ctx, conn)
+	if err != nil {
+		return err
+	}
+
+	otel.SetErrorHandler(&otelErrorHandler{})
+	otel.SetMeterProvider(metricProvider)
+	components.OnExit(getShutdownFn(conn, metricProvider.Shutdown))
+
+	metrics.ObserveProcess()
+
+	return nil
+}
+
+func getShutdownFn(conn *grpc.ClientConn,
+	fn func(ctx context.Context) error) func(ctx context.Context) error {
+	return func(ctx context.Context) error {
+		if conn.GetState() == connectivity.TransientFailure {
+			return nil
+		}
+
+		return fn(ctx)
+	}
 }
 
 func newZapLogger(stdLogger *zap.Logger, logger log.Logger) *zap.Logger {

@@ -34,6 +34,7 @@ import (
 	sesscontroller "github.com/octelium/octelium/cluster/apiserver/apiserver/controllers/sessions"
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/octelium/octelium/cluster/common/tests/tstuser"
+	"github.com/octelium/octelium/cluster/common/userctx"
 	"github.com/octelium/octelium/cluster/common/watchers"
 	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/octelium/octelium/pkg/utils/utilrand"
@@ -68,7 +69,9 @@ func newTestReliabilityStream(t *testing.T, ctx context.Context, sessUID string,
 	t.Helper()
 	stream := newFakeConnectStream()
 	stream.ctx = ctx
-	cs := s.connServer.addConnectedSess(ctx, &corev1.Session{Metadata: &metav1.Metadata{Uid: sessUID}}, conn, stream)
+	cs := s.connServer.addConnectedSess(ctx, &userctx.UserCtx{
+		Session: &corev1.Session{Metadata: &metav1.Metadata{Uid: sessUID}},
+	}, conn, stream)
 	t.Cleanup(func() { s.connServer.removeConnectedSess(cs) })
 	return stream
 }

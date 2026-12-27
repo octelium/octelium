@@ -35,6 +35,13 @@ func (s *itemStore) isInSnapshot() bool {
 	return !s.snapshot.startedAt.IsZero()
 }
 
+func (s *itemStore) hasSnapshot() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	return s.isInSnapshot()
+}
+
 func (s *itemStore) isReplacement(itm *storeItem) bool {
 	if !s.isInSnapshot() {
 		return false
@@ -165,6 +172,7 @@ func (w *Watcher) endSnapshot(ctx context.Context, isComplete bool) {
 				zap.String("version", w.version),
 				zap.String("uid", uid),
 				zap.Error(err))
+			w.recordEventFailure(ctx)
 		}
 	}
 
@@ -176,6 +184,7 @@ func (w *Watcher) endSnapshot(ctx context.Context, isComplete bool) {
 				zap.String("version", w.version),
 				zap.String("uid", uid),
 				zap.Error(err))
+			w.recordEventFailure(ctx)
 		}
 	}
 }
