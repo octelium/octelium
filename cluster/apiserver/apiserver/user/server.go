@@ -25,6 +25,7 @@ import (
 	"github.com/octelium/octelium/apis/main/userv1"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/upstream"
+	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/pkg/common/pbutils"
 	"go.uber.org/zap"
 )
@@ -114,10 +115,7 @@ func (cs *connectedSession) runSendLoop() {
 		case <-cs.ctx.Done():
 			return
 		case msg := <-cs.sendCh:
-			timer := time.AfterFunc(sessionSendTimeout, cs.cancel)
-			err := cs.stream.Send(msg)
-			timer.Stop()
-			if err != nil {
+			if err := cs.send(msg); err != nil {
 				zap.L().Debug("Could not send message to Session stream, closing",
 					zap.String("sessUID", cs.sess.Metadata.Uid), zap.Error(err))
 				cs.cancel()
@@ -125,6 +123,15 @@ func (cs *connectedSession) runSendLoop() {
 			}
 		}
 	}
+}
+
+func (cs *connectedSession) send(msg *userv1.ConnectResponse) (err error) {
+	defer vutils.RecoverErr(&err)
+
+	timer := time.AfterFunc(sessionSendTimeout, cs.cancel)
+	defer timer.Stop()
+
+	return cs.stream.Send(msg)
 }
 
 type connServer struct {

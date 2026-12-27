@@ -831,6 +831,15 @@ func TestAddressManagerFailedRefresh(t *testing.T) {
 			},
 		},
 		{
+			name: "recovered-panic",
+			refreshFn: func(ctx context.Context, idx int) error {
+				if idx%4 != 0 {
+					panic("failed")
+				}
+				return nil
+			},
+		},
+		{
 			name: "failed",
 			refreshFn: func(ctx context.Context, idx int) error {
 				return errors.Errorf("failed")
@@ -1056,6 +1065,88 @@ func TestAddressManagerFailedGroup(t *testing.T) {
 				assert.Equal(t, 2, calls)
 				assert.ElementsMatch(t,
 					append(getTestAddressIndexes(next), keptIndexes...), c.getActive())
+				assertAddressManagerIdle(t, m, c)
+			})
+		})
+	}
+}
+
+func TestAddressManagerPanic(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		locks int
+		set   func(c *fakeAddressC, fn func(ctx context.Context) error)
+	}{
+		{
+			name:  "lock",
+			locks: 0,
+			set: func(c *fakeAddressC, fn func(ctx context.Context) error) {
+				c.lockFn = fn
+			},
+		},
+		{
+			name:  "get",
+			locks: 1,
+			set: func(c *fakeAddressC, fn func(ctx context.Context) error) {
+				c.getFn = fn
+			},
+		},
+		{
+			name:  "update",
+			locks: 1,
+			set: func(c *fakeAddressC, fn func(ctx context.Context) error) {
+				c.updateFn = fn
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx := t.Context()
+				c := newFakeAddressC()
+				c.connInfo.ActiveIndexesWG = []uint32{1}
+				m := NewAddressManager(c)
+				cc := newTestAddressClusterConfig()
+
+				calls := 0
+				tc.set(c, func(ctx context.Context) error {
+					calls++
+					if calls > 1 {
+						return nil
+					}
+					time.Sleep(time.Second)
+					panic("failed")
+				})
+
+				var wg sync.WaitGroup
+				for range 100 {
+					wg.Go(func() {
+						startedAt := time.Now()
+						sess := newTestAddressSess(corev1.Session_Status_Connection_WIREGUARD)
+						err := m.AddAddress(ctx, sess, cc)
+						assert.NotNil(t, err)
+						assert.Equal(t, 0, len(sess.Status.Connection.Addresses))
+						assert.True(t, time.Since(startedAt) < 2*time.Second)
+					})
+				}
+
+				next := make([]*corev1.Session, 100)
+				for i := range next {
+					next[i] = newTestAddressSess(corev1.Session_Status_Connection_QUICV0)
+					wg.Go(func() {
+						time.Sleep(500 * time.Millisecond)
+						err := m.AddAddress(ctx, next[i], cc)
+						assert.Nil(t, err, "%+v", err)
+					})
+				}
+				wg.Wait()
+
+				assert.Equal(t, 2, calls)
+				assert.Equal(t, tc.locks+1, c.locks)
+				assert.Equal(t, 0, c.expired)
+				assert.ElementsMatch(t, append(getTestAddressIndexes(next), ConnIndex{
+					Type:  corev1.Session_Status_Connection_WIREGUARD,
+					Index: 1,
+				}), c.getActive())
 				assertAddressManagerIdle(t, m, c)
 			})
 		})
@@ -1305,6 +1396,29 @@ func TestReleaseConnIndexesFailure(t *testing.T) {
 		assert.Equal(t, 0, len(released))
 		assert.Equal(t, []uint32{1, 2}, c.connInfo.ActiveIndexesWG)
 		assert.Equal(t, "", c.leaseID)
+	})
+}
+
+func TestReleaseConnIndexesPanic(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c := newFakeAddressC()
+		c.connInfo.ActiveIndexesWG = []uint32{1, 2}
+
+		released, err := ReleaseConnIndexes(t.Context(), c, func(active []ConnIndex) []ConnIndex {
+			panic("failed")
+		})
+		assert.NotNil(t, err)
+		assert.Equal(t, 0, len(released))
+		assert.Equal(t, 0, c.updates)
+		assert.Equal(t, 1, c.unlocks)
+		assert.False(t, c.isLocked())
+
+		released, err = ReleaseConnIndexes(t.Context(), c, func(active []ConnIndex) []ConnIndex {
+			return active[:1]
+		})
+		assert.Nil(t, err, "%+v", err)
+		assert.Equal(t, 1, len(released))
+		assert.Equal(t, []uint32{2}, c.connInfo.ActiveIndexesWG)
 	})
 }
 

@@ -61,6 +61,7 @@ func getConnectionState(ctx context.Context, octeliumC octeliumc.ClientInterface
 
 		go func() {
 			defer wg.Done()
+			defer vutils.RecoverErr(&dnsErr)
 			dnsSvc, dnsErr = octeliumC.CoreC().GetService(ctx, &rmetav1.GetOptions{
 				Name: "dns.octelium",
 			})
@@ -68,11 +69,13 @@ func getConnectionState(ctx context.Context, octeliumC octeliumc.ClientInterface
 
 		go func() {
 			defer wg.Done()
+			defer vutils.RecoverErr(&gwsErr)
 			gws, gwsErr = octeliumC.CoreC().ListGateway(ctx, &rmetav1.ListOptions{})
 		}()
 
 		go func() {
 			defer wg.Done()
+			defer vutils.RecoverErr(&caErr)
 			ca, caErr = sshutils.GetCAPublicKey(ctx, octeliumC)
 		}()
 

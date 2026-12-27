@@ -924,6 +924,86 @@ func TestWatcherProcessForgetOnFailure(t *testing.T) {
 	assert.Equal(t, 1, len(r.get()))
 }
 
+func TestWatcherRecoverPanics(t *testing.T) {
+
+	ctx := context.Background()
+
+	r := &tstRecorder{}
+	w := newTstRecordingWatcher(r)
+	w.opts.RecoverPanics = true
+
+	uid := vutils.UUIDv4()
+	otherUID := vutils.UUIDv4()
+
+	var mu sync.Mutex
+	attempts := make(map[string]int)
+	doPanic := func(typ, itemUID string, count int) {
+		mu.Lock()
+		defer mu.Unlock()
+
+		attempts[typ]++
+		if itemUID == uid && attempts[typ] <= count {
+			panic("failed")
+		}
+	}
+
+	w.onCreate = func(ctx context.Context, item umetav1.ResourceObjectI) error {
+		if item.GetMetadata().Uid == uid {
+			doPanic("create", uid, runFnMaxAttempts)
+		}
+		return r.onCreate(ctx, item)
+	}
+	w.onUpdate = func(ctx context.Context, newItem, oldItem umetav1.ResourceObjectI) error {
+		doPanic("update", newItem.GetMetadata().Uid, 2)
+		return r.onUpdate(ctx, newItem, oldItem)
+	}
+	w.onDelete = func(ctx context.Context, item umetav1.ResourceObjectI) error {
+		doPanic("delete", item.GetMetadata().Uid, 1)
+		return r.onDelete(ctx, item)
+	}
+
+	rv1 := vutils.UUIDv7()
+	rv2 := vutils.UUIDv7()
+
+	assert.Nil(t, w.doProcess(ctx, newTstCreateEvent(newTstService(uid, rv1, "", 1))))
+	assert.Nil(t, w.doProcess(ctx, newTstCreateEvent(newTstService(otherUID, rv1, "", 1))))
+	waitForTstQueue(t, w)
+
+	assert.Equal(t, 0, len(r.getByUID(uid)))
+	assert.Equal(t, 1, len(r.getByUID(otherUID)))
+	assert.Equal(t, runFnMaxAttempts, attempts["create"])
+
+	assert.Nil(t, w.doProcess(ctx, newTstCreateEvent(newTstService(uid, rv1, "", 1))))
+	assert.Nil(t, w.doProcess(ctx, newTstUpdateEvent(
+		newTstService(uid, rv2, rv1, 2), newTstService(uid, rv1, "", 1))))
+	assert.Nil(t, w.doProcess(ctx, newTstDeleteEvent(newTstService(uid, rv2, rv1, 2))))
+	waitForTstQueue(t, w)
+
+	var types []string
+	for _, itm := range r.getByUID(uid) {
+		types = append(types, itm.typ)
+	}
+	assert.Equal(t, []string{"create", "update", "delete"}, types)
+	assert.Equal(t, 3, attempts["update"])
+	assert.Equal(t, 2, attempts["delete"])
+}
+
+func TestWatcherRecoverPanicsDefault(t *testing.T) {
+	w := newTstWatcher()
+
+	fn := func(ctx context.Context) error {
+		panic("failed")
+	}
+
+	assert.PanicsWithValue(t, "failed", func() {
+		w.runFn(t.Context(), fn)
+	})
+
+	w.opts.RecoverPanics = true
+	err := w.doRunFn(t.Context(), fn)
+	assert.NotNil(t, err)
+}
+
 type tstStreamMsg struct {
 	ev  *rmetav1.WatchEvent
 	err error

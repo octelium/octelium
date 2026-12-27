@@ -29,6 +29,7 @@ import (
 	"github.com/octelium/octelium/apis/rsc/rlockv1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
+	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	"github.com/octelium/octelium/pkg/common/pbutils"
@@ -190,7 +191,9 @@ func doUnlock(ctx context.Context, octeliumC octeliumc.ClientInterface, leaseID 
 }
 
 func doRefreshLock(ctx context.Context,
-	octeliumC octeliumc.ClientInterface, leaseID []byte) (bool, error) {
+	octeliumC octeliumc.ClientInterface, leaseID []byte) (isHeld bool, err error) {
+	defer vutils.RecoverErr(&err)
+
 	ctx, cancel := context.WithTimeout(ctx, lockRefreshTimeout)
 	defer cancel()
 
@@ -248,7 +251,8 @@ func runLockRefresh(ctx context.Context,
 }
 
 func updateConnInfo(ctx context.Context, octeliumC octeliumc.ClientInterface,
-	updateFn func(connInfo *cclusterv1.ClusterConnInfo) bool) error {
+	updateFn func(connInfo *cclusterv1.ClusterConnInfo) bool) (err error) {
+	defer vutils.RecoverErr(&err)
 
 	leaseID, err := doLock(ctx, octeliumC)
 	if err != nil {

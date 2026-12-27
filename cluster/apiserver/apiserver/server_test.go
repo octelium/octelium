@@ -26,12 +26,14 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
 	"github.com/octelium/octelium/apis/cluster/cclusterv1"
 	"github.com/octelium/octelium/apis/main/corev1"
+	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/apis/main/userv1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/admin"
@@ -43,8 +45,11 @@ import (
 	"github.com/octelium/octelium/cluster/rscserver/rscserver"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	"github.com/octelium/octelium/pkg/common/pbutils"
+	"github.com/octelium/octelium/pkg/utils/utilrand"
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zaptest/observer"
 	"golang.org/x/net/http2"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -295,6 +300,291 @@ func TestGRPCServerErrors(t *testing.T) {
 			assert.Equal(t, tc.msg, status.Convert(err).Message())
 		})
 	}
+}
+
+func TestGRPCServerPanic(t *testing.T) {
+	doPanic := func() {
+		var gw *corev1.Gateway
+		gw.Status.Id = "id"
+	}
+
+	for _, tc := range []struct {
+		name        string
+		handler     func()
+		interceptor func()
+		panicMsg    string
+	}{
+		{
+			name:     "handler",
+			handler:  doPanic,
+			panicMsg: "nil pointer dereference",
+		},
+		{
+			name: "handler-value",
+			handler: func() {
+				panic(status.Error(codes.NotFound, "secret-value"))
+			},
+			panicMsg: "secret-value",
+		},
+		{
+			name:        "interceptor",
+			interceptor: doPanic,
+			panicMsg:    "nil pointer dereference",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			core, logs := observer.New(zap.ErrorLevel)
+			defer zap.ReplaceGlobals(zap.New(core))()
+
+			var isPanicking atomic.Bool
+			check := func(fn func()) {
+				if fn != nil && isPanicking.Load() {
+					fn()
+				}
+			}
+			msgCh := make(chan *userv1.ConnectResponse)
+
+			_, client := newShutdownTestServer(t, &shutdownTestServer{
+				connectFn: func(stream userv1.MainService_ConnectServer) error {
+					if err := stream.Send(&userv1.ConnectResponse{}); err != nil {
+						return err
+					}
+					check(tc.handler)
+					for {
+						select {
+						case <-stream.Context().Done():
+							return nil
+						case msg := <-msgCh:
+							if err := stream.Send(msg); err != nil {
+								return err
+							}
+						}
+					}
+				},
+				getStatusFn: func(ctx context.Context) (*userv1.GetStatusResponse, error) {
+					check(tc.handler)
+					return &userv1.GetStatusResponse{}, nil
+				},
+			}, grpc.ChainUnaryInterceptor(func(ctx context.Context, req any,
+				info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
+				check(tc.interceptor)
+				return handler(ctx, req)
+			}), grpc.ChainStreamInterceptor(func(srv any, stream grpc.ServerStream,
+				info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+				check(tc.interceptor)
+				return handler(srv, stream)
+			}))
+
+			connected, err := client.Connect(t.Context())
+			assert.Nil(t, err, "%+v", err)
+			_, err = connected.Recv()
+			assert.Nil(t, err, "%+v", err)
+
+			isPanicking.Store(true)
+			for range 10 {
+				resp, err := client.GetStatus(t.Context(), &userv1.GetStatusRequest{})
+				assert.Nil(t, resp)
+				assert.Equal(t, codes.Internal, status.Code(err), "%+v", err)
+				assert.Equal(t, "Internal error", status.Convert(err).Message())
+
+				stream, err := client.Connect(t.Context())
+				assert.Nil(t, err, "%+v", err)
+				for err == nil {
+					_, err = stream.Recv()
+				}
+				assert.Equal(t, codes.Internal, status.Code(err), "%+v", err)
+				assert.Equal(t, "Internal error", status.Convert(err).Message())
+			}
+			isPanicking.Store(false)
+
+			msgCh <- &userv1.ConnectResponse{CreatedAt: pbutils.Now()}
+			msg, err := connected.Recv()
+			assert.Nil(t, err, "%+v", err)
+			assert.NotNil(t, msg.GetCreatedAt())
+
+			_, err = client.GetStatus(t.Context(), &userv1.GetStatusRequest{})
+			assert.Nil(t, err, "%+v", err)
+
+			entries := logs.All()
+			assert.Equal(t, 20, len(entries))
+			for i, method := range []string{"GetStatus", "Connect"} {
+				fields := entries[i].ContextMap()
+				assert.Contains(t, fields["method"], method)
+				assert.Contains(t, fmt.Sprint(fields["panic"]), tc.panicMsg)
+				assert.Contains(t, fields["stack"], "TestGRPCServerPanic")
+			}
+		})
+	}
+}
+
+func TestWatchersPanic(t *testing.T) {
+	ctx := t.Context()
+
+	tst, err := tests.Initialize(nil)
+	assert.Nil(t, err)
+	t.Cleanup(func() {
+		tst.Destroy()
+	})
+	coreC := tst.C.OcteliumC.CoreC()
+
+	usrSrv := user.NewServer(tst.C.OcteliumC)
+	adminSrv := admin.NewServer(&admin.Opts{
+		OcteliumC:  tst.C.OcteliumC,
+		IsEmbedded: true,
+	})
+
+	connServer := &panicConnServer{ConnServerI: usrSrv.ConnServer()}
+	assert.Nil(t, runWatchers(ctx, tst.C.OcteliumC, connServer))
+
+	usrT, err := tstuser.NewUserWithType(tst.C.OcteliumC, adminSrv, usrSrv, nil,
+		corev1.User_Spec_HUMAN, corev1.Session_Status_CLIENT)
+	assert.Nil(t, err, "%+v", err)
+	i, err := userctx.GetUserCtx(usrT.Ctx())
+	assert.Nil(t, err, "%+v", err)
+
+	s := newGRPCServer(grpc.ChainStreamInterceptor(
+		func(srv any, ss grpc.ServerStream, info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+			return handler(srv, &userCtxStream{
+				ServerStream: ss,
+				ctx:          context.WithValue(ss.Context(), "octelium-user-ctx", i),
+			})
+		}))
+	t.Cleanup(s.Stop)
+	userv1.RegisterMainServiceServer(s, usrSrv)
+
+	lis := bufconn.Listen(1024 * 1024)
+	go s.Serve(lis)
+
+	conn, err := grpc.NewClient("passthrough:///bufconn",
+		grpc.WithContextDialer(func(ctx context.Context, _ string) (net.Conn, error) {
+			return lis.DialContext(ctx)
+		}),
+		grpc.WithTransportCredentials(insecure.NewCredentials()))
+	assert.Nil(t, err, "%+v", err)
+	t.Cleanup(func() {
+		conn.Close()
+	})
+
+	streamCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+	defer cancel()
+	stream, err := userv1.NewMainServiceClient(conn).Connect(streamCtx)
+	assert.Nil(t, err, "%+v", err)
+	err = stream.Send(&userv1.ConnectRequest{
+		Type: &userv1.ConnectRequest_Initialize_{
+			Initialize: &userv1.ConnectRequest_Initialize{},
+		},
+	})
+	assert.Nil(t, err, "%+v", err)
+	resp, err := stream.Recv()
+	assert.Nil(t, err, "%+v", err)
+	assert.NotNil(t, resp.GetState())
+
+	newGW := func(id string) *corev1.Gateway {
+		return &corev1.Gateway{
+			Metadata: &metav1.Metadata{
+				Name: fmt.Sprintf("gw-%s", id),
+			},
+			Spec: &corev1.Gateway_Spec{},
+			Status: &corev1.Gateway_Status{
+				Id: id,
+				Wireguard: &corev1.Gateway_Status_WireGuard{
+					Port: 51820,
+				},
+				Cidr: &metav1.DualStackNetwork{},
+			},
+		}
+	}
+
+	waitForPanics := func(count int64) {
+		assert.Eventually(t, func() bool {
+			return connServer.count.Load() >= count
+		}, 20*time.Second, 10*time.Millisecond)
+	}
+
+	invalidGW := newGW(utilrand.GetRandomStringCanonical(8))
+	invalidGW.Status.Wireguard = nil
+	invalidGW, err = coreC.CreateGateway(ctx, invalidGW)
+	assert.Nil(t, err, "%+v", err)
+
+	gw, err := coreC.CreateGateway(ctx, newGW(utilrand.GetRandomStringCanonical(8)))
+	assert.Nil(t, err, "%+v", err)
+	resp, err = stream.Recv()
+	assert.Nil(t, err, "%+v", err)
+	assert.Equal(t, gw.Status.Id, resp.GetAddGateway().GetGateway().GetId())
+
+	connServer.isPanicking.Store(true)
+
+	svc, err := coreC.GetService(ctx, &rmetav1.GetOptions{Name: "dns.octelium"})
+	assert.Nil(t, err, "%+v", err)
+	svc.Status.Addresses = []*corev1.Service_Status_Address{
+		{
+			DualStackIP: &metav1.DualStackIP{
+				Ipv4: "10.10.10.10",
+			},
+		},
+	}
+	_, err = coreC.UpdateService(ctx, svc)
+	assert.Nil(t, err, "%+v", err)
+	waitForPanics(1)
+
+	usrT.Resync()
+	usrT.Session.Status.AuthenticatorAction = corev1.Session_Status_AUTHENTICATION_REQUIRED
+	_, err = coreC.UpdateSession(ctx, usrT.Session)
+	assert.Nil(t, err, "%+v", err)
+	waitForPanics(2)
+
+	connServer.isPanicking.Store(false)
+
+	gw.Status.Hostname = "gw.example.com"
+	_, err = coreC.UpdateGateway(ctx, gw)
+	assert.Nil(t, err, "%+v", err)
+	for {
+		resp, err = stream.Recv()
+		if !assert.Nil(t, err, "%+v", err) {
+			return
+		}
+		if resp.GetUpdateGateway() != nil {
+			break
+		}
+	}
+	assert.Equal(t, gw.Status.Id, resp.GetUpdateGateway().GetGateway().GetId())
+
+	_, err = coreC.DeleteGateway(ctx, &rmetav1.DeleteOptions{Uid: invalidGW.Metadata.Uid})
+	assert.Nil(t, err, "%+v", err)
+	for {
+		resp, err = stream.Recv()
+		if !assert.Nil(t, err, "%+v", err) {
+			return
+		}
+		if resp.GetDeleteGateway() != nil {
+			break
+		}
+	}
+	assert.Equal(t, invalidGW.Status.Id, resp.GetDeleteGateway().GetId())
+}
+
+type panicConnServer struct {
+	user.ConnServerI
+	isPanicking atomic.Bool
+	count       atomic.Int64
+}
+
+func (s *panicConnServer) check() {
+	if s.isPanicking.Load() {
+		s.count.Add(1)
+		panic("failed")
+	}
+}
+
+func (s *panicConnServer) BroadcastMessageByL3Mode(
+	fn func(l3Mode corev1.Session_Status_Connection_L3Mode) *userv1.ConnectResponse) error {
+	s.check()
+	return s.ConnServerI.BroadcastMessageByL3Mode(fn)
+}
+
+func (s *panicConnServer) SendMessage(msg *userv1.ConnectResponse, sessUID string) error {
+	s.check()
+	return s.ConnServerI.SendMessage(msg, sessUID)
 }
 
 func TestStopGRPCServerWaitsForCleanup(t *testing.T) {

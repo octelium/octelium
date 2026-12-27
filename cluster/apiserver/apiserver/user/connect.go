@@ -118,7 +118,7 @@ func (s *Server) Connect(stream userv1.MainService_ConnectServer) error {
 	go func() {
 		defer zap.L().Debug("Exiting Connect recv loop", zap.String("session", i.Session.Metadata.Name))
 		for {
-			msg, err := stream.Recv()
+			msg, err := recvConnectRequest(stream)
 			if err != nil {
 				recvErrCh <- err
 				return
@@ -230,7 +230,7 @@ func recvConnectInitialize(stream userv1.MainService_ConnectServer,
 
 	resCh := make(chan recvResult, 1)
 	go func() {
-		msg, err := stream.Recv()
+		msg, err := recvConnectRequest(stream)
 		resCh <- recvResult{
 			msg: msg,
 			err: err,
@@ -252,6 +252,13 @@ func recvConnectInitialize(stream userv1.MainService_ConnectServer,
 	case <-stream.Context().Done():
 		return nil, status.FromContextError(stream.Context().Err()).Err()
 	}
+}
+
+func recvConnectRequest(
+	stream userv1.MainService_ConnectServer) (msg *userv1.ConnectRequest, err error) {
+	defer vutils.RecoverErr(&err)
+
+	return stream.Recv()
 }
 
 func (s *Server) DoInitConnect(ctx context.Context,
@@ -279,11 +286,13 @@ func (s *Server) doInitConnect(ctx context.Context,
 
 		go func() {
 			defer wg.Done()
+			defer vutils.RecoverErr(&sessErr)
 			sess, sessErr = s.octeliumC.CoreC().GetSession(ctx, &rmetav1.GetOptions{Uid: i.Session.Metadata.Uid})
 		}()
 
 		go func() {
 			defer wg.Done()
+			defer vutils.RecoverErr(&ccErr)
 			cc, ccErr = s.octeliumC.CoreV1Utils().GetClusterConfig(ctx)
 		}()
 
@@ -536,6 +545,13 @@ func (s *Server) doInitConnect(ctx context.Context,
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), connectStateTimeout)
 	defer cancel()
 
+	needsRelease := true
+	defer func() {
+		if needsRelease {
+			s.releaseConnectionAddresses(ctx, sess)
+		}
+	}()
+
 	if req.ServiceOptions != nil {
 		svcOpts := req.ServiceOptions
 
@@ -547,7 +563,6 @@ func (s *Server) doInitConnect(ctx context.Context,
 				},
 			})
 			if err != nil {
-				s.releaseConnectionAddresses(ctx, sess)
 				return nil, nil, serr.InternalWithErr(err)
 			}
 			zap.L().Debug("Found candidate Services to serve by User",
@@ -556,7 +571,6 @@ func (s *Server) doInitConnect(ctx context.Context,
 			for _, svc := range svcs.Items {
 				if upstream.ServeService(svc, sess) {
 					if err := upstream.SetConnectionUpstreams(ctx, s.octeliumC, sess, svc); err != nil {
-						s.releaseConnectionAddresses(ctx, sess)
 						return nil, nil, serr.InternalWithErr(err)
 					}
 				}
@@ -572,17 +586,15 @@ func (s *Server) doInitConnect(ctx context.Context,
 
 	connState, err := getConnectionState(ctx, s.octeliumC, sess, cc, privateKey, ed25519Priv)
 	if err != nil {
-		s.releaseConnectionAddresses(ctx, sess)
 		return nil, nil, err
 	}
 
 	connState.GetState().WireguardPresharedKeyRoot = wgPSKRoot
 
+	needsRelease = false
 	_, err = s.octeliumC.CoreC().UpdateSession(ctx, sess)
 	if err != nil {
-		if grpcerr.IsNotFound(err) || grpcerr.IsResourceChanged(err) {
-			s.releaseConnectionAddresses(ctx, sess)
-		}
+		needsRelease = grpcerr.IsNotFound(err) || grpcerr.IsResourceChanged(err)
 		return nil, nil, serr.InternalWithErr(err)
 	}
 

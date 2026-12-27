@@ -26,6 +26,7 @@ import (
 
 	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
+	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/octelium/octelium/pkg/utils/utilrand"
@@ -73,6 +74,7 @@ type Watcher struct {
 type Opts struct {
 	ResyncInterval    time.Duration
 	SkipMissedDeletes bool
+	RecoverPanics     bool
 }
 
 func NewWatcher(api, version, kind string,
@@ -476,9 +478,13 @@ func (w *Watcher) runFn(ctx context.Context, fn func(ctx context.Context) error)
 	return err
 }
 
-func (w *Watcher) doRunFn(ctx context.Context, fn func(ctx context.Context) error) error {
+func (w *Watcher) doRunFn(ctx context.Context, fn func(ctx context.Context) error) (err error) {
 	ctx, cancel := context.WithTimeout(ctx, runFnTimeout)
 	defer cancel()
+
+	if w.opts.RecoverPanics {
+		defer vutils.RecoverErr(&err)
+	}
 
 	return fn(ctx)
 }

@@ -19,6 +19,7 @@ package apiserver
 import (
 	"context"
 	"net"
+	"runtime/debug"
 	"time"
 
 	"github.com/octelium/octelium/apis/main/corev1"
@@ -66,26 +67,8 @@ func Run(ctx context.Context) error {
 	})
 	usrSrv := user.NewServer(octeliumC)
 
-	gwCtl := gwcontroller.NewController(octeliumC, usrSrv.ConnServer())
-	svcCtl := svccontroller.NewController(octeliumC, usrSrv.ConnServer())
-	sessCtl := sesscontroller.NewController(octeliumC, usrSrv.ConnServer())
-
-	{
-		watcher := watchers.NewCoreV1(octeliumC)
-		if err := watcher.Service(ctx, nil, svcCtl.OnAdd, svcCtl.OnUpdate, svcCtl.OnDelete); err != nil {
-			return err
-		}
-
-		if err := watcher.Session(ctx, nil, sessCtl.OnAdd, sessCtl.OnUpdate, sessCtl.OnDelete); err != nil {
-			return err
-		}
-	}
-
-	{
-		if err := watchers.NewCoreV1(octeliumC).
-			Gateway(ctx, nil, gwCtl.OnAdd, gwCtl.OnUpdate, gwCtl.OnDelete); err != nil {
-			return err
-		}
+	if err := runWatchers(ctx, octeliumC, usrSrv.ConnServer()); err != nil {
+		return err
 	}
 
 	zap.L().Debug("starting gRPC server....")
@@ -120,6 +103,28 @@ func Run(ctx context.Context) error {
 	return nil
 }
 
+func runWatchers(ctx context.Context,
+	octeliumC octeliumc.ClientInterface, connServer user.ConnServerI) error {
+	gwCtl := gwcontroller.NewController(octeliumC, connServer)
+	svcCtl := svccontroller.NewController(octeliumC, connServer)
+	sessCtl := sesscontroller.NewController(octeliumC, connServer)
+
+	watcher := watchers.NewCoreV1(octeliumC)
+	opts := &watchers.Opts{
+		RecoverPanics: true,
+	}
+
+	if err := watcher.Service(ctx, opts, svcCtl.OnAdd, svcCtl.OnUpdate, svcCtl.OnDelete); err != nil {
+		return err
+	}
+
+	if err := watcher.Session(ctx, opts, sessCtl.OnAdd, sessCtl.OnUpdate, sessCtl.OnDelete); err != nil {
+		return err
+	}
+
+	return watcher.Gateway(ctx, opts, gwCtl.OnAdd, gwCtl.OnUpdate, gwCtl.OnDelete)
+}
+
 func newGRPCServer(opts ...grpc.ServerOption) *grpc.Server {
 	return grpc.NewServer(append([]grpc.ServerOption{
 		grpc.ReadBufferSize(32 * 1024),
@@ -130,14 +135,36 @@ func newGRPCServer(opts ...grpc.ServerOption) *grpc.Server {
 }
 
 func unaryErrInterceptor(ctx context.Context, req any,
-	info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {
-	ret, err := handler(ctx, req)
-	return ret, getPublicErr(err)
+	info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			resp = nil
+			err = getPanicErr(info.FullMethod, r)
+		}
+	}()
+
+	resp, err = handler(ctx, req)
+	return resp, getPublicErr(err)
 }
 
 func streamErrInterceptor(srv any, stream grpc.ServerStream,
-	info *grpc.StreamServerInfo, handler grpc.StreamHandler) error {
+	info *grpc.StreamServerInfo, handler grpc.StreamHandler) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = getPanicErr(info.FullMethod, r)
+		}
+	}()
+
 	return getPublicErr(handler(srv, stream))
+}
+
+func getPanicErr(method string, r any) error {
+	zap.L().Error("Recovered from a panic in a gRPC handler",
+		zap.String("method", method),
+		zap.Any("panic", r),
+		zap.ByteString("stack", debug.Stack()))
+
+	return serr.Internal("Panic in the gRPC handler: %v", r)
 }
 
 func getPublicErr(err error) error {
