@@ -94,15 +94,17 @@ type policyTriggerCtl struct {
 
 func (c *policyTriggerCtl) SetPolicyTrigger(i *corev1.PolicyTrigger) error {
 	c.Lock()
+	defer c.Unlock()
+
 	c.ptMap[i.Metadata.Uid] = i
-	c.Unlock()
 	return nil
 }
 
 func (c *policyTriggerCtl) DeletePolicyTrigger(i *corev1.PolicyTrigger) error {
 	c.Lock()
+	defer c.Unlock()
+
 	delete(c.ptMap, i.Metadata.Uid)
-	c.Unlock()
 	return nil
 }
 
@@ -647,6 +649,10 @@ func (s *Server) setServiceConfig(ctx context.Context, resp *coctovigilv1.Authen
 
 func (s *Server) DoAuthorize(ctx context.Context,
 	req *corev1.RequestContext, additional *coctovigilv1.Authorization) (*coctovigilv1.AuthorizeResponse, error) {
+	if err := validateAuthorization(additional); err != nil {
+		return nil, err
+	}
+
 	isAuthorized, reason, err := s.isAuthorized(ctx, req, additional)
 	if err != nil {
 		return nil, err
@@ -660,7 +666,8 @@ func (s *Server) DoAuthorize(ctx context.Context,
 
 func (s *Server) isAuthorized(ctx context.Context,
 	req *corev1.RequestContext,
-	additional *coctovigilv1.Authorization) (bool, *corev1.AccessLog_Entry_Common_Reason, error) {
+	additional *coctovigilv1.Authorization) (_ bool, _ *corev1.AccessLog_Entry_Common_Reason, err error) {
+	defer recoverRequest("isAuthorized", &err)
 
 	if req == nil {
 		return false, nil, errors.Errorf("Nil request")
@@ -849,9 +856,7 @@ func Run(ctx context.Context) error {
 		return err
 	}
 
-	if err := s.runWatchers(ctx, &watchers.Opts{
-		ResyncInterval: watchResyncInterval,
-	}); err != nil {
+	if err := s.runWatchers(ctx, watchResyncInterval); err != nil {
 		return err
 	}
 
@@ -865,8 +870,12 @@ func Run(ctx context.Context) error {
 	return nil
 }
 
-func (s *Server) runWatchers(ctx context.Context, opts *watchers.Opts) error {
+func (s *Server) runWatchers(ctx context.Context, resyncInterval time.Duration) error {
 	watcher := watchers.NewCoreV1(s.octeliumC)
+	opts := &watchers.Opts{
+		ResyncInterval: resyncInterval,
+		RecoverPanics:  true,
+	}
 
 	usrCtl := usercontroller.NewController(s.GetCache())
 	groupCtl := groupcontroller.NewController(s.GetCache())
@@ -924,18 +933,7 @@ func (s *Server) run(ctx context.Context) error {
 		return err
 	}
 
-	opts := []grpc.ServerOption{
-		cred,
-		grpc.MaxConcurrentStreams(100 * 1000),
-		grpc.MaxRecvMsgSize(33 * 1024 * 1024),
-		grpc.MaxSendMsgSize(33 * 1024 * 1024),
-	}
-	opts = append(opts, octovigilc.GetServerKeepaliveOpts()...)
-
-	s.grpcSrv = grpc.NewServer(opts...)
-	coctovigilv1.RegisterInternalServiceServer(s.grpcSrv, &internalService{
-		s: s,
-	})
+	s.grpcSrv = s.newGRPCServer(cred)
 
 	lis, err := net.Listen("tcp", fmt.Sprintf(":%d", octovigilc.GetPort()))
 	if err != nil {
@@ -950,6 +948,23 @@ func (s *Server) run(ctx context.Context) error {
 	}()
 
 	return nil
+}
+
+func (s *Server) newGRPCServer(opts ...grpc.ServerOption) *grpc.Server {
+	opts = append([]grpc.ServerOption{
+		grpc.MaxConcurrentStreams(100 * 1000),
+		grpc.MaxRecvMsgSize(33 * 1024 * 1024),
+		grpc.MaxSendMsgSize(33 * 1024 * 1024),
+		grpc.ChainUnaryInterceptor(unaryRecoverInterceptor),
+	}, opts...)
+	opts = append(opts, octovigilc.GetServerKeepaliveOpts()...)
+
+	ret := grpc.NewServer(opts...)
+	coctovigilv1.RegisterInternalServiceServer(ret, &internalService{
+		s: s,
+	})
+
+	return ret
 }
 
 func (s *Server) Run(ctx context.Context) error {

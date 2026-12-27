@@ -279,7 +279,10 @@ func (c *Cache) SetSession(sess *corev1.Session) error {
 		for _, key := range oldIPKeys {
 			delete(c.sessions.m, key)
 		}
+		delete(c.sessions.ipKeys, uid)
 	}
+	c.sessions.del(uid, uid)
+	c.sessions.del(sess.Metadata.Name, uid)
 
 	var newIPKeys []string
 	if sess.Status.Connection != nil {
@@ -299,8 +302,6 @@ func (c *Cache) SetSession(sess *corev1.Session) error {
 
 	if len(newIPKeys) > 0 {
 		c.sessions.ipKeys[uid] = newIPKeys
-	} else {
-		delete(c.sessions.ipKeys, uid)
 	}
 
 	c.sessions.m[uid] = sess
@@ -336,6 +337,8 @@ func (c *Cache) DeleteSession(sess *corev1.Session) error {
 		}
 		delete(c.sessions.ipKeys, uid)
 	}
+	c.sessions.del(uid, uid)
+	c.sessions.del(sess.Metadata.Name, uid)
 
 	if sess.Status.Connection != nil {
 		for _, addr := range sess.Status.Connection.Addresses {
@@ -347,9 +350,6 @@ func (c *Cache) DeleteSession(sess *corev1.Session) error {
 			}
 		}
 	}
-
-	c.sessions.del(uid, uid)
-	c.sessions.del(sess.Metadata.Name, uid)
 
 	return nil
 }

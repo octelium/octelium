@@ -658,9 +658,8 @@ func TestEvaluateRPC(t *testing.T) {
 func TestInternalRPCConcurrentIdentities(t *testing.T) {
 	srv, coreC := newAuthorizationService(t)
 	listener := bufconn.Listen(1024 * 1024)
-	server := grpc.NewServer()
+	server := srv.s.newGRPCServer()
 	srv.s.grpcSrv = server
-	coctovigilv1.RegisterInternalServiceServer(server, srv)
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()
 	t.Cleanup(func() {
@@ -1138,9 +1137,8 @@ func TestInternalRPCMalformedRequests(t *testing.T) {
 	coreC.service.Spec.IsAnonymous = true
 	coreC.service.Spec.Authorization.EnableAnonymous = true
 	listener := bufconn.Listen(1024 * 1024)
-	server := grpc.NewServer()
+	server := srv.s.newGRPCServer()
 	srv.s.grpcSrv = server
-	coctovigilv1.RegisterInternalServiceServer(server, srv)
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()
 	t.Cleanup(func() {
@@ -1787,9 +1785,8 @@ func newIdentityService(t *testing.T) (*internalService, *authorizationCoreC, *d
 func newIdentityRPCClient(t *testing.T, srv *internalService) coctovigilv1.InternalServiceClient {
 	t.Helper()
 	listener := bufconn.Listen(1024 * 1024)
-	server := grpc.NewServer()
+	server := srv.s.newGRPCServer()
 	srv.s.grpcSrv = server
-	coctovigilv1.RegisterInternalServiceServer(server, srv)
 	done := make(chan error, 1)
 	go func() { done <- server.Serve(listener) }()
 	t.Cleanup(func() {
