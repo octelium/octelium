@@ -18,6 +18,7 @@ package octovigil
 
 import (
 	"context"
+	"net"
 	"testing"
 	"time"
 
@@ -28,7 +29,6 @@ import (
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/admin"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/user"
-	"github.com/octelium/octelium/cluster/common/octovigilc"
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/octelium/octelium/cluster/common/tests/tstuser"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
@@ -40,7 +40,9 @@ import (
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials/insecure"
 	"google.golang.org/grpc/status"
+	"google.golang.org/grpc/test/bufconn"
 	"google.golang.org/protobuf/types/known/structpb"
 )
 
@@ -503,14 +505,24 @@ func TestWatchPanic(t *testing.T) {
 	srv, err := New(ctx, octeliumC)
 	require.Nil(t, err)
 	t.Cleanup(func() { srv.Close() })
-	require.Nil(t, srv.run(ctx))
+	require.Nil(t, srv.ccCtl.Run(ctx))
+	require.Nil(t, srv.jwkCtl.Run(ctx))
 	require.Nil(t, srv.runWatchers(ctx, 2*time.Second))
 
-	octovigilC, err := octovigilc.NewClient(ctx)
+	listener := bufconn.Listen(1024 * 1024)
+	srv.grpcSrv = srv.newGRPCServer()
+	go srv.grpcSrv.Serve(listener)
+
+	conn, err := grpc.NewClient("passthrough:///octovigil",
+		grpc.WithContextDialer(func(ctx context.Context, address string) (net.Conn, error) {
+			return listener.DialContext(ctx)
+		}), grpc.WithTransportCredentials(insecure.NewCredentials()))
 	require.Nil(t, err)
+	t.Cleanup(func() { conn.Close() })
+	octovigilC := coctovigilv1.NewInternalServiceClient(conn)
 
 	authorize := func(usr *tstuser.User, svc *corev1.Service) (*coctovigilv1.AuthenticateAndAuthorizeResponse, error) {
-		return octovigilC.InternalC().AuthenticateAndAuthorize(ctx, &coctovigilv1.AuthenticateAndAuthorizeRequest{
+		return octovigilC.AuthenticateAndAuthorize(ctx, &coctovigilv1.AuthenticateAndAuthorizeRequest{
 			ServiceUID: svc.Metadata.Uid,
 			Request: &coctovigilv1.DownstreamRequest{
 				Source: &coctovigilv1.DownstreamRequest_Source{
@@ -547,7 +559,7 @@ func TestWatchPanic(t *testing.T) {
 		return err == nil && !resp.IsAuthenticated && !resp.IsAuthorized
 	}, 30*time.Second, 50*time.Millisecond)
 	{
-		_, err := octovigilC.InternalC().Authorize(ctx, &coctovigilv1.AuthorizeRequest{
+		_, err := octovigilC.Authorize(ctx, &coctovigilv1.AuthorizeRequest{
 			ServiceUID: svc.Metadata.Uid,
 			SessionUID: sess.Metadata.Uid,
 		})

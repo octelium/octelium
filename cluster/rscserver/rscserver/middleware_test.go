@@ -763,8 +763,15 @@ func getInitialStateTypes(stream *fakeStream) []string {
 func TestWatchInitialStateMarkers(t *testing.T) {
 	srv := newTestServer(t, nil)
 	ctx := t.Context()
+	srv.opts.NewResourceObject = func(string, string, string) (umetav1.ResourceObjectI, error) {
+		return &corev1.User{}, nil
+	}
 	require.Nil(t, srv.eventHub.Start(ctx))
 	const api, version = ucorev1.API, ucorev1.Version
+	kind, emptyKind := newTestKind(), newTestKind()
+	t.Cleanup(func() {
+		srv.redisC.Del(context.Background(), getRscStreamKey(api, version, kind))
+	})
 
 	watch := func(req *rmetav1.WatchOptions, kind string) *fakeStream {
 		streamCtx, cancel := context.WithCancel(ctx)
@@ -783,17 +790,17 @@ func TestWatchInitialStateMarkers(t *testing.T) {
 	}
 	markers := &rmetav1.WatchOptions{InitialStateMarkers: true}
 
-	assertTypes(watch(markers, ucorev1.KindGroup), "TYPE_START")
+	assertTypes(watch(markers, emptyKind), "TYPE_START")
 
 	for i := range 2 {
-		_, err := srv.doCreate(ctx, newTestUser(fmt.Sprintf("markers-%d", i)), api, version, ucorev1.KindUser)
+		_, err := srv.doCreate(ctx, newTestUser(fmt.Sprintf("markers-%d", i)), api, version, kind)
 		require.Nil(t, err)
 	}
 
-	assertTypes(watch(markers, ucorev1.KindGroup), "TYPE_START", "TYPE_END")
-	assertTypes(watch(&rmetav1.WatchOptions{}, ucorev1.KindUser), eventTypeCreate, eventTypeCreate)
+	assertTypes(watch(markers, emptyKind), "TYPE_START", "TYPE_END")
+	assertTypes(watch(&rmetav1.WatchOptions{}, kind), eventTypeCreate, eventTypeCreate)
 
-	stream := watch(markers, ucorev1.KindUser)
+	stream := watch(markers, kind)
 	assertTypes(stream, "TYPE_START", eventTypeCreate, eventTypeCreate, "TYPE_END")
 	for _, ev := range stream.getMsgs() {
 		assert.Empty(t, ev.Id)
@@ -801,16 +808,16 @@ func TestWatchInitialStateMarkers(t *testing.T) {
 		assert.Empty(t, ev.GetInitialState().GetSkippedUIDs())
 	}
 
-	skipped := watch(&rmetav1.WatchOptions{InitialStateMarkers: true, SkipInitial: true}, ucorev1.KindUser)
-	last := watch(&rmetav1.WatchOptions{InitialStateMarkers: true, AfterID: watchAfterIDLast}, ucorev1.KindUser)
+	skipped := watch(&rmetav1.WatchOptions{InitialStateMarkers: true, SkipInitial: true}, kind)
+	last := watch(&rmetav1.WatchOptions{InitialStateMarkers: true, AfterID: watchAfterIDLast}, kind)
 	assert.Eventually(t, func() bool {
 		return len(last.getMsgs()) == 1
 	}, 30*time.Second, 20*time.Millisecond)
 	assert.Nil(t, last.getMsgs()[0].InitialState)
 	assertTypes(skipped)
-	after := watch(&rmetav1.WatchOptions{InitialStateMarkers: true, AfterID: last.getMsgs()[0].Id}, ucorev1.KindUser)
+	after := watch(&rmetav1.WatchOptions{InitialStateMarkers: true, AfterID: last.getMsgs()[0].Id}, kind)
 
-	_, err := srv.doCreate(ctx, newTestUser("markers-live"), api, version, ucorev1.KindUser)
+	_, err := srv.doCreate(ctx, newTestUser("markers-live"), api, version, kind)
 	require.Nil(t, err)
 	assertTypes(stream, "TYPE_START", eventTypeCreate, eventTypeCreate, "TYPE_END", eventTypeCreate)
 	assertTypes(skipped, eventTypeCreate)
