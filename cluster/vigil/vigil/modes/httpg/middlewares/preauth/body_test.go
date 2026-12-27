@@ -34,6 +34,10 @@ import (
 	"unicode/utf8"
 
 	"github.com/octelium/octelium/apis/main/corev1"
+	"github.com/octelium/octelium/apis/main/metav1"
+	"github.com/octelium/octelium/cluster/common/metrics"
+	"github.com/octelium/octelium/cluster/common/metrics/metricstest"
+	"github.com/octelium/octelium/cluster/vigil/vigil/metricutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares"
 	"github.com/octelium/octelium/cluster/vigil/vigil/octovigilc"
 	"github.com/pkg/errors"
@@ -598,6 +602,12 @@ func TestBodyLengthMismatch(t *testing.T) {
 }
 
 func TestWriteBodyError(t *testing.T) {
+	metricsReader := metricstest.New(t)
+	svc := newTestBodyService(tstServiceHTTP)
+	svc.Metadata = &metav1.Metadata{Name: "svc.default"}
+	svc.Status = &corev1.Service_Status{NamespaceRef: &metav1.ObjectReference{Name: "default"}}
+	serviceMetrics := metricutils.NewServiceMetrics(svc)
+
 	canceledCtx, cancel := context.WithCancel(t.Context())
 	cancel()
 
@@ -621,10 +631,13 @@ func TestWriteBodyError(t *testing.T) {
 			ctx = t.Context()
 		}
 		w := httptest.NewRecorder()
-		writeBodyError(ctx, w, tc.err)
+		writeBodyError(ctx, w, serviceMetrics, tc.err)
 		assert.Equal(t, tc.code, w.Code, tc.err.Error())
 		assert.Equal(t, errors.Is(tc.err, middlewares.ErrBodyMemoryExhausted), w.Header().Get("Retry-After") != "")
 	}
+
+	assert.Equal(t, 1.0, metricsReader.GetValue(metrics.AccessConnectionRejections.Definition, metrics.AttrReason.String(metrics.ConnectionRejectionReasonBodyBudget)))
+	assert.Equal(t, 1.0, metricsReader.GetValue(metrics.AccessConnectionRejections.Definition))
 }
 
 func TestHasPreAuthPlugin(t *testing.T) {

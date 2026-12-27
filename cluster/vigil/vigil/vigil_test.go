@@ -316,6 +316,57 @@ func TestDisabledModes(t *testing.T) {
 	}
 }
 
+func TestCloseBeforeRun(t *testing.T) {
+	ctx := t.Context()
+	tst, err := tests.Initialize(nil)
+	require.Nil(t, err)
+	t.Cleanup(func() { tst.Destroy() })
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{OcteliumC: tst.C.OcteliumC, IsEmbedded: true})
+	assert.Nil(t, err)
+
+	for _, tc := range []struct {
+		mode   corev1.Service_Spec_Mode
+		scheme string
+	}{
+		{corev1.Service_Spec_HTTP, "http"},
+		{corev1.Service_Spec_RDP_WEB, "tcp"},
+		{corev1.Service_Spec_TCP, "tcp"},
+		{corev1.Service_Spec_UDP, "udp"},
+		{corev1.Service_Spec_DNS, "udp"},
+		{corev1.Service_Spec_SSH, "ssh"},
+		{corev1.Service_Spec_POSTGRES, "postgres"},
+		{corev1.Service_Spec_MYSQL, "mysql"},
+		{corev1.Service_Spec_RDP, "tcp"},
+		{corev1.Service_Spec_SOCKS5, "socks5"},
+	} {
+		t.Run(tc.mode.String(), func(t *testing.T) {
+			svc, err := adminSrv.CreateService(ctx, &corev1.Service{
+				Metadata: &metav1.Metadata{Name: utilrand.GetRandomStringCanonical(8)},
+				Spec: &corev1.Service_Spec{
+					Mode: tc.mode, Port: uint32(tests.GetPort()),
+					Config: &corev1.Service_Spec_Config{
+						Upstream: &corev1.Service_Spec_Config_Upstream{
+							Type: &corev1.Service_Spec_Config_Upstream_Url{Url: tc.scheme + "://127.0.0.1:1"},
+						},
+					},
+				},
+			})
+			require.Nil(t, err)
+			srv, err := NewServer(ctx, &Opts{OcteliumC: tst.C.OcteliumC, Service: svc})
+			require.Nil(t, err)
+
+			svc = srv.vCache.GetService()
+			svc.Spec.Mode = corev1.Service_Spec_Mode(1000)
+			srv.vCache.SetService(svc)
+			assert.NotNil(t, srv.createServer(ctx))
+			assert.NotPanics(t, func() {
+				srv.server.Close()
+				srv.server.Close()
+			})
+		})
+	}
+}
+
 func TestServerUpstreamHealthCheck(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	tst, err := tests.Initialize(nil)

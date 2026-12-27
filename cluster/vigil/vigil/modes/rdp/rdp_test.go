@@ -265,7 +265,7 @@ func TestPerformHandshakeUpstreamTLSTrust(t *testing.T) {
 				downstreamPeer.Close()
 			}()
 
-			Relay(ctx, downstream, handshake.TLSConn, handshake.RelayOptions)
+			Relay(ctx, downstream, handshake.TLSConn, handshake.RelayOptions, nil)
 			assert.Equal(t, expected, <-recvCh)
 		})
 	}

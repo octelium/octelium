@@ -30,6 +30,9 @@ import (
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/cluster/common/celengine"
+	"github.com/octelium/octelium/cluster/common/metrics"
+	"github.com/octelium/octelium/cluster/common/metrics/metricstest"
+	"github.com/octelium/octelium/cluster/vigil/vigil/metricutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/httputils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares"
 	"github.com/octelium/octelium/pkg/common/pbutils"
@@ -52,6 +55,7 @@ type guardrailOpts struct {
 	body     string
 	plugins  []*corev1.Service_Spec_Config_MCP_Plugin
 	upstream http.HandlerFunc
+	metrics  *metricutils.ServiceMetrics
 }
 
 func newGuardrailPlugin(name string,
@@ -161,6 +165,7 @@ func serveGuardrail(t *testing.T, o *guardrailOpts) *guardrailResult {
 		DownstreamInfo: &corev1.RequestContext{
 			Request: downstreamReq.Request,
 		},
+		Metrics: o.metrics,
 	}
 	reqCtx.SetBodyDigest()
 	reqCtx.SetReqCtxMap()
@@ -692,5 +697,113 @@ func TestGuardrailRenderReqCtxMap(t *testing.T) {
 		assert.Nil(t, err, state)
 		assert.Equal(t, "user@example.com", ret, state)
 		assert.Equal(t, pbutils.MustConvertToMap(reqCtx.DownstreamInfo), reqCtx.ReqCtxMap, state)
+	}
+}
+
+func TestGuardrailResults(t *testing.T) {
+	deny := corev1.Service_Spec_Config_LLM_Plugin_Guardrail_Pattern_DENY
+	redact := corev1.Service_Spec_Config_LLM_Plugin_Guardrail_Pattern_REDACT
+	request := corev1.Service_Spec_Config_MCP_Plugin_Guardrail_REQUEST
+	response := corev1.Service_Spec_Config_MCP_Plugin_Guardrail_RESPONSE
+	both := corev1.Service_Spec_Config_MCP_Plugin_Guardrail_BOTH
+
+	for _, tc := range []struct {
+		name       string
+		leg        corev1.Service_Spec_Config_MCP_Plugin_Guardrail_Leg
+		pattern    *corev1.Service_Spec_Config_LLM_Plugin_Guardrail_Pattern
+		condition  string
+		args       string
+		upstream   http.HandlerFunc
+		statusCode int
+		results    []string
+	}{
+		{
+			name: "ConditionError", leg: request, pattern: newRegexPattern("secret", deny), condition: "1 / 0 == 1",
+			statusCode: 500, results: []string{"REQUEST/ERROR_DENIED"},
+		},
+		{
+			name: "PatternError", leg: request, pattern: newRegexPattern("((((", deny),
+			statusCode: 403, results: []string{"REQUEST/ERROR_DENIED"},
+		},
+		{
+			name: "Request", leg: request, pattern: newRegexPattern("secret", deny),
+			statusCode: 200, results: []string{"REQUEST/PASSED"},
+		},
+		{
+			name: "RequestDenied", leg: both, pattern: newRegexPattern("secret", deny), args: `{"q":"a secret"}`,
+			statusCode: 403, results: []string{"REQUEST/DENIED"},
+		},
+		{
+			name: "RequestModified", leg: request, pattern: newRegexPattern("secret", redact), args: `{"q":"a secret"}`,
+			statusCode: 200, results: []string{"REQUEST/MODIFIED"},
+		},
+		{
+			name: "Both", leg: both, pattern: newRegexPattern("secret", deny), upstream: newToolResultUpstream("an answer"),
+			statusCode: 200, results: []string{"REQUEST/PASSED", "RESPONSE/PASSED"},
+		},
+		{
+			name: "ResponseEmpty", leg: response, pattern: newRegexPattern(".*", deny),
+			statusCode: 200, results: []string{"RESPONSE/PASSED"},
+		},
+		{
+			name: "ResponseDenied", leg: response, pattern: newRegexPattern("secret", deny), upstream: newToolResultUpstream("a secret"),
+			statusCode: 403, results: []string{"RESPONSE/DENIED"},
+		},
+		{
+			name: "ResponseError", leg: response, pattern: newRegexPattern("secret", deny),
+			upstream: func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Encoding", "br")
+				w.Write([]byte("1"))
+			},
+			statusCode: 403, results: []string{"RESPONSE/ERROR_DENIED"},
+		},
+		{
+			name: "UpstreamError", leg: response, pattern: newRegexPattern("secret", deny),
+			upstream: func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(http.StatusBadGateway)
+			},
+			statusCode: 502,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := metricstest.New(t)
+
+			plugin := newGuardrailPlugin("guard", &corev1.Service_Spec_Config_MCP_Plugin_Guardrail{
+				Leg:      tc.leg,
+				Patterns: []*corev1.Service_Spec_Config_LLM_Plugin_Guardrail_Pattern{tc.pattern},
+			})
+			if tc.condition != "" {
+				plugin.Condition = &corev1.Condition{Type: &corev1.Condition_Match{Match: tc.condition}}
+			}
+
+			args := tc.args
+			if args == "" {
+				args = `{"q":"text"}`
+			}
+
+			res := serveGuardrail(t, &guardrailOpts{
+				body:     newToolCallBody(args),
+				plugins:  []*corev1.Service_Spec_Config_MCP_Plugin{plugin},
+				upstream: tc.upstream,
+				metrics: metricutils.NewServiceMetrics(&corev1.Service{
+					Metadata: &metav1.Metadata{Name: "mcp.default"},
+					Spec:     &corev1.Service_Spec{Mode: corev1.Service_Spec_MCP},
+					Status: &corev1.Service_Status{
+						NamespaceRef: &metav1.ObjectReference{Name: "default"},
+					},
+				}),
+			})
+			assert.Equal(t, tc.statusCode, res.code)
+
+			var results []string
+			for _, point := range reader.ListPoints(metrics.PluginResults.Definition,
+				metrics.AttrPluginType.String("GUARDRAIL")) {
+				leg, _ := point.Attributes.Value(metrics.AttrPluginLeg)
+				result, _ := point.Attributes.Value(metrics.AttrPluginResult)
+				assert.Equal(t, 1.0, point.Value)
+				results = append(results, leg.AsString()+"/"+result.AsString())
+			}
+			assert.ElementsMatch(t, tc.results, results)
+		})
 	}
 }

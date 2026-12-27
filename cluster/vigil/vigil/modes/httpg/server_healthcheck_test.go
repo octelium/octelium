@@ -104,12 +104,10 @@ func newTstHealthCheck() *corev1.Service_Spec_Config_HTTP_HealthCheck {
 }
 
 func (e *tstLLMEnv) newHealthChecker(t *testing.T, ctx context.Context) *upstreamhealth.Checker {
-	ret, err := upstreamhealth.New(ctx, &upstreamhealth.Opts{
-		Service:   e.svcV,
+	ret := upstreamhealth.New(ctx, &upstreamhealth.Opts{
 		SecretMan: e.srv.secretMan,
 		Domain:    "example.com",
 	})
-	require.Nil(t, err)
 	t.Cleanup(ret.Close)
 
 	e.srv.lbManager.SetEndpointFilter(ret)

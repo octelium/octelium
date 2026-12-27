@@ -24,8 +24,10 @@ import (
 
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/cluster/common/celengine"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares/commonguardrail"
+	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares/commonplugin"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/pkg/errors"
 	"go.uber.org/zap"
@@ -102,7 +104,7 @@ func (m *guardrail) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		if err != nil {
 			zap.L().Warn("Could not build the MCP Guardrail patterns",
 				zap.String("plugin", plugin.GetName()), zap.Error(err))
-			m.writeDenied(w, reqCtx, cfg)
+			m.writeDenied(w, reqCtx, plugin, metrics.PluginResultErrorDenied)
 			return
 		}
 
@@ -140,6 +142,7 @@ func (m *guardrail) applyRequest(ctx context.Context, w http.ResponseWriter,
 	req *http.Request, reqCtx *middlewares.RequestContext, active *activeGuardrail) bool {
 
 	if reqCtx.MCP == nil || !reqCtx.MCP.IsJSONRPC {
+		commonplugin.AddResult(reqCtx, active.plugin, metrics.PluginLegRequest, metrics.PluginResultPassed)
 		return true
 	}
 
@@ -150,6 +153,7 @@ func (m *guardrail) applyRequest(ctx context.Context, w http.ResponseWriter,
 
 	parts := d.requestParts(active.cfg.GetScopes())
 	if len(parts) == 0 {
+		commonplugin.AddResult(reqCtx, active.plugin, metrics.PluginLegRequest, metrics.PluginResultPassed)
 		return true
 	}
 
@@ -165,7 +169,7 @@ func (m *guardrail) applyRequest(ctx context.Context, w http.ResponseWriter,
 		}
 
 		if commonguardrail.DeniedFinding(findings) != nil {
-			m.writeDenied(w, reqCtx, active.cfg)
+			m.writeDenied(w, reqCtx, active.plugin, metrics.PluginResultDenied)
 			return false
 		}
 
@@ -190,6 +194,7 @@ func (m *guardrail) applyRequest(ctx context.Context, w http.ResponseWriter,
 	}
 
 	if !isChanged {
+		commonplugin.AddResult(reqCtx, active.plugin, metrics.PluginLegRequest, metrics.PluginResultPassed)
 		return true
 	}
 
@@ -197,6 +202,7 @@ func (m *guardrail) applyRequest(ctx context.Context, w http.ResponseWriter,
 		return m.onError(w, reqCtx, active, err)
 	}
 
+	commonplugin.AddResult(reqCtx, active.plugin, metrics.PluginLegRequest, metrics.PluginResultModified)
 	return true
 }
 
@@ -267,17 +273,19 @@ func (m *guardrail) onError(w http.ResponseWriter, reqCtx *middlewares.RequestCo
 	zap.L().Warn("The MCP Guardrail could not reach a verdict",
 		zap.String("plugin", active.name()), zap.Error(err))
 
-	m.writeDenied(w, reqCtx, active.cfg)
+	m.writeDenied(w, reqCtx, active.plugin, metrics.PluginResultErrorDenied)
 	return false
 }
 
 func (m *guardrail) writeDenied(w http.ResponseWriter,
 	reqCtx *middlewares.RequestContext,
-	cfg *corev1.Service_Spec_Config_MCP_Plugin_Guardrail) {
+	plugin *corev1.Service_Spec_Config_MCP_Plugin, result string) {
+	commonplugin.AddResult(reqCtx, plugin, metrics.PluginLegRequest, result)
+
 	WriteError(w, &WriteErrorOpts{
 		HTTPStatus: http.StatusForbidden,
 		Code:       ErrCodeGuardrail,
-		Message:    guardrailDenyMessage(cfg),
+		Message:    guardrailDenyMessage(plugin.GetGuardrail()),
 		RequestID:  reqCtx.MCP.GetRequestIDRaw(),
 	})
 }

@@ -27,6 +27,7 @@ import (
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/cluster/common/celengine"
 	"github.com/octelium/octelium/cluster/common/jsonschemautils"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares/commonplugin"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
@@ -82,14 +83,18 @@ func (m *middleware) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 
 			schema := m.getSchema(jsonSchemaC.GetInline())
 			if schema == nil {
+				commonplugin.AddResult(reqCtx, plugin, metrics.PluginLegRequest, metrics.PluginResultErrorDenied)
 				rw.WriteHeader(http.StatusInternalServerError)
 				return
 			}
 
 			res := schema.Validate(getValidationBody(reqCtx))
 			if res == nil || res.IsValid() {
+				commonplugin.AddResult(reqCtx, plugin, metrics.PluginLegRequest, metrics.PluginResultPassed)
 				continue
 			}
+
+			commonplugin.AddResult(reqCtx, plugin, metrics.PluginLegRequest, metrics.PluginResultDenied)
 
 			body := jsonSchemaC.Body
 

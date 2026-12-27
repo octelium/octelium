@@ -160,6 +160,7 @@ func (m *middleware) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		select {
 		case <-timer.C():
 		case <-ctx.Done():
+			reqCtx.SetUpstreamError(middlewares.UpstreamOutcomeError, ctx.Err())
 			return
 		}
 	}

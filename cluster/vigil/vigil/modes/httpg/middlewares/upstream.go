@@ -60,6 +60,8 @@ type UpstreamOutcome struct {
 	StatusCode int
 	IsSent     bool
 	IsFailover bool
+	Err        error
+	EndedAt    time.Time
 }
 
 type UpstreamAttempt struct {
@@ -124,7 +126,20 @@ func (r *RequestContext) ResetUpstreamOutcome() {
 	r.UpstreamOutcome = UpstreamOutcome{}
 }
 
+func (r *RequestContext) SetUpstreamStarted() {
+	r.ResetUpstreamOutcome()
+	if r.UpstreamStartedAt.IsZero() {
+		r.UpstreamStartedAt = time.Now()
+	}
+}
+
+func (r *RequestContext) SetUpstreamError(kind UpstreamOutcomeKind, err error) {
+	r.SetUpstreamOutcome(kind, 0)
+	r.UpstreamOutcome.Err = err
+}
+
 func (r *RequestContext) SetUpstreamOutcome(kind UpstreamOutcomeKind, statusCode int) bool {
+	r.UpstreamOutcome.EndedAt = time.Now()
 	r.UpstreamOutcome.Kind = kind
 	r.UpstreamOutcome.StatusCode = statusCode
 	r.UpstreamOutcome.IsFailover = r.UpstreamAttempt.ShouldFailover(&r.UpstreamOutcome)

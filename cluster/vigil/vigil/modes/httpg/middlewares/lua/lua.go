@@ -34,6 +34,7 @@ import (
 
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/cluster/common/celengine"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares/commonplugin"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
@@ -115,21 +116,21 @@ func (m *middleware) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 
 			fnProto, err := m.getLuaFnProto(plugin.GetLua())
 			if err != nil {
-				if m.isRejected(rw, plugin.GetName(), "compile", err) {
+				if m.isRejected(rw, reqCtx, plugin, "compile", err) {
 					return
 				}
 				continue
 			}
 
 			luaCtx, err := newCtx(&newCtxOpts{
-				req:        req,
-				rw:         crw,
-				fnProto:    fnProto,
-				reqCtxMap:  reqCtx.GetReqCtxMap(),
-				pluginName: plugin.GetName(),
+				req:       req,
+				rw:        crw,
+				fnProto:   fnProto,
+				reqCtxMap: reqCtx.GetReqCtxMap(),
+				plugin:    plugin,
 			})
 			if err != nil {
-				if m.isRejected(rw, plugin.GetName(), "load", err) {
+				if m.isRejected(rw, reqCtx, plugin, "load", err) {
 					return
 				}
 				continue
@@ -143,41 +144,53 @@ func (m *middleware) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	var responsePlugin ucorev1.HTTPPlugin
 	crw.buffering = false
 	for _, luaCtx := range luaContexts {
 		if luaCtx.hasOnResponse {
 			crw.buffering = true
+			responsePlugin = luaCtx.plugin
 			break
 		}
 	}
 
 	for _, luaCtx := range luaContexts {
 		if err := luaCtx.callOnRequest(); err != nil {
-			if m.isRejected(rw, luaCtx.pluginName, "onRequest", err) {
+			if m.isRejected(rw, reqCtx, luaCtx.plugin, "onRequest", err) {
 				return
 			}
 			continue
 		}
 
 		if luaCtx.isExit {
+			commonplugin.AddResponseResult(reqCtx, luaCtx.plugin, metrics.PluginLegRequest, crw.statusCode)
 			crw.buffering = true
 			crw.finish(isHead)
 			return
+		}
+
+		if luaCtx.hasOnRequest {
+			luaCtx.addResult(reqCtx, metrics.PluginLegRequest)
 		}
 	}
 
 	m.next.ServeHTTP(crw, req)
 
 	if crw.overflowed {
-		if m.isRejected(rw, "", "responseBuffer", errResponseTooLarge) {
+		if m.isRejected(rw, reqCtx, responsePlugin, "responseBuffer", errResponseTooLarge) {
 			return
 		}
 	} else {
 		for _, luaCtx := range luaContexts {
 			if err := luaCtx.callOnResponse(); err != nil {
-				if m.isRejected(rw, luaCtx.pluginName, "onResponse", err) {
+				if m.isRejected(rw, reqCtx, luaCtx.plugin, "onResponse", err) {
 					return
 				}
+				continue
+			}
+
+			if luaCtx.hasOnResponse {
+				luaCtx.addResult(reqCtx, metrics.PluginLegResponse)
 			}
 		}
 	}
@@ -185,18 +198,36 @@ func (m *middleware) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	crw.finish(isHead)
 }
 
-func (m *middleware) isRejected(rw http.ResponseWriter, pluginName, stage string, err error) bool {
+func (c *luaCtx) addResult(reqCtx *middlewares.RequestContext, leg string) {
+	result := metrics.PluginResultPassed
+	if c.isModified {
+		result = metrics.PluginResultModified
+	}
+
+	commonplugin.AddResult(reqCtx, c.plugin, leg, result)
+}
+
+func (m *middleware) isRejected(rw http.ResponseWriter, reqCtx *middlewares.RequestContext,
+	plugin ucorev1.HTTPPlugin, stage string, err error) bool {
 	fields := []zap.Field{
-		zap.String("plugin", pluginName),
+		zap.String("plugin", plugin.GetName()),
 		zap.String("stage", stage),
 		zap.Error(err),
 	}
 
+	leg := metrics.PluginLegRequest
+	switch stage {
+	case "onResponse", "responseBuffer":
+		leg = metrics.PluginLegResponse
+	}
+
 	if m.failOpen {
+		commonplugin.AddResult(reqCtx, plugin, leg, metrics.PluginResultErrorAllowed)
 		zap.L().Warn("Lua plugin failed. Continuing since the plugin fails open", fields...)
 		return false
 	}
 
+	commonplugin.AddResult(reqCtx, plugin, leg, metrics.PluginResultErrorDenied)
 	zap.L().Warn("Lua plugin failed. Rejecting the request", fields...)
 
 	rw.Header().Set("Server", "octelium")

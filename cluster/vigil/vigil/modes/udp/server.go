@@ -27,6 +27,7 @@ import (
 	"github.com/octelium/octelium/apis/cluster/coctovigilv1"
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/otelutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/controllers"
@@ -40,8 +41,6 @@ import (
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	"github.com/pkg/errors"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/metric"
 	"go.uber.org/zap"
 )
 
@@ -86,11 +85,7 @@ type Server struct {
 	}
 	svcRef *metav1.ObjectReference
 
-	metricsStore *metricsStore
-}
-
-type metricsStore struct {
-	*metricutils.CommonMetrics
+	metricsStore *metricutils.ServiceMetrics
 }
 
 func New(ctx context.Context, opts *modes.Opts) (*Server, error) {
@@ -102,13 +97,7 @@ func New(ctx context.Context, opts *modes.Opts) (*Server, error) {
 		svcCtl:       &controllers.ServiceController{},
 		sessionCtl:   &controllers.SessionController{},
 		secretMan:    opts.SecretMan,
-		metricsStore: &metricsStore{},
-	}
-
-	var err error
-	ret.metricsStore.CommonMetrics, err = metricutils.NewCommonMetrics(ctx, opts.VCache.GetService())
-	if err != nil {
-		return nil, err
+		metricsStore: metricutils.NewServiceMetrics(opts.VCache.GetService()),
 	}
 
 	ret.dctxMap.dctxMap = make(map[netip.AddrPort]*dctx)
@@ -171,10 +160,6 @@ func (s *Server) closeDctx(dctx *dctx) {
 	}
 	otelutils.EmitAccessLog(logE)
 
-	s.metricsStore.AddBytesTransferred(dctx.bytesToClient.Load(), dctx.bytesFromClient.Load())
-	s.metricsStore.AddPacketsTransferred(
-		dctx.packetsToClient.Load(), dctx.packetsFromClient.Load())
-
 	s.removeDctx(dctx)
 }
 
@@ -206,12 +191,9 @@ func (s *Server) getDctx(addr netip.AddrPort) *dctx {
 func (s *Server) replyLoop(dctx *dctx) {
 	defer modes.Recover()
 
-	s.metricsStore.AtRequestStart()
 	s.metricsStore.AtSessionStart()
 	defer s.closeDctx(dctx)
-	defer s.metricsStore.AtRequestEnd(dctx.createdAt, metric.WithAttributes(attribute.String("state", "ALLOWED")))
-	defer s.metricsStore.AtSessionEnd(dctx.createdAt,
-		metric.WithAttributes(attribute.String("state", "ALLOWED")))
+	defer s.metricsStore.AtSessionEnd(dctx.createdAt)
 
 	readBuf := make([]byte, udpReadBufferSize)
 	for {
@@ -226,6 +208,7 @@ func (s *Server) replyLoop(dctx *dctx) {
 		}
 		dctx.bytesToClient.Add(int64(written))
 		dctx.packetsToClient.Add(1)
+		s.metricsStore.AddSentPacket(written)
 	}
 }
 
@@ -292,6 +275,7 @@ func (s *Server) handlePacket(ctx context.Context, buf []byte, addr netip.AddrPo
 	}
 	dctx.bytesFromClient.Add(int64(written))
 	dctx.packetsFromClient.Add(1)
+	s.metricsStore.AddReceivedPacket(written)
 
 	return nil
 }
@@ -326,19 +310,17 @@ func (s *Server) doAuthorize(ctx context.Context, dctx *dctx) bool {
 	dctx.refreshedAt = startTime
 	dctx.mu.Unlock()
 
+	if !isEstablished || (err == nil && !authResp.IsAuthorized) {
+		s.metricsStore.AddDecision(metrics.AccessStageConnection, authResp, err)
+	}
+
 	if err != nil {
 		zap.L().Warn("Could not authorize downstream", zap.Error(err))
-		if !isEstablished {
-			s.metricsStore.AtRequestStart()
-			s.metricsStore.AtRequestEnd(startTime, metric.WithAttributes(attribute.String("state", "DENIED")))
-		}
 		s.stopAuthorizing(dctx)
 		return false
 	}
 
 	if !authResp.IsAuthenticated {
-		s.metricsStore.AtRequestStart()
-		s.metricsStore.AtRequestEnd(startTime, metric.WithAttributes(attribute.String("state", "DENIED")))
 		s.removeDctx(dctx)
 		return false
 	}
@@ -359,11 +341,6 @@ func (s *Server) doAuthorize(ctx context.Context, dctx *dctx) bool {
 		}
 		otelutils.EmitAccessLog(logE)
 
-		s.metricsStore.AtRequestStart()
-		s.metricsStore.AtRequestEnd(startTime, metric.WithAttributeSet(attribute.NewSet(
-			attribute.String("state", "DENIED"),
-			attribute.String("reason", authResp.AuthorizationDecisionReason.GetType().String()),
-		)))
 		s.removeDctx(dctx)
 		return false
 	}
@@ -393,6 +370,7 @@ func (s *Server) establish(ctx context.Context, dctx *dctx, svc *corev1.Service,
 	createdAt := time.Now()
 
 	connUpstream, err := s.getUpstreamConn(ctx, authResp)
+	s.metricsStore.AddUpstreamResult(createdAt, err)
 
 	dctx.mu.Lock()
 	isClosed := dctx.isClosed || ctx.Err() != nil
@@ -482,6 +460,7 @@ func (s *Server) flushPending(dctx *dctx) {
 			}
 			dctx.bytesFromClient.Add(int64(written))
 			dctx.packetsFromClient.Add(1)
+			s.metricsStore.AddReceivedPacket(written)
 		}
 	}
 }
@@ -508,9 +487,13 @@ func (s *Server) Close() error {
 	}
 	zap.L().Debug("Starting closing UDP server")
 	s.isClosed = true
-	s.cancelFn()
+	if s.cancelFn != nil {
+		s.cancelFn()
+	}
 
-	s.lis.Close()
+	if s.lis != nil {
+		s.lis.Close()
+	}
 
 	s.dctxMap.mu.Lock()
 	oldMap := s.dctxMap.dctxMap

@@ -34,6 +34,8 @@ import (
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/admin"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/user"
+	"github.com/octelium/octelium/cluster/common/metrics"
+	"github.com/octelium/octelium/cluster/common/metrics/metricstest"
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/octelium/octelium/cluster/common/tests/tstuser"
 	"github.com/octelium/octelium/cluster/vigil/vigil/loadbalancer"
@@ -47,7 +49,6 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
-	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
 
 const udpBufSize = 1500
@@ -224,41 +225,6 @@ func TestPacketServiceUnavailable(t *testing.T) {
 	assert.Nil(t, srv.handlePacket(t.Context(), []byte("disabled"), netip.AddrPort{}))
 }
 
-func findSumDataPointByState(t *testing.T, rm *metricdata.ResourceMetrics, name, state string) (metricdata.DataPoint[int64], bool) {
-	for _, sm := range rm.ScopeMetrics {
-		for _, m := range sm.Metrics {
-			if m.Name != name {
-				continue
-			}
-			sum, ok := m.Data.(metricdata.Sum[int64])
-			assert.True(t, ok, name)
-			for _, dp := range sum.DataPoints {
-				stateVal, ok := dp.Attributes.Value("state")
-				if ok && stateVal.AsString() == state {
-					return dp, true
-				}
-			}
-		}
-	}
-	return metricdata.DataPoint[int64]{}, false
-}
-
-func findSumDataPoint(t *testing.T, rm *metricdata.ResourceMetrics, name string) metricdata.DataPoint[int64] {
-	for _, sm := range rm.ScopeMetrics {
-		for _, m := range sm.Metrics {
-			if m.Name != name {
-				continue
-			}
-			sum, ok := m.Data.(metricdata.Sum[int64])
-			assert.True(t, ok, name)
-			assert.Len(t, sum.DataPoints, 1)
-			return sum.DataPoints[0]
-		}
-	}
-	t.Fatalf("metric %s not found", name)
-	return metricdata.DataPoint[int64]{}
-}
-
 type tstSrv struct {
 	lis  *net.UDPConn
 	port int
@@ -404,7 +370,7 @@ func TestServer(t *testing.T) {
 
 	udpConnTrackTimeout = 200 * time.Millisecond
 
-	metricsReader := setTestMeterProvider(t)
+	metricsReader := metricstest.New(t)
 
 	srv, err := New(ctx, &modes.Opts{
 		OcteliumC:  fakeC.OcteliumC,
@@ -444,12 +410,7 @@ func TestServer(t *testing.T) {
 	}
 
 	{
-		var rm metricdata.ResourceMetrics
-		assert.Nil(t, metricsReader.Collect(ctx, &rm))
-
-		dp, found := findSumDataPointByState(t, &rm, "req.total", "DENIED")
-		assert.True(t, found)
-		assert.True(t, dp.Value > 0)
+		assert.Equal(t, 1.0, metricsReader.GetValue(metrics.AccessDecisions.Definition, metrics.AttrDecision.String(metrics.DecisionUnauthenticated)))
 	}
 
 	usr, err := tstuser.NewUser(fakeC.OcteliumC, adminSrv, usrSrv, nil)
@@ -499,18 +460,12 @@ func TestServer(t *testing.T) {
 	time.Sleep(2 * time.Second)
 
 	{
-		var rm metricdata.ResourceMetrics
-		assert.Nil(t, metricsReader.Collect(ctx, &rm))
-
-		dp, found := findSumDataPointByState(t, &rm, "req.total", "ALLOWED")
-		assert.True(t, found)
-		assert.Equal(t, int64(1), dp.Value)
-
-		sentDP := findSumDataPoint(t, &rm, "req.bytes_sent")
-		assert.Equal(t, int64(5*32), sentDP.Value)
-
-		receivedDP := findSumDataPoint(t, &rm, "req.bytes_received")
-		assert.Equal(t, int64(5*32), receivedDP.Value)
+		assert.Equal(t, 1.0, metricsReader.GetValue(metrics.AccessDecisions.Definition, metrics.AttrDecision.String(metrics.DecisionAllowed)))
+		assert.Equal(t, 1.0, metricsReader.GetValue(metrics.UpstreamRequests.Definition, metrics.AttrOutcome.String(metrics.OutcomeSuccess)))
+		assert.Equal(t, 0.0, metricsReader.GetValue(metrics.AccessSessionActive.Definition))
+		assert.Equal(t, 1, metricsReader.GetCount(metrics.AccessSessionDuration.Definition))
+		assert.Equal(t, 5*32.0, metricsReader.GetValue(metrics.AccessIO.Definition, metrics.AttrNetworkIODirection.String(metrics.NetworkIODirectionTransmit)))
+		assert.Equal(t, 5*32.0, metricsReader.GetValue(metrics.AccessIO.Definition, metrics.AttrNetworkIODirection.String(metrics.NetworkIODirectionReceive)))
 	}
 
 	err = srv.Close()
@@ -838,7 +793,7 @@ func exchangeUDPTestDatagram(t *testing.T, client, upstream *net.UDPConn, reques
 func TestUDPEmptyDatagramSequences(t *testing.T) {
 	for _, network := range []string{"udp4", "udp6"} {
 		t.Run(network, func(t *testing.T) {
-			reader := setTestMeterProvider(t)
+			reader := metricstest.New(t)
 			ip := net.IPv4(127, 0, 0, 1)
 			if network == "udp6" {
 				ip = net.IPv6loopback
@@ -898,50 +853,14 @@ func TestUDPEmptyDatagramSequences(t *testing.T) {
 				assert.True(t, netErr.Timeout())
 			}
 			require.Nil(t, srv.Close())
-			var rm metricdata.ResourceMetrics
+			assert.Equal(t, float64(len(messages)), reader.GetValue(metrics.AccessPackets.Definition, metrics.AttrNetworkIODirection.String(metrics.NetworkIODirectionTransmit)))
+			assert.Equal(t, float64(len(messages)), reader.GetValue(metrics.AccessPackets.Definition, metrics.AttrNetworkIODirection.String(metrics.NetworkIODirectionReceive)))
+			assert.Equal(t, float64(sent), reader.GetValue(metrics.AccessIO.Definition, metrics.AttrNetworkIODirection.String(metrics.NetworkIODirectionTransmit)))
+			assert.Equal(t, float64(received), reader.GetValue(metrics.AccessIO.Definition, metrics.AttrNetworkIODirection.String(metrics.NetworkIODirectionReceive)))
 			require.Eventually(t, func() bool {
-				if reader.Collect(t.Context(), &rm) != nil {
-					return false
-				}
-				var packetsSent, packetsReceived int64
-				for _, scope := range rm.ScopeMetrics {
-					for _, m := range scope.Metrics {
-						sum, ok := m.Data.(metricdata.Sum[int64])
-						if !ok {
-							continue
-						}
-						for _, point := range sum.DataPoints {
-							switch m.Name {
-							case "req.packets_sent":
-								packetsSent += point.Value
-							case "req.packets_received":
-								packetsReceived += point.Value
-							}
-						}
-					}
-				}
-				return packetsSent == int64(len(messages)) && packetsReceived == int64(len(messages))
+				return reader.GetCount(metrics.AccessSessionDuration.Definition) == 1
 			}, time.Second, time.Millisecond)
-			assert.Equal(t, sent, findSumDataPoint(t, &rm, "req.bytes_sent").Value)
-			assert.Equal(t, received, findSumDataPoint(t, &rm, "req.bytes_received").Value)
-			activeMetrics := 0
-			for _, scope := range rm.ScopeMetrics {
-				for _, m := range scope.Metrics {
-					if m.Name != "req.active" && m.Name != "session.active" {
-						continue
-					}
-					sum, ok := m.Data.(metricdata.Sum[int64])
-					require.True(t, ok)
-					for _, point := range sum.DataPoints {
-						service, ok := point.Attributes.Value("octelium.vigil.svc.name")
-						if ok && service.AsString() == srv.vCache.GetService().Metadata.Name {
-							activeMetrics++
-							assert.Zero(t, point.Value, m.Name)
-						}
-					}
-				}
-			}
-			assert.Equal(t, 2, activeMetrics)
+			assert.Equal(t, 0.0, reader.GetValue(metrics.AccessSessionActive.Definition))
 		})
 	}
 }

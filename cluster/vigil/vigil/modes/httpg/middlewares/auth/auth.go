@@ -24,6 +24,7 @@ import (
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/admin"
 	"github.com/octelium/octelium/cluster/common/celengine"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/rscutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares"
@@ -94,6 +95,7 @@ func (m *middleware) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 
 			reqCtx.AuthResponse.IsAuthorized = true
 			reqCtx.IsAuthorized = true
+			reqCtx.Metrics.AddDecision(metrics.AccessStageRequest, reqCtx.AuthResponse, nil)
 			if err := m.setServiceConfig(ctx, reqCtx); err != nil {
 				zap.L().Warn("Could not setServiceConfig", zap.Error(err))
 				w.WriteHeader(http.StatusInternalServerError)
@@ -113,6 +115,8 @@ func (m *middleware) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 
+		reqCtx.Metrics.AddDecision(metrics.AccessStageRequest, nil, err)
+
 		if grpcerr.IsDeadlineExceeded(err) || grpcerr.IsUnavailable(err) {
 			zap.L().Warn("Could not reach Octovigil to do AuthenticateAndAuthorize", zap.Error(err))
 			w.WriteHeader(http.StatusServiceUnavailable)
@@ -123,6 +127,8 @@ func (m *middleware) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		w.WriteHeader(http.StatusInternalServerError)
 		return
 	}
+
+	reqCtx.Metrics.AddDecision(metrics.AccessStageRequest, auth, nil)
 
 	reqCtx.IsAuthenticated = auth.IsAuthenticated
 	reqCtx.IsAuthorized = auth.IsAuthorized

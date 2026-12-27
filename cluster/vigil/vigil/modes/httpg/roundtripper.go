@@ -28,7 +28,9 @@ import (
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/cluster/common/celengine"
 	"github.com/octelium/octelium/cluster/common/identityassertion"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/vigil/vigil/loadbalancer"
+	"github.com/octelium/octelium/cluster/vigil/vigil/metricutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/httputils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares"
 	"github.com/octelium/octelium/cluster/vigil/vigil/mtls"
@@ -39,8 +41,12 @@ import (
 	"golang.org/x/net/http2"
 )
 
-var errUpstreamCredentials = errors.New("Could not set the upstream credentials")
-var errUpstreamTimeout = errors.New("Upstream response header timeout")
+const statusClientClosedRequest = 499
+
+var errUpstreamCredentials = metricutils.NewUpstreamError(
+	errors.New("Could not set the upstream credentials"), metrics.UpstreamReasonCredential)
+var errUpstreamTimeout = metricutils.NewUpstreamError(
+	errors.New("Upstream response header timeout"), metrics.UpstreamReasonTimeout)
 var errUpstreamFailover = errors.New("Upstream response fails over")
 
 type upstreamLocalError struct {
@@ -109,7 +115,9 @@ func (r *roundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 
 	req, err = r.setIdentityAssertion(req, reqCtx)
 	if err != nil {
-		return nil, &upstreamLocalError{err: err}
+		return nil, &upstreamLocalError{
+			err: metricutils.NewUpstreamError(err, metrics.UpstreamReasonCredential),
+		}
 	}
 
 	if sigv4Cfg := ucorev1.ToServiceConfig(reqCtx.ServiceConfig).GetHTTPAuth().GetSigv4(); sigv4Cfg != nil {
@@ -162,7 +170,7 @@ func (r *roundTripper) getRoundTripper(req *http.Request) (http.RoundTripper, er
 	return r.transports.getOrCreate(key, func() (http.RoundTripper, func(), error) {
 		tlsCfg, err := mtls.GetClientTLSCfg(ctx, svc, svcCfg, r.secretMan, r.upstream)
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, metricutils.NewUpstreamError(err, metrics.UpstreamReasonCredential)
 		}
 
 		switch mode {

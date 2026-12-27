@@ -32,6 +32,7 @@ import (
 	"github.com/jackc/pgx/v5/pgproto3"
 	"github.com/octelium/octelium/apis/cluster/coctovigilv1"
 	"github.com/octelium/octelium/apis/main/corev1"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/otelutils"
 	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/loadbalancer"
@@ -54,27 +55,25 @@ import (
 // socket, so it sees raw wire bytes even when pgproto3.NewBackend ends up wrapped in TLS.
 type countingConn struct {
 	net.Conn
-	bytesRead    atomic.Int64
-	bytesWritten atomic.Int64
+	metrics *metricutils.ServiceMetrics
 }
 
-func newCountingConn(c net.Conn) *countingConn {
-	return &countingConn{Conn: c}
+func newCountingConn(c net.Conn, metrics *metricutils.ServiceMetrics) *countingConn {
+	return &countingConn{
+		Conn:    c,
+		metrics: metrics,
+	}
 }
 
 func (c *countingConn) Read(b []byte) (int, error) {
 	n, err := c.Conn.Read(b)
-	if n > 0 {
-		c.bytesRead.Add(int64(n))
-	}
+	c.metrics.AddReceivedBytes(int64(n))
 	return n, err
 }
 
 func (c *countingConn) Write(b []byte) (int, error) {
 	n, err := c.Conn.Write(b)
-	if n > 0 {
-		c.bytesWritten.Add(int64(n))
-	}
+	c.metrics.AddSentBytes(int64(n))
 	return n, err
 }
 
@@ -122,9 +121,7 @@ type dctx struct {
 	lastQueryRFQ uint64
 	rfqReceived  atomic.Uint64
 
-	downstreamConn *countingConn
-	commonMetrics  *metricutils.CommonMetrics
-	dbMetrics      *metricutils.DBMetrics
+	metrics *metricutils.ServiceMetrics
 }
 
 func newDctx(ctx context.Context, conn net.Conn,
@@ -133,9 +130,7 @@ func newDctx(ctx context.Context, conn net.Conn,
 	octovigilC *octovigilc.Client,
 	vCache *vcache.Cache,
 	cancelKeys *cancelKeyStore,
-	downstreamConn *countingConn,
-	commonMetrics *metricutils.CommonMetrics,
-	dbMetrics *metricutils.DBMetrics,
+	metrics *metricutils.ServiceMetrics,
 	authResp *coctovigilv1.AuthenticateAndAuthorizeResponse,
 	reasonInit *corev1.AccessLog_Entry_Common_Reason) *dctx {
 	return &dctx{
@@ -163,9 +158,7 @@ func newDctx(ctx context.Context, conn net.Conn,
 			utilrand.GetRandomStringLowercase(16)),
 		stmts: newStatements(),
 
-		downstreamConn: downstreamConn,
-		commonMetrics:  commonMetrics,
-		dbMetrics:      dbMetrics,
+		metrics: metrics,
 	}
 }
 
@@ -174,7 +167,6 @@ func (c *dctx) close() error {
 	if c.conn != nil {
 		c.conn.Close()
 	}
-	c.conn = nil
 	return nil
 }
 
@@ -287,11 +279,7 @@ func (c *dctx) setCancelKey() error {
 	return nil
 }
 
-func (c *dctx) connect(ctx context.Context, lbManager *loadbalancer.LBManager, svc *corev1.Service, secretMan *secretman.SecretManager) (retErr error) {
-
-	ctx, cancel := context.WithTimeout(ctx, upstreamConnectTimeout)
-	defer cancel()
-
+func (c *dctx) connectUpstream(ctx context.Context, lbManager *loadbalancer.LBManager, svc *corev1.Service) error {
 	zap.L().Debug("Starting connecting",
 		zap.String("id", c.id),
 		zap.Any("startupMsgParams", c.startupMessage.(*pgproto3.StartupMessage).Parameters))
@@ -312,7 +300,7 @@ func (c *dctx) connect(ctx context.Context, lbManager *loadbalancer.LBManager, s
 
 	passwordSecret, err := c.secretMan.GetByName(ctx, cfg.Auth.GetPassword().GetFromSecret())
 	if err != nil {
-		return err
+		return metricutils.NewUpstreamError(err, metrics.UpstreamReasonCredential)
 	}
 
 	c.dbUser = c.getEffectiveUser()
@@ -324,11 +312,15 @@ func (c *dctx) connect(ctx context.Context, lbManager *loadbalancer.LBManager, s
 	}
 
 	if err := c.setUpstreamTLSConfig(ctx, svc, pgCfg, upstream); err != nil {
-		return err
+		return metricutils.NewUpstreamError(err, metrics.UpstreamReasonCredential)
 	}
 
 	c.upstreamConn, err = pgconn.ConnectConfig(ctx, pgCfg)
 	if err != nil {
+		var pgErr *pgconn.PgError
+		if errors.As(err, &pgErr) && (pgErr.Code == "28P01" || pgErr.Code == "28000") {
+			return metricutils.NewUpstreamError(err, metrics.UpstreamReasonCredential)
+		}
 		return err
 	}
 
@@ -338,6 +330,22 @@ func (c *dctx) connect(ctx context.Context, lbManager *loadbalancer.LBManager, s
 		return err
 	}
 	c.upstreamConn = nil
+
+	return nil
+}
+
+func (c *dctx) connect(ctx context.Context, lbManager *loadbalancer.LBManager, svc *corev1.Service, secretMan *secretman.SecretManager) (retErr error) {
+
+	ctx, cancel := context.WithTimeout(ctx, upstreamConnectTimeout)
+	defer cancel()
+
+	startedAt := time.Now()
+	err := c.connectUpstream(ctx, lbManager, svc)
+	c.metrics.AddUpstreamResult(startedAt, err)
+	if err != nil {
+		return err
+	}
+
 	defer func() {
 		if retErr != nil {
 			c.upstreamHijackedConn.Conn.Close()
@@ -411,10 +419,6 @@ func (c *dctx) startDownstreamLoop(ctx context.Context) {
 	zap.L().Debug("Starting downstreamLoop")
 	defer zap.L().Debug("downstreamLoop exited...")
 
-	defer func() {
-		c.commonMetrics.AddBytesTransferred(0, c.downstreamConn.bytesRead.Load())
-	}()
-
 	var pendingSync bool
 
 	for {
@@ -444,25 +448,18 @@ func (c *dctx) startDownstreamLoop(ctx context.Context) {
 				if pendingSync {
 					continue
 				}
-				authzStartedAt := time.Now()
 				proceed, reason, err := c.authorizeCommand(ctx, message)
 				if err != nil {
-					c.dbMetrics.AddCommand(postgresCommandName(message),
-						"ERROR", metricutils.ValueUnset)
+					c.addCommand(postgresCommandName(message), metrics.DecisionError)
 					c.downstreamCh <- err
 					return
 				}
 
-				state := "ALLOWED"
-				if !proceed {
-					state = "DENIED"
+				if proceed {
+					c.addCommand(postgresCommandName(message), metrics.DecisionAllowed)
+				} else {
+					c.addCommand(postgresCommandName(message), metrics.DecisionDenied)
 				}
-
-				if c.isAuthorizingCommands() {
-					c.dbMetrics.RecordAuthz(authzStartedAt, state)
-				}
-				c.dbMetrics.AddCommand(postgresCommandName(message), state,
-					reason.GetType().String())
 
 				c.setMessageLog(message, proceed, reason)
 				if !proceed {
@@ -523,9 +520,7 @@ func (c *dctx) authorizeCommand(ctx context.Context, message pgproto3.FrontendMe
 	case *pgproto3.Bind:
 		query, ok := c.stmts.get(msg.PreparedStatement)
 		if !ok {
-			return false, &corev1.AccessLog_Entry_Common_Reason{
-				Type: corev1.AccessLog_Entry_Common_Reason_NO_POLICY_MATCH,
-			}, nil
+			return c.denyCommand()
 		}
 		request.GetPostgres().Type = &corev1.RequestContext_Request_Postgres_Parse_{
 			Parse: &corev1.RequestContext_Request_Postgres_Parse{
@@ -536,9 +531,7 @@ func (c *dctx) authorizeCommand(ctx context.Context, message pgproto3.FrontendMe
 	case *pgproto3.FunctionCall:
 		zap.L().Debug("Received a fast-path function call",
 			zap.Uint32("oid", msg.Function))
-		return false, &corev1.AccessLog_Entry_Common_Reason{
-			Type: corev1.AccessLog_Entry_Common_Reason_NO_POLICY_MATCH,
-		}, nil
+		return c.denyCommand()
 	default:
 		return true, c.reasonInit, nil
 	}
@@ -547,11 +540,21 @@ func (c *dctx) authorizeCommand(ctx context.Context, message pgproto3.FrontendMe
 		SessionUID: c.sessUID,
 		Request:    request,
 	})
+	c.metrics.AddCommandDecision(resp.GetIsAuthorized(), resp.GetReason(), err)
 	if err != nil {
 		return false, nil, err
 	}
 
 	return resp.IsAuthorized, resp.Reason, nil
+}
+
+func (c *dctx) denyCommand() (bool, *corev1.AccessLog_Entry_Common_Reason, error) {
+	reason := &corev1.AccessLog_Entry_Common_Reason{
+		Type: corev1.AccessLog_Entry_Common_Reason_NO_POLICY_MATCH,
+	}
+	c.metrics.AddCommandDecision(false, reason, nil)
+
+	return false, reason, nil
 }
 
 func (c *dctx) startUpstreamLoop(ctx context.Context) {
@@ -561,10 +564,6 @@ func (c *dctx) startUpstreamLoop(ctx context.Context) {
 
 	defer zap.L().Debug("upstreamLoop exited...")
 	zap.L().Debug("Starting upstreamLoop")
-
-	defer func() {
-		c.commonMetrics.AddBytesTransferred(c.downstreamConn.bytesWritten.Load(), 0)
-	}()
 
 	for {
 		select {
@@ -687,6 +686,12 @@ func (c *dctx) isAuthorizingCommands() bool {
 	auth := c.svcConfig.GetPostgres().GetAuthorization()
 	return auth != nil &&
 		auth.Mode == corev1.Service_Spec_Config_Postgres_Authorization_ALL
+}
+
+func (c *dctx) addCommand(command, decision string) {
+	c.metrics.Add(metrics.DBCommands, 1,
+		metrics.AttrDBCommand.String(command),
+		metrics.AttrDecision.String(decision))
 }
 
 func postgresCommandName(msg pgproto3.FrontendMessage) string {

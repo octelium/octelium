@@ -25,6 +25,9 @@ import (
 	"time"
 
 	"github.com/octelium/octelium/apis/main/corev1"
+	"github.com/octelium/octelium/cluster/common/metrics"
+	"github.com/octelium/octelium/cluster/common/metrics/metricstest"
+	"github.com/octelium/octelium/cluster/vigil/vigil/metricutils"
 	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -202,6 +205,7 @@ func TestSessionExecAccessLog(t *testing.T) {
 
 func TestDirectTCPIPAccessLog(t *testing.T) {
 	records := newSSHLogRecorder(t)
+	metricsReader := metricstest.New(t)
 
 	c := newTstDctx(t, true)
 	c.svcConfig = &corev1.Service_Spec_Config{
@@ -291,4 +295,38 @@ func TestDirectTCPIPAccessLog(t *testing.T) {
 
 		assertNoSSHAccessLog(t, records, c.svc.Metadata.Uid)
 	})
+
+	assert.Equal(t, 1.0, metricsReader.GetValue(metrics.SSHChannels.Definition,
+		metrics.AttrSSHChannelType.String("direct-tcpip"),
+		metrics.AttrOutcome.String(metrics.OutcomeSuccess)))
+	assert.Equal(t, 3.0, metricsReader.GetValue(metrics.SSHChannels.Definition,
+		metrics.AttrSSHChannelType.String("direct-tcpip"),
+		metrics.AttrOutcome.String(metrics.OutcomeFailure)))
+	assert.Equal(t, 4.0, metricsReader.GetValue(metrics.AccessIO.Definition,
+		metrics.AttrNetworkIODirection.String(metrics.NetworkIODirectionReceive)))
+}
+
+func TestRejectedChannels(t *testing.T) {
+	metricsReader := metricstest.New(t)
+
+	c := newTstDctx(t, true)
+	downstreamChans, downstreamClient := newTstConnPair(t)
+
+	go func() {
+		for nch := range downstreamChans {
+			c.handleNewChannel(context.Background(), nch)
+		}
+	}()
+
+	for _, typ := range []string{"x11", "tun@openssh.com", "direct-tcpip"} {
+		_, _, err := downstreamClient.OpenChannel(typ, nil)
+		assert.NotNil(t, err)
+	}
+
+	assert.Equal(t, 2.0, metricsReader.GetValue(metrics.SSHChannels.Definition,
+		metrics.AttrSSHChannelType.String(metricutils.ValueOther),
+		metrics.AttrOutcome.String(metrics.OutcomeRejected)))
+	assert.Equal(t, 1.0, metricsReader.GetValue(metrics.SSHChannels.Definition,
+		metrics.AttrSSHChannelType.String("direct-tcpip"),
+		metrics.AttrOutcome.String(metrics.OutcomeRejected)))
 }

@@ -25,9 +25,11 @@ import (
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/rsc/rratelimitv1"
 	"github.com/octelium/octelium/cluster/common/celengine"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares"
+	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares/commonplugin"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/octelium/octelium/pkg/grpcerr"
 	"github.com/octelium/octelium/pkg/utils/utilrand"
@@ -59,6 +61,7 @@ func NewTokenRateLimit(ctx context.Context, next http.Handler,
 }
 
 type reservation struct {
+	plugin *corev1.Service_Spec_Config_LLM_Plugin
 	cfg    *corev1.Service_Spec_Config_LLM_Plugin_TokenRateLimit
 	key    []byte
 	id     []byte
@@ -107,6 +110,7 @@ func (m *tokenRateLimit) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		if err != nil {
 			zap.L().Warn("Could not evaluate the LLM token rate limit key",
 				zap.String("plugin", plugin.GetName()), zap.Error(err))
+			commonplugin.AddResult(reqCtx, plugin, metrics.PluginLegRequest, metrics.PluginResultErrorDenied)
 			m.release(ctx, reservations)
 			WriteError(w, &WriteErrorOpts{
 				Protocol:   reqCtx.LLM.GetProtocol(),
@@ -118,7 +122,7 @@ func (m *tokenRateLimit) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 
-		res, isAllowed := m.reserve(ctx, reqCtx, key, cfg)
+		res, isAllowed := m.reserve(ctx, reqCtx, plugin, key)
 		if !isAllowed {
 			m.release(ctx, reservations)
 			reqCtx.LLMTokenRateLimit = &middlewares.LLMTokenRateLimitInfo{
@@ -148,10 +152,12 @@ func (m *tokenRateLimit) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 }
 
 func (m *tokenRateLimit) reserve(ctx context.Context,
-	reqCtx *middlewares.RequestContext, key []byte,
-	cfg *corev1.Service_Spec_Config_LLM_Plugin_TokenRateLimit) (*reservation, bool) {
+	reqCtx *middlewares.RequestContext,
+	plugin *corev1.Service_Spec_Config_LLM_Plugin, key []byte) (*reservation, bool) {
 
+	cfg := plugin.GetTokenRateLimit()
 	ret := &reservation{
+		plugin: plugin,
 		cfg:    cfg,
 		key:    key,
 		id:     utilrand.GetRandomBytesMust(reservationIDBytes),
@@ -170,13 +176,18 @@ func (m *tokenRateLimit) reserve(ctx context.Context,
 		if grpcerr.IsInternal(err) {
 			zap.L().Warn("ReserveSlidingWindow error", zap.Error(err))
 		}
+		if ctx.Err() == nil {
+			commonplugin.AddResult(reqCtx, plugin, metrics.PluginLegRequest, metrics.PluginResultErrorAllowed)
+		}
 		return ret, true
 	}
 
 	if !resp.IsAllowed {
+		commonplugin.AddResult(reqCtx, plugin, metrics.PluginLegRequest, metrics.PluginResultDenied)
 		return nil, false
 	}
 
+	commonplugin.AddResult(reqCtx, plugin, metrics.PluginLegRequest, metrics.PluginResultPassed)
 	return ret, true
 }
 
@@ -189,7 +200,11 @@ func (m *tokenRateLimit) reconcile(ctx context.Context,
 			continue
 		}
 
-		m.setReservation(ctx, res, amount)
+		result := metrics.PluginResultPassed
+		if err := m.setReservation(ctx, res, amount); err != nil {
+			result = metrics.PluginResultErrorAllowed
+		}
+		commonplugin.AddResult(reqCtx, res.plugin, metrics.PluginLegResponse, result)
 	}
 }
 
@@ -200,22 +215,23 @@ func (m *tokenRateLimit) release(ctx context.Context, reservations []*reservatio
 }
 
 func (m *tokenRateLimit) setReservation(ctx context.Context,
-	res *reservation, amount int64) {
+	res *reservation, amount int64) error {
 
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), reconcileTimeout)
 	defer cancel()
 
-	if _, err := m.octeliumC.RateLimitC().ReconcileSlidingWindow(ctx,
+	_, err := m.octeliumC.RateLimitC().ReconcileSlidingWindow(ctx,
 		&rratelimitv1.ReconcileSlidingWindowRequest{
 			Key:    res.key,
 			Window: res.cfg.GetWindow(),
 			Id:     res.id,
 			Amount: amount,
-		}); err != nil {
-		if grpcerr.IsInternal(err) {
-			zap.L().Warn("ReconcileSlidingWindow error", zap.Error(err))
-		}
+		})
+	if err != nil && grpcerr.IsInternal(err) {
+		zap.L().Warn("ReconcileSlidingWindow error", zap.Error(err))
 	}
+
+	return err
 }
 
 func (m *tokenRateLimit) getKey(ctx context.Context, name string,

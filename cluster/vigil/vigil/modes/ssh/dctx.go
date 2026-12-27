@@ -20,6 +20,7 @@ import (
 	"crypto/ed25519"
 	"fmt"
 	"net"
+	"strings"
 	"sync"
 	"time"
 
@@ -27,6 +28,7 @@ import (
 
 	"github.com/octelium/octelium/apis/cluster/coctovigilv1"
 	"github.com/octelium/octelium/apis/main/corev1"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/sshutils"
 	"github.com/octelium/octelium/cluster/common/vutils"
@@ -78,14 +80,12 @@ type dctx struct {
 	authResp   *coctovigilv1.AuthenticateAndAuthorizeResponse
 	opts       *modes.Opts
 
-	commonMetrics *metricutils.CommonMetrics
-	sshMetrics    *metricutils.SSHMetrics
+	metrics *metricutils.ServiceMetrics
 }
 
 func newDctx(ctx context.Context, svc *corev1.Service, opts *modes.Opts, conn net.Conn, sshConn *ssh.ServerConn, i *corev1.RequestContext,
 	upstreamSession *corev1.Session,
-	commonMetrics *metricutils.CommonMetrics,
-	sshMetrics *metricutils.SSHMetrics,
+	metrics *metricutils.ServiceMetrics,
 	authResp *coctovigilv1.AuthenticateAndAuthorizeResponse, reasonInit *corev1.AccessLog_Entry_Common_Reason) *dctx {
 	ret := &dctx{
 		network:     logentry.GetNetwork(conn.RemoteAddr()),
@@ -102,8 +102,7 @@ func newDctx(ctx context.Context, svc *corev1.Service, opts *modes.Opts, conn ne
 		svcConfig:       vigilutils.GetServiceConfig(ctx, authResp),
 		reasonInit:      reasonInit,
 		opts:            opts,
-		commonMetrics:   commonMetrics,
-		sshMetrics:      sshMetrics,
+		metrics:         metrics,
 	}
 
 	svcCfg := ret.svcConfig
@@ -171,7 +170,7 @@ func (c *dctx) connect(ctx context.Context, octeliumC octeliumc.ClientInterface,
 	} else if ucorev1.ToService(svc).IsESSH() {
 		zap.L().Debug("Getting upstream for eSSH mode", zap.String("id", c.id))
 		if c.upstreamSession == nil || !ucorev1.ToSession(c.upstreamSession).IsClientConnectedESSH() {
-			return errors.Errorf("Upstream Session is not connected or not eSSH")
+			return errors.Wrap(loadbalancer.ErrSessionNotConnected, "Upstream Session is not connected or not eSSH")
 		}
 
 		addr := func() string {
@@ -186,7 +185,7 @@ func (c *dctx) connect(ctx context.Context, octeliumC octeliumc.ClientInterface,
 			return ""
 		}()
 		if addr == "" {
-			return errors.Errorf("Cannot find upstream Session IP addr")
+			return errors.Wrap(loadbalancer.ErrSessionNotConnected, "Cannot find upstream Session IP addr")
 		}
 
 		upstream = &loadbalancer.Upstream{
@@ -207,7 +206,7 @@ func (c *dctx) connect(ctx context.Context, octeliumC octeliumc.ClientInterface,
 
 	clientConfig, err := c.getClientConfig(ctx, octeliumC, svc, signer, secretMan, upstream)
 	if err != nil {
-		return err
+		return metricutils.NewUpstreamError(err, metrics.UpstreamReasonCredential)
 	}
 
 	zap.L().Debug("Dialing remote addr", zap.String("id", c.id), zap.String("addr", upstream.HostPort))
@@ -240,6 +239,9 @@ func (c *dctx) connect(ctx context.Context, octeliumC octeliumc.ClientInterface,
 	if err != nil {
 		conn.Close()
 		zap.L().Debug("Could not create new client conn", zap.String("id", c.id), zap.Error(err))
+		if strings.Contains(err.Error(), "ssh: unable to authenticate") {
+			return metricutils.NewUpstreamError(err, metrics.UpstreamReasonCredential)
+		}
 		return err
 	}
 
@@ -336,7 +338,7 @@ func (c *dctx) getClientConfig(ctx context.Context,
 							zap.String("name", spec.Auth.GetPassword().GetFromSecret()))
 						secret, err := secretMan.GetByName(ctx, spec.Auth.GetPassword().GetFromSecret())
 						if err != nil {
-							return "", err
+							return "", metricutils.NewUpstreamError(err, metrics.UpstreamReasonCredential)
 						}
 						zap.L().Debug("Found password from Secret",
 							zap.String("name", spec.Auth.GetPassword().GetFromSecret()))
@@ -353,14 +355,14 @@ func (c *dctx) getClientConfig(ctx context.Context,
 							zap.String("name", spec.Auth.GetPrivateKey().GetFromSecret()))
 						secret, err := secretMan.GetByName(ctx, spec.Auth.GetPrivateKey().GetFromSecret())
 						if err != nil {
-							return nil, err
+							return nil, metricutils.NewUpstreamError(err, metrics.UpstreamReasonCredential)
 						}
 						zap.L().Debug("Found private key from Secret",
 							zap.String("name", spec.Auth.GetPrivateKey().GetFromSecret()))
 
 						key, err := ssh.ParsePrivateKey(ucorev1.ToSecret(secret).GetValueBytes())
 						if err != nil {
-							return nil, err
+							return nil, metricutils.NewUpstreamError(err, metrics.UpstreamReasonCredential)
 						}
 						zap.L().Debug("Successfully parsed private key from Secret",
 							zap.String("name", spec.Auth.GetPrivateKey().GetFromSecret()))
@@ -466,7 +468,19 @@ func (c *dctx) handleNewChannel(ctx context.Context, nch ssh.NewChannel) {
 		go c.handleSessionRequests(ctx, nch)
 	default:
 		zap.L().Debug("Unsupported channel type", zap.String("type", nch.ChannelType()))
-		c.sshMetrics.AddChannel(metricutils.ValueOther, "DENIED")
+		c.addChannel(metricutils.ValueOther, metrics.OutcomeRejected)
 		nch.Reject(ssh.UnknownChannelType, fmt.Sprintf("Channel type: %s is unsupported", nch.ChannelType()))
 	}
+}
+
+func (c *dctx) addChannel(channelType, outcome string) {
+	c.metrics.Add(metrics.SSHChannels, 1,
+		metrics.AttrSSHChannelType.String(channelType),
+		metrics.AttrOutcome.String(outcome))
+}
+
+func (c *dctx) addChannelRequest(requestType, outcome string) {
+	c.metrics.Add(metrics.SSHChannelRequests, 1,
+		metrics.AttrSSHRequestType.String(requestType),
+		metrics.AttrOutcome.String(outcome))
 }

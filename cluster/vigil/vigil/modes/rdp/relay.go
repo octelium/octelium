@@ -27,6 +27,7 @@ import (
 	"unicode/utf16"
 
 	"github.com/coder/websocket"
+	"github.com/octelium/octelium/cluster/vigil/vigil/metricutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes"
 	"github.com/pkg/errors"
 	"go.uber.org/zap"
@@ -38,8 +39,9 @@ type copyResult struct {
 }
 
 type countingReader struct {
-	src io.Reader
-	n   atomic.Int64
+	src    io.Reader
+	n      atomic.Int64
+	onRead func(n int64)
 }
 
 type RelayOptions struct {
@@ -51,6 +53,7 @@ func (r *countingReader) Read(p []byte) (int, error) {
 	n, err := r.src.Read(p)
 	if n > 0 {
 		r.n.Add(int64(n))
+		r.onRead(int64(n))
 	}
 	return n, err
 }
@@ -342,11 +345,11 @@ func encodeClientInfoText(val string, maxLen int) ([]byte, error) {
 }
 
 func Relay(ctx context.Context, downstream net.Conn, upstream net.Conn,
-	options *RelayOptions) (uint64, uint64) {
+	options *RelayOptions, serviceMetrics *metricutils.ServiceMetrics) (uint64, uint64) {
 	resCh := make(chan copyResult, 2)
 
-	fromDownstream := &countingReader{src: downstream}
-	toDownstream := &countingReader{src: upstream}
+	fromDownstream := &countingReader{src: downstream, onRead: serviceMetrics.AddReceivedBytes}
+	toDownstream := &countingReader{src: upstream, onRead: serviceMetrics.AddSentBytes}
 
 	var downstreamSrc io.Reader = fromDownstream
 	if options != nil && options.rewriteSelectedProtocol {

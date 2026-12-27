@@ -178,7 +178,7 @@ func (m *middleware) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		case errors.Is(err, errUnauthenticated):
 			reqCtx.IsPreAuthDenied = true
 		case err != nil:
-			writeBodyError(ctx, w, err)
+			writeBodyError(ctx, w, reqCtx.Metrics, err)
 			return
 		default:
 			additional.Body = body

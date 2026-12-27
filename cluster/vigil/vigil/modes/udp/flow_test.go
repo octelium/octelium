@@ -27,6 +27,7 @@ import (
 
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/vigil/vigil/logentry"
 	"github.com/octelium/octelium/cluster/vigil/vigil/vcache"
 	"github.com/octelium/octelium/pkg/common/pbutils"
@@ -140,20 +141,20 @@ func getUDPAuthorizationCount(t *testing.T, reader *sdkmetric.ManualReader) int6
 	return ret
 }
 
-func getUDPDeniedCount(t *testing.T, reader *sdkmetric.ManualReader) int64 {
+func getUDPDecisionCount(t *testing.T, reader *sdkmetric.ManualReader, decision string) int64 {
 	t.Helper()
 	var rm metricdata.ResourceMetrics
 	require.Nil(t, reader.Collect(t.Context(), &rm))
 	var ret int64
 	for _, scope := range rm.ScopeMetrics {
 		for _, m := range scope.Metrics {
-			if m.Name != "req.total" {
+			if m.Name != metrics.AccessDecisions.Name {
 				continue
 			}
 			sum, ok := m.Data.(metricdata.Sum[int64])
 			require.True(t, ok)
 			for _, point := range sum.DataPoints {
-				if state, ok := point.Attributes.Value("state"); ok && state.AsString() == "DENIED" {
+				if val, ok := point.Attributes.Value(metrics.AttrDecision); ok && val.AsString() == decision {
 					ret += point.Value
 				}
 			}
@@ -527,7 +528,7 @@ func TestUDPFlowAuthorization(t *testing.T) {
 		return current.packetsFromClient.Load() == 80 && current.bytesFromClient.Load() == received
 	}, time.Second, time.Millisecond)
 	assert.Equal(t, int64(1), getUDPAuthorizationCount(t, reader))
-	assert.Zero(t, getUDPDeniedCount(t, reader))
+	assert.Zero(t, getUDPDecisionCount(t, reader, metrics.DecisionDenied))
 
 	start := nextUDPAccessLog(t, records, svcUID)
 	assertUDPAccessLog(t, start, corev1.AccessLog_Entry_Info_UDP_START, corev1.AccessLog_Entry_Common_ALLOWED, sess.Metadata.Uid)
@@ -612,7 +613,7 @@ func TestUDPFlowLease(t *testing.T) {
 	})
 	sendUDPDenied(t, srv, client, upstream, []byte("denied"))
 	assert.Equal(t, int64(2), getUDPAuthorizationCount(t, reader))
-	assert.Equal(t, int64(1), getUDPDeniedCount(t, reader))
+	assert.Equal(t, int64(1), getUDPDecisionCount(t, reader, metrics.DecisionDenied))
 	logs := []*corev1.AccessLog{nextUDPAccessLog(t, records, svcUID), nextUDPAccessLog(t, records, svcUID)}
 	if logs[0].Entry.Info.GetUdp().GetType() == corev1.AccessLog_Entry_Info_UDP_END {
 		logs[0], logs[1] = logs[1], logs[0]
@@ -634,7 +635,7 @@ func TestUDPFlowLease(t *testing.T) {
 	assert.True(t, netErr.Timeout())
 
 	sendUDPDenied(t, srv, client, upstream, []byte("denied again"))
-	assert.Equal(t, int64(2), getUDPDeniedCount(t, reader))
+	assert.Equal(t, int64(2), getUDPDecisionCount(t, reader, metrics.DecisionDenied))
 	denied := nextUDPAccessLog(t, records, svcUID)
 	assertUDPAccessLog(t, denied, corev1.AccessLog_Entry_Info_UDP_START, corev1.AccessLog_Entry_Common_DENIED, sess.Metadata.Uid)
 	assertNoUDPAccessLog(t, records, svcUID)
@@ -651,10 +652,11 @@ func TestUDPFlowLease(t *testing.T) {
 
 func TestUDPFlowRefresh(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		update   func(t *testing.T, srv *Server)
-		isClosed bool
-		denied   int64
+		name            string
+		update          func(t *testing.T, srv *Server)
+		isClosed        bool
+		denied          int64
+		unauthenticated int64
 	}{
 		{
 			name: "Allowed",
@@ -683,8 +685,8 @@ func TestUDPFlowRefresh(t *testing.T) {
 				require.Nil(t, err)
 				require.Nil(t, srv.octovigilC.GetCache().DeleteSession(sess))
 			},
-			isClosed: true,
-			denied:   1,
+			isClosed:        true,
+			unauthenticated: 1,
 		},
 		{
 			name: "SessionChanged",
@@ -716,7 +718,8 @@ func TestUDPFlowRefresh(t *testing.T) {
 			time.Sleep(150 * time.Millisecond)
 			sendUDPForwarded(t, client, upstream, []byte("refresh"))
 			assert.Equal(t, tc.isClosed, waitTestUDPAuthorization(t, current))
-			assert.Equal(t, tc.denied, getUDPDeniedCount(t, reader))
+			assert.Equal(t, tc.denied, getUDPDecisionCount(t, reader, metrics.DecisionDenied))
+			assert.Equal(t, tc.unauthenticated, getUDPDecisionCount(t, reader, metrics.DecisionUnauthenticated))
 			if tc.isClosed {
 				require.Eventually(t, func() bool {
 					return getTestUDPDctx(srv, client.LocalAddr()) == nil
@@ -773,7 +776,7 @@ func TestUDPFlowExpired(t *testing.T) {
 		assert.Same(t, current, getTestUDPDctx(srv, client.LocalAddr()))
 	}
 	assert.Equal(t, int64(5), getUDPAuthorizationCount(t, reader))
-	assert.Zero(t, getUDPDeniedCount(t, reader))
+	assert.Zero(t, getUDPDecisionCount(t, reader, metrics.DecisionDenied))
 	assert.Equal(t, int64(3), current.packetsFromClient.Load())
 
 	setTestUDPSessionLabel(t, srv, "allow")
@@ -784,7 +787,7 @@ func TestUDPFlowExpired(t *testing.T) {
 	time.Sleep(350 * time.Millisecond)
 	sendUDPDenied(t, srv, client, upstream, []byte("denied"))
 	assert.True(t, isTestUDPDctxClosed(current))
-	assert.Equal(t, int64(1), getUDPDeniedCount(t, reader))
+	assert.Equal(t, int64(1), getUDPDecisionCount(t, reader, metrics.DecisionDenied))
 }
 
 func TestUDPFlowNewDenied(t *testing.T) {
@@ -805,16 +808,18 @@ func TestUDPFlowNewDenied(t *testing.T) {
 		assertUDPAccessLog(t, logE, corev1.AccessLog_Entry_Info_UDP_START, corev1.AccessLog_Entry_Common_DENIED, sess.Metadata.Uid)
 		assert.Empty(t, logE.Entry.Common.ConnectionID)
 		assert.Equal(t, corev1.AccessLog_Entry_Common_Reason_NO_POLICY_MATCH, logE.Entry.Common.Reason.GetType())
-		assert.Equal(t, int64(i+1), getUDPDeniedCount(t, reader))
+		assert.Equal(t, int64(i+1), getUDPDecisionCount(t, reader, metrics.DecisionDenied))
 	}
 
 	setTestUDPSessionLabel(t, srv, "error")
 	sendUDPDenied(t, srv, client, upstream, []byte("error"))
-	assert.Equal(t, int64(4), getUDPDeniedCount(t, reader))
+	assert.Equal(t, int64(3), getUDPDecisionCount(t, reader, metrics.DecisionDenied))
+	assert.Equal(t, int64(1), getUDPDecisionCount(t, reader, metrics.DecisionError))
 
 	require.Nil(t, srv.octovigilC.GetCache().DeleteSession(sess))
 	sendUDPDenied(t, srv, client, upstream, []byte("unauthenticated"))
-	assert.Equal(t, int64(5), getUDPDeniedCount(t, reader))
+	assert.Equal(t, int64(3), getUDPDecisionCount(t, reader, metrics.DecisionDenied))
+	assert.Equal(t, int64(1), getUDPDecisionCount(t, reader, metrics.DecisionUnauthenticated))
 	assertNoUDPAccessLog(t, records, svcUID)
 
 	updateTestUDPService(t, srv, func(svc *corev1.Service) {
@@ -826,7 +831,8 @@ func TestUDPFlowNewDenied(t *testing.T) {
 	require.Nil(t, err)
 	assertUDPNotForwarded(t, upstream)
 	assert.Nil(t, getTestUDPDctx(srv, client.LocalAddr()))
-	assert.Equal(t, int64(5), getUDPDeniedCount(t, reader))
+	assert.Equal(t, int64(3), getUDPDecisionCount(t, reader, metrics.DecisionDenied))
+	assert.Equal(t, int64(1), getUDPDecisionCount(t, reader, metrics.DecisionUnauthenticated))
 	assertNoUDPAccessLog(t, records, svcUID)
 
 	updateTestUDPService(t, srv, func(svc *corev1.Service) {

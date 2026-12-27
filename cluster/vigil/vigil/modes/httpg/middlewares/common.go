@@ -27,6 +27,7 @@ import (
 	"github.com/octelium/octelium/apis/cluster/coctovigilv1"
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/cluster/vigil/vigil/logentry"
+	"github.com/octelium/octelium/cluster/vigil/vigil/metricutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/httputils"
 	"github.com/octelium/octelium/pkg/common/pbutils"
 )
@@ -133,12 +134,15 @@ type RequestContext struct {
 
 	BodyDigest [sha256.Size]byte
 
-	UpstreamAttempt *UpstreamAttempt
-	UpstreamOutcome UpstreamOutcome
-	Upstream        *corev1.AccessLog_Entry_Common_Upstream
+	UpstreamAttempt   *UpstreamAttempt
+	UpstreamOutcome   UpstreamOutcome
+	UpstreamStartedAt time.Time
+	Upstream          *corev1.AccessLog_Entry_Common_Upstream
 
 	OnResponse    []func()
 	onResponseRan bool
+
+	Metrics *metricutils.ServiceMetrics
 }
 
 func (r *RequestContext) GetNetwork() *corev1.AccessLog_Entry_Common_Network {

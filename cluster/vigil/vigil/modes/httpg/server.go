@@ -99,7 +99,7 @@ type Server struct {
 	secretMan *secretman.SecretManager
 
 	crtMan       ocrypto.TLSCertificateManager
-	metricsStore *metricsStore
+	metricsStore *metricutils.ServiceMetrics
 
 	celEngine *celengine.CELEngine
 
@@ -112,11 +112,6 @@ type Server struct {
 	svcUID string
 
 	transports *transportCache
-}
-
-type metricsStore struct {
-	*metricutils.CommonMetrics
-	llmMetrics *metricutils.LLMMetrics
 }
 
 func (s *Server) svc() *corev1.Service {
@@ -137,7 +132,7 @@ func New(ctx context.Context, opts *modes.Opts) (*Server, error) {
 		octeliumC:    opts.OcteliumC,
 		lbManager:    opts.LBManager,
 		secretMan:    opts.SecretMan,
-		metricsStore: &metricsStore{},
+		metricsStore: metricutils.NewServiceMetrics(opts.VCache.GetService()),
 
 		identityAssertionCtl: opts.IdentityAssertionCtl,
 		reverseProxyErrLogger: log.New(&zapWriter{
@@ -149,16 +144,6 @@ func New(ctx context.Context, opts *modes.Opts) (*Server, error) {
 	}
 
 	var err error
-	server.metricsStore.CommonMetrics, err = metricutils.NewCommonMetrics(ctx, opts.VCache.GetService())
-	if err != nil {
-		return nil, err
-	}
-
-	server.metricsStore.llmMetrics, err = metricutils.NewLLMMetrics(ctx, opts.VCache.GetService())
-	if err != nil {
-		return nil, err
-	}
-
 	server.celEngine, err = celengine.New(ctx, &celengine.Opts{})
 	if err != nil {
 		return nil, err
@@ -184,12 +169,18 @@ func (s *Server) Close() error {
 	zap.L().Debug("Starting closing HTTP server")
 
 	s.isClosed = true
-	s.cancelFn()
+	if s.cancelFn != nil {
+		s.cancelFn()
+	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-	defer cancel()
+	if s.srv != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
 
-	s.srv.Shutdown(ctx)
+		s.srv.Shutdown(ctx)
+	} else if s.lis != nil {
+		s.lis.Close()
+	}
 
 	close(s.doneComplete)
 
@@ -201,20 +192,20 @@ func (s *Server) Close() error {
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	reqCtx := middlewares.GetCtxRequestContext(ctx)
-	reqCtx.ResetUpstreamOutcome()
+	reqCtx.SetUpstreamStarted()
 
 	proxy, err := s.getProxy(ctx)
 	if err != nil {
 		zap.L().Warn("Could not getProxy", zap.Error(err))
 		switch {
 		case errors.Is(err, loadbalancer.ErrNoHealthyUpstream):
-			reqCtx.SetUpstreamOutcome(middlewares.UpstreamOutcomeNoUpstream, 0)
+			reqCtx.SetUpstreamError(middlewares.UpstreamOutcomeNoUpstream, err)
 			failover.WriteUnavailable(w, reqCtx)
 			return
 		case errors.Is(err, loadbalancer.ErrNoUpstream):
-			reqCtx.SetUpstreamOutcome(middlewares.UpstreamOutcomeNoUpstream, 0)
+			reqCtx.SetUpstreamError(middlewares.UpstreamOutcomeNoUpstream, err)
 		default:
-			reqCtx.SetUpstreamOutcome(middlewares.UpstreamOutcomeError, 0)
+			reqCtx.SetUpstreamError(middlewares.UpstreamOutcomeError, err)
 		}
 		w.WriteHeader(http.StatusBadGateway)
 		return
@@ -388,8 +379,7 @@ func (s *Server) getHTTPHandler(ctx context.Context, svc *corev1.Service) (http.
 	}
 
 	chain = chain.Append(func(next http.Handler) (http.Handler, error) {
-		return metrics.New(ctx, next,
-			s.metricsStore.CommonMetrics, s.metricsStore.llmMetrics)
+		return metrics.New(ctx, next, s.metricsStore)
 	})
 
 	chain = chain.Append(func(next http.Handler) (http.Handler, error) {
@@ -427,7 +417,7 @@ func (s *Server) getHTTPHandler(ctx context.Context, svc *corev1.Service) (http.
 	})
 
 	chain = chain.Append(func(next http.Handler) (http.Handler, error) {
-		return failover.New(ctx, next, s.vCache, s.lbManager, s.metricsStore.CommonMetrics)
+		return failover.New(ctx, next, s.vCache, s.lbManager)
 	})
 
 	chain = chain.Append(func(next http.Handler) (http.Handler, error) {

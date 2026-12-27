@@ -29,6 +29,7 @@ import (
 	"github.com/go-mysql-org/go-mysql/server"
 	"github.com/octelium/octelium/apis/cluster/coctovigilv1"
 	"github.com/octelium/octelium/apis/main/corev1"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/otelutils"
 	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/loadbalancer"
@@ -67,16 +68,14 @@ type dctx struct {
 	octovigilC *octovigilc.Client
 	reasonInit *corev1.AccessLog_Entry_Common_Reason
 
-	commonMetrics *metricutils.CommonMetrics
-	dbMetrics     *metricutils.DBMetrics
+	metrics *metricutils.ServiceMetrics
 }
 
 func newDctx(ctx context.Context, conn net.Conn,
 	i *corev1.RequestContext, secretMan *secretman.SecretManager,
 	downstreamConnSQL *server.Conn,
 	octovigilC *octovigilc.Client,
-	commonMetrics *metricutils.CommonMetrics,
-	dbMetrics *metricutils.DBMetrics,
+	metrics *metricutils.ServiceMetrics,
 	authResp *coctovigilv1.AuthenticateAndAuthorizeResponse,
 	reasonInit *corev1.AccessLog_Entry_Common_Reason) *dctx {
 
@@ -93,12 +92,11 @@ func newDctx(ctx context.Context, conn net.Conn,
 		downstreamCh: make(chan error, 1),
 		upstreamCh:   make(chan error, 1),
 
-		svcConfig:     vigilutils.GetServiceConfig(ctx, authResp),
-		authResp:      authResp,
-		octovigilC:    octovigilC,
-		reasonInit:    reasonInit,
-		commonMetrics: commonMetrics,
-		dbMetrics:     dbMetrics,
+		svcConfig:  vigilutils.GetServiceConfig(ctx, authResp),
+		authResp:   authResp,
+		octovigilC: octovigilC,
+		reasonInit: reasonInit,
+		metrics:    metrics,
 	}
 }
 
@@ -106,7 +104,6 @@ func (c *dctx) close() error {
 	if c.conn != nil {
 		c.conn.Close()
 	}
-	c.conn = nil
 	if c.upstreamConnSQL != nil {
 		c.upstreamConnSQL.Close()
 	}
@@ -147,7 +144,7 @@ func (c *dctx) connect(ctx context.Context, lbManager *loadbalancer.LBManager, s
 
 	passwordSecret, err := c.secretMan.GetByName(ctx, cfg.Auth.GetPassword().GetFromSecret())
 	if err != nil {
-		return err
+		return metricutils.NewUpstreamError(err, metrics.UpstreamReasonCredential)
 	}
 
 	var stop func() bool
@@ -216,7 +213,11 @@ func (c *dctx) connect(ctx context.Context, lbManager *loadbalancer.LBManager, s
 		return ctx.Err()
 	}
 	if err != nil {
-		return errors.Errorf("Could not connect to upstream: %+v", err)
+		var mysqlErr *mysql.MyError
+		if errors.As(err, &mysqlErr) && mysqlErr.Code == mysql.ER_ACCESS_DENIED_ERROR {
+			err = metricutils.NewUpstreamError(err, metrics.UpstreamReasonCredential)
+		}
+		return errors.Wrap(err, "Could not connect to upstream")
 	}
 
 	c.upstreamConnSQL = packet.NewConn(upstreamConn)
@@ -253,11 +254,6 @@ func (c *dctx) startDownstreamLoop(ctx context.Context) {
 	zap.L().Debug("Starting downstreamLoop")
 	defer zap.L().Debug("downstreamLoop exited...")
 
-	var bytesFromClient int64
-	defer func() {
-		c.commonMetrics.AddBytesTransferred(0, bytesFromClient)
-	}()
-
 	pktReader := newPacketReader(c.downstreamConnSQL)
 
 	var isDeniedPayload bool
@@ -273,7 +269,7 @@ func (c *dctx) startDownstreamLoop(ctx context.Context) {
 				c.downstreamCh <- errors.Errorf("Could not read downstream packet: %+v", err)
 				return
 			}
-			bytesFromClient += int64(len(packetBytes))
+			c.metrics.AddReceivedBytes(int64(len(packetBytes)))
 
 			if isCommand {
 				isDeniedPayload = false
@@ -284,22 +280,11 @@ func (c *dctx) startDownstreamLoop(ctx context.Context) {
 					continue
 				}
 
-				authzStartedAt := time.Now()
 				proceed, reason, err := c.authorizeCommand(ctx, pkt)
 				if err != nil {
-					c.dbMetrics.AddCommand(mysqlCommandName(pkt),
-						"ERROR", metricutils.ValueUnset)
+					c.addCommand(mysqlCommandName(pkt), metrics.DecisionError)
 					c.downstreamCh <- err
 					return
-				}
-
-				state := "ALLOWED"
-				if !proceed {
-					state = "DENIED"
-				}
-
-				if c.isAuthorizingCommands() {
-					c.dbMetrics.RecordAuthz(authzStartedAt, state)
 				}
 
 				c.setLog(pkt, proceed, reason)
@@ -307,17 +292,20 @@ func (c *dctx) startDownstreamLoop(ctx context.Context) {
 				switch {
 				case pkt.isQuit():
 					zap.L().Debug("Got quit msg. Exiting...")
-					c.dbMetrics.AddCommand("QUIT", "ALLOWED", metricutils.ValueUnset)
+					c.addCommand(mysqlCommandName(pkt), metrics.DecisionAllowed)
 					c.downstreamCh <- nil
 					return
 				case pkt.isChangeUser():
-					c.dbMetrics.AddCommand("CHANGE_USER", "DENIED", "UNSUPPORTED")
+					c.addCommand(mysqlCommandName(pkt), metrics.DecisionDenied)
 					c.downstreamCh <- errors.Errorf("Cannot change user")
 					return
 				}
 
-				c.dbMetrics.AddCommand(mysqlCommandName(pkt), state,
-					reason.GetType().String())
+				if proceed {
+					c.addCommand(mysqlCommandName(pkt), metrics.DecisionAllowed)
+				} else {
+					c.addCommand(mysqlCommandName(pkt), metrics.DecisionDenied)
+				}
 
 				zap.L().Debug("downstream msg",
 					zap.Int("seq", int(packetBytes[3])),
@@ -356,11 +344,6 @@ func (c *dctx) startUpstreamLoop(ctx context.Context) {
 	defer zap.L().Debug("upstreamLoop exited...")
 	zap.L().Debug("Starting upstreamLoop")
 
-	var bytesToClient int64
-	defer func() {
-		c.commonMetrics.AddBytesTransferred(bytesToClient, 0)
-	}()
-
 	for {
 		select {
 		case <-ctx.Done():
@@ -372,12 +355,12 @@ func (c *dctx) startUpstreamLoop(ctx context.Context) {
 				c.upstreamCh <- err
 				return
 			}
-			bytesToClient += int64(len(packetBytes))
 
 			if err := writePacket(packetBytes, c.downstreamConnSQL); err != nil {
 				c.upstreamCh <- err
 				return
 			}
+			c.metrics.AddSentBytes(int64(len(packetBytes)))
 		}
 	}
 }
@@ -389,6 +372,12 @@ func getRawPacket(pkt []byte) []byte {
 	return ret
 }
 */
+
+func (c *dctx) addCommand(command, decision string) {
+	c.metrics.Add(metrics.DBCommands, 1,
+		metrics.AttrDBCommand.String(command),
+		metrics.AttrDecision.String(decision))
+}
 
 func mysqlCommandName(packet *mysqlPacket) string {
 	switch {
@@ -485,6 +474,7 @@ func (c *dctx) authorizeCommand(ctx context.Context,
 		SessionUID: c.sessUID,
 		Request:    request,
 	})
+	c.metrics.AddCommandDecision(resp.GetIsAuthorized(), resp.GetReason(), err)
 	if err != nil {
 		return false, nil, err
 	}

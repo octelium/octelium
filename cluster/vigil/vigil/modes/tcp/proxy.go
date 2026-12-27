@@ -24,13 +24,15 @@ import (
 	"time"
 
 	"github.com/octelium/octelium/apis/main/corev1"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/otelutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/loadbalancer"
 	"github.com/octelium/octelium/cluster/vigil/vigil/logentry"
+	"github.com/octelium/octelium/cluster/vigil/vigil/metricutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes"
 	"github.com/octelium/octelium/cluster/vigil/vigil/mtls"
 	"github.com/octelium/octelium/cluster/vigil/vigil/secretman"
-	"github.com/octelium/octelium/pkg/utils/netutils"
+	"github.com/octelium/octelium/cluster/vigil/vigil/vigilutils"
 	"go.uber.org/zap"
 )
 
@@ -57,7 +59,9 @@ func newProxy(dctx *dctx, lbManager *loadbalancer.LBManager) *proxy {
 func (p *proxy) serve(ctx context.Context, svc *corev1.Service, secretMan *secretman.SecretManager, startTime time.Time) {
 	conn := p.dctx.conn
 
+	dialStartedAt := time.Now()
 	upstreamConn, err := p.getUpstreamConn(ctx, svc, secretMan)
+	p.dctx.metrics.AddUpstreamResult(dialStartedAt, err)
 	if err != nil {
 		zap.L().Warn("Could not get upstream conn", zap.Error(err))
 		p.upstreamErr = err
@@ -103,7 +107,7 @@ func (p *proxy) getUpstreamConn(ctx context.Context, svc *corev1.Service, secret
 
 	tlsCfg, err := mtls.GetClientTLSCfg(ctx, svc, p.dctx.svcConfig, secretMan, upstream)
 	if err != nil {
-		return nil, err
+		return nil, metricutils.NewUpstreamError(err, metrics.UpstreamReasonCredential)
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, upstreamDialTimeout)
@@ -166,7 +170,12 @@ func (p *proxy) connCopy(dst, src net.Conn, isToDownstream bool) {
 		closeConns()
 	})
 
-	n, err := netutils.CopyAndCloseWrite(dst, src, closeConns)
+	onCopied := p.dctx.metrics.AddReceivedBytes
+	if isToDownstream {
+		onCopied = p.dctx.metrics.AddSentBytes
+	}
+
+	n, err := vigilutils.CopyAndCloseWrite(dst, src, closeConns, onCopied)
 	if isToDownstream {
 		p.bytesToDownstream = n
 	} else {

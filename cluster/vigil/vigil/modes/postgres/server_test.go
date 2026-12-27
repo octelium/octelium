@@ -38,6 +38,8 @@ import (
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/admin"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/user"
+	"github.com/octelium/octelium/cluster/common/metrics"
+	"github.com/octelium/octelium/cluster/common/metrics/metricstest"
 	"github.com/octelium/octelium/cluster/common/ocrypto"
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/octelium/octelium/cluster/common/tests/tstuser"
@@ -51,27 +53,12 @@ import (
 	"github.com/octelium/octelium/pkg/utils/utilrand"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.opentelemetry.io/otel"
-	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
-	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.uber.org/zap"
 
 	"database/sql"
 
 	_ "github.com/lib/pq"
 )
-
-func setTestMeterProvider(t *testing.T) *sdkmetric.ManualReader {
-	prevProvider := otel.GetMeterProvider()
-	t.Cleanup(func() {
-		otel.SetMeterProvider(prevProvider)
-	})
-
-	reader := sdkmetric.NewManualReader()
-	otel.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)))
-
-	return reader
-}
 
 func TestStartupMalformed(t *testing.T) {
 	packet := func(code uint32, body []byte) []byte {
@@ -263,41 +250,6 @@ func TestConcurrentConnections(t *testing.T) {
 	}, 3*time.Second, 10*time.Millisecond)
 }
 
-func findSumDataPointByState(t *testing.T, rm *metricdata.ResourceMetrics, name, state string) (metricdata.DataPoint[int64], bool) {
-	for _, sm := range rm.ScopeMetrics {
-		for _, m := range sm.Metrics {
-			if m.Name != name {
-				continue
-			}
-			sum, ok := m.Data.(metricdata.Sum[int64])
-			assert.True(t, ok, name)
-			for _, dp := range sum.DataPoints {
-				stateVal, ok := dp.Attributes.Value("state")
-				if ok && stateVal.AsString() == state {
-					return dp, true
-				}
-			}
-		}
-	}
-	return metricdata.DataPoint[int64]{}, false
-}
-
-func findSumDataPoint(t *testing.T, rm *metricdata.ResourceMetrics, name string) metricdata.DataPoint[int64] {
-	for _, sm := range rm.ScopeMetrics {
-		for _, m := range sm.Metrics {
-			if m.Name != name {
-				continue
-			}
-			sum, ok := m.Data.(metricdata.Sum[int64])
-			assert.True(t, ok, name)
-			assert.Len(t, sum.DataPoints, 1)
-			return sum.DataPoints[0]
-		}
-	}
-	t.Fatalf("metric %s not found", name)
-	return metricdata.DataPoint[int64]{}
-}
-
 func TestServer(t *testing.T) {
 	ctx := context.Background()
 
@@ -410,7 +362,7 @@ func TestServer(t *testing.T) {
 
 	secretMan.Set(sec)
 
-	metricsReader := setTestMeterProvider(t)
+	metricsReader := metricstest.New(t)
 
 	srv, err := New(ctx, &modes.Opts{
 		OcteliumC:  fakeC.OcteliumC,
@@ -434,12 +386,7 @@ func TestServer(t *testing.T) {
 	}
 
 	{
-		var rm metricdata.ResourceMetrics
-		assert.Nil(t, metricsReader.Collect(ctx, &rm))
-
-		dp, found := findSumDataPointByState(t, &rm, "req.total", "DENIED")
-		assert.True(t, found)
-		assert.True(t, dp.Value > 0)
+		assert.True(t, metricsReader.GetValue(metrics.AccessDecisions.Definition, metrics.AttrDecision.String(metrics.DecisionUnauthenticated)) > 0)
 	}
 
 	usr, err := tstuser.NewUser(fakeC.OcteliumC, adminSrv, usrSrv, nil)
@@ -613,18 +560,14 @@ func TestServer(t *testing.T) {
 			time.Sleep(2 * time.Second)
 
 			{
-				var rm metricdata.ResourceMetrics
-				assert.Nil(t, metricsReader.Collect(ctx, &rm))
-
-				dp, found := findSumDataPointByState(t, &rm, "req.total", "ALLOWED")
-				assert.True(t, found)
-				assert.Equal(t, int64(1), dp.Value)
-
-				sentDP := findSumDataPoint(t, &rm, "req.bytes_sent")
-				assert.True(t, sentDP.Value > 0)
-
-				receivedDP := findSumDataPoint(t, &rm, "req.bytes_received")
-				assert.True(t, receivedDP.Value > 0)
+				assert.Equal(t, 1.0, metricsReader.GetValue(metrics.AccessDecisions.Definition,
+					metrics.AttrDecision.String(metrics.DecisionAllowed),
+					metrics.AttrAccessStage.String(metrics.AccessStageConnection)))
+				assert.Equal(t, 1.0, metricsReader.GetValue(metrics.UpstreamRequests.Definition, metrics.AttrOutcome.String(metrics.OutcomeSuccess)))
+				assert.Equal(t, 0.0, metricsReader.GetValue(metrics.AccessSessionActive.Definition))
+				assert.Equal(t, 1, metricsReader.GetCount(metrics.AccessSessionDuration.Definition))
+				assert.True(t, metricsReader.GetValue(metrics.AccessIO.Definition, metrics.AttrNetworkIODirection.String(metrics.NetworkIODirectionTransmit)) > 0)
+				assert.True(t, metricsReader.GetValue(metrics.AccessIO.Definition, metrics.AttrNetworkIODirection.String(metrics.NetworkIODirectionReceive)) > 0)
 			}
 
 			{
@@ -1195,6 +1138,8 @@ func TestAuthorizationDeny(t *testing.T) {
 		tst.Destroy()
 	})
 
+	metricsReader := metricstest.New(t)
+
 	ts := newTestPostgresServer(t, ctx, tst, []*corev1.Policy_Spec_Rule{
 		{
 			Condition: &corev1.Condition{
@@ -1284,6 +1229,33 @@ func TestAuthorizationDeny(t *testing.T) {
 		assert.Empty(t, errorResponseCode(msgs...))
 		assert.Len(t, msgs, 4)
 	}
+
+	for _, cur := range []struct {
+		command  string
+		decision string
+		val      float64
+	}{
+		{"QUERY", metrics.DecisionAllowed, 2},
+		{"QUERY", metrics.DecisionDenied, 1},
+		{"PARSE", metrics.DecisionAllowed, 1},
+		{"PARSE", metrics.DecisionDenied, 1},
+		{"BIND", metrics.DecisionAllowed, 1},
+	} {
+		assert.Equal(t, cur.val, metricsReader.GetValue(metrics.DBCommands.Definition,
+			metrics.AttrDBCommand.String(cur.command),
+			metrics.AttrDecision.String(cur.decision)), "%+v", cur)
+	}
+
+	assert.Equal(t, 4.0, metricsReader.GetValue(metrics.AccessDecisions.Definition,
+		metrics.AttrAccessStage.String(metrics.AccessStageCommand),
+		metrics.AttrDecision.String(metrics.DecisionAllowed)))
+	assert.Equal(t, 2.0, metricsReader.GetValue(metrics.AccessDecisions.Definition,
+		metrics.AttrAccessStage.String(metrics.AccessStageCommand),
+		metrics.AttrDecision.String(metrics.DecisionDenied),
+		metrics.AttrReason.String("POLICY_MATCH")))
+	assert.Equal(t, 1.0, metricsReader.GetValue(metrics.AccessDecisions.Definition,
+		metrics.AttrAccessStage.String(metrics.AccessStageConnection),
+		metrics.AttrDecision.String(metrics.DecisionAllowed)))
 }
 
 func TestAuthorizationDenyPipeline(t *testing.T) {
@@ -2040,25 +2012,6 @@ func (w failingWriter) Write(p []byte) (int, error) {
 	return 0, io.ErrClosedPipe
 }
 
-func findSumDataPointByStage(t *testing.T, rm *metricdata.ResourceMetrics, name, stage string) (metricdata.DataPoint[int64], bool) {
-	for _, sm := range rm.ScopeMetrics {
-		for _, m := range sm.Metrics {
-			if m.Name != name {
-				continue
-			}
-			sum, ok := m.Data.(metricdata.Sum[int64])
-			assert.True(t, ok, name)
-			for _, dp := range sum.DataPoints {
-				stageVal, ok := dp.Attributes.Value("stage")
-				if ok && stageVal.AsString() == stage {
-					return dp, true
-				}
-			}
-		}
-	}
-	return metricdata.DataPoint[int64]{}, false
-}
-
 func TestConnectFailureReleasesUpstream(t *testing.T) {
 	ctx := t.Context()
 
@@ -2093,7 +2046,7 @@ func TestConnectFailureReleasesUpstream(t *testing.T) {
 		},
 	}
 
-	cc := newCountingConn(server)
+	cc := newCountingConn(server, ts.srv.metricsStore)
 	dctx := newDctx(ctx, cc, reqCtx, ts.srv.secretMan,
 		pgproto3.NewBackend(cc, failingWriter{}),
 		&pgproto3.StartupMessage{
@@ -2104,7 +2057,7 @@ func TestConnectFailureReleasesUpstream(t *testing.T) {
 			},
 		},
 		ts.srv.octovigilC, ts.vCache, ts.srv.cancelKeys,
-		cc, ts.srv.metricsStore.CommonMetrics, ts.srv.metricsStore.dbMetrics,
+		ts.srv.metricsStore,
 		&coctovigilv1.AuthenticateAndAuthorizeResponse{
 			RequestContext: reqCtx,
 		}, nil)
@@ -2134,7 +2087,7 @@ func TestConnectFailureReleasesUpstream(t *testing.T) {
 func TestStartupClientResetReleasesUpstream(t *testing.T) {
 	ctx := t.Context()
 
-	metricsReader := setTestMeterProvider(t)
+	metricsReader := metricstest.New(t)
 
 	tst, err := tests.Initialize(nil)
 	require.Nil(t, err)
@@ -2168,12 +2121,7 @@ func TestStartupClientResetReleasesUpstream(t *testing.T) {
 	}
 
 	require.Eventually(t, func() bool {
-		var rm metricdata.ResourceMetrics
-		if err := metricsReader.Collect(ctx, &rm); err != nil {
-			return false
-		}
-		dp, found := findSumDataPointByStage(t, &rm, "conn.rejected", "UPSTREAM_DIAL")
-		return found && dp.Value == 4
+		return metricsReader.GetValue(metrics.UpstreamRequests.Definition, metrics.AttrOutcome.String(metrics.OutcomeSuccess)) == 4
 	}, 10*time.Second, 50*time.Millisecond)
 
 	ts.srv.cancelKeys.mu.Lock()

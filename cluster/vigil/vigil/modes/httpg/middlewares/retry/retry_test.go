@@ -276,16 +276,20 @@ func TestRetryCancellationStopsAttempts(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	var attempts int
+	reqCtx := newRetryReqCtx(nil)
 	h, err := New(ctx, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		attempts++
+		reqCtx.SetUpstreamOutcome(middlewares.UpstreamOutcomeResponse, http.StatusBadGateway)
 		w.WriteHeader(http.StatusBadGateway)
 		cancel()
 	}))
 	assert.Nil(t, err)
 	req := httptest.NewRequest(http.MethodGet, "/", nil)
-	req = req.WithContext(context.WithValue(ctx, middlewares.CtxRequestContext, newRetryReqCtx(nil)))
+	req = req.WithContext(context.WithValue(ctx, middlewares.CtxRequestContext, reqCtx))
 	h.ServeHTTP(httptest.NewRecorder(), req)
 	assert.Equal(t, 1, attempts)
+	assert.Equal(t, middlewares.UpstreamOutcomeError, reqCtx.UpstreamOutcome.Kind)
+	assert.ErrorIs(t, reqCtx.UpstreamOutcome.Err, context.Canceled)
 }
 
 func TestRetryBodyReadError(t *testing.T) {

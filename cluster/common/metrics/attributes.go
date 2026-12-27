@@ -27,12 +27,49 @@ const (
 	AttrTunnelType         = attribute.Key("octelium.tunnel.type")
 	AttrLogType            = attribute.Key("octelium.log.type")
 
+	AttrServiceName   = attribute.Key("octelium.service.name")
+	AttrServiceMode   = attribute.Key("octelium.service.mode")
+	AttrServiceConfig = attribute.Key("octelium.service.config")
+	AttrNamespaceName = attribute.Key("octelium.namespace.name")
+	AttrDecision      = attribute.Key("octelium.decision")
+	AttrAccessStage   = attribute.Key("octelium.access.stage")
+
+	AttrPluginType   = attribute.Key("octelium.plugin.type")
+	AttrPluginLeg    = attribute.Key("octelium.plugin.leg")
+	AttrPluginResult = attribute.Key("octelium.plugin.result")
+
+	AttrKubernetesVerb        = attribute.Key("octelium.kubernetes.verb")
+	AttrKubernetesResource    = attribute.Key("octelium.kubernetes.resource")
+	AttrKubernetesSubresource = attribute.Key("octelium.kubernetes.subresource")
+
+	AttrMCPMethod = attribute.Key("octelium.mcp.method")
+	AttrMCPTool   = attribute.Key("octelium.mcp.tool")
+	AttrMCPError  = attribute.Key("octelium.mcp.error")
+
+	AttrLLMProtocol     = attribute.Key("octelium.llm.protocol")
+	AttrLLMOperation    = attribute.Key("octelium.llm.operation")
+	AttrLLMModel        = attribute.Key("octelium.llm.model")
+	AttrLLMFinishReason = attribute.Key("octelium.llm.finish_reason")
+
+	AttrSSHChannelType = attribute.Key("octelium.ssh.channel.type")
+	AttrSSHRequestType = attribute.Key("octelium.ssh.request.type")
+
+	AttrDBCommand = attribute.Key("octelium.db.command")
+
+	AttrDNSQuestionType = attribute.Key("octelium.dns.question.type")
+	AttrDNSResponseCode = attribute.Key("octelium.dns.response_code")
+
 	AttrCPUMode       = attribute.Key("cpu.mode")
 	AttrGoMemoryType  = attribute.Key("go.memory.type")
 	AttrErrorType     = attribute.Key("error.type")
 	AttrRPCSystemName = attribute.Key("rpc.system.name")
 	AttrRPCMethod     = attribute.Key("rpc.method")
 	AttrRPCStatusCode = attribute.Key("rpc.status_code")
+
+	AttrHTTPRequestMethod      = attribute.Key("http.request.method")
+	AttrHTTPResponseStatusCode = attribute.Key("http.response.status_code")
+	AttrURLScheme              = attribute.Key("url.scheme")
+	AttrNetworkIODirection     = attribute.Key("network.io.direction")
 )
 
 const (

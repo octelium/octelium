@@ -22,8 +22,10 @@ import (
 
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/cluster/common/celengine"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares/commonguardrail"
+	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares/commonplugin"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/pkg/errors"
 	"go.uber.org/zap"
@@ -100,8 +102,7 @@ func (m *guardrail) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		if err != nil {
 			zap.L().Warn("Could not build the LLM Guardrail patterns",
 				zap.String("plugin", plugin.GetName()), zap.Error(err))
-			m.writeDenied(w, reqCtx, cfg, plugin.GetName(),
-				corev1.Service_Spec_Config_LLM_Plugin_Guardrail_REQUEST,
+			m.writeDenied(w, reqCtx, plugin,
 				corev1.AccessLog_Entry_Info_LLM_Guardrail_ERROR)
 			return
 		}
@@ -149,6 +150,7 @@ func (m *guardrail) applyRequest(ctx context.Context, w http.ResponseWriter,
 	req *http.Request, reqCtx *middlewares.RequestContext, active *activeGuardrail) bool {
 
 	if !isBodyParsedRoute(reqCtx.LLM.GetRoute()) || !reqCtx.LLM.IsBodyValid {
+		commonplugin.AddResult(reqCtx, active.plugin, metrics.PluginLegRequest, metrics.PluginResultPassed)
 		return true
 	}
 
@@ -174,8 +176,7 @@ func (m *guardrail) applyRequest(ctx context.Context, w http.ResponseWriter,
 		}
 
 		if commonguardrail.DeniedFinding(findings) != nil {
-			m.writeDenied(w, reqCtx, active.cfg, active.name(),
-				corev1.Service_Spec_Config_LLM_Plugin_Guardrail_REQUEST,
+			m.writeDenied(w, reqCtx, active.plugin,
 				corev1.AccessLog_Entry_Info_LLM_Guardrail_DENIED)
 			return false
 		}
@@ -193,8 +194,7 @@ func (m *guardrail) applyRequest(ctx context.Context, w http.ResponseWriter,
 		}
 
 		if part.set == nil {
-			m.writeDenied(w, reqCtx, active.cfg, active.name(),
-				corev1.Service_Spec_Config_LLM_Plugin_Guardrail_REQUEST,
+			m.writeDenied(w, reqCtx, active.plugin,
 				corev1.AccessLog_Entry_Info_LLM_Guardrail_DENIED)
 			return false
 		}
@@ -207,6 +207,7 @@ func (m *guardrail) applyRequest(ctx context.Context, w http.ResponseWriter,
 	}
 
 	if !isChanged {
+		commonplugin.AddResult(reqCtx, active.plugin, metrics.PluginLegRequest, metrics.PluginResultPassed)
 		return true
 	}
 
@@ -219,6 +220,7 @@ func (m *guardrail) applyRequest(ctx context.Context, w http.ResponseWriter,
 		return m.onError(w, reqCtx, active, err)
 	}
 
+	commonplugin.AddResult(reqCtx, active.plugin, metrics.PluginLegRequest, metrics.PluginResultModified)
 	return true
 }
 
@@ -289,27 +291,35 @@ func (m *guardrail) onError(w http.ResponseWriter, reqCtx *middlewares.RequestCo
 	zap.L().Warn("The LLM Guardrail could not reach a verdict",
 		zap.String("plugin", active.name()), zap.Error(err))
 
-	m.writeDenied(w, reqCtx, active.cfg, active.name(),
-		corev1.Service_Spec_Config_LLM_Plugin_Guardrail_REQUEST,
+	m.writeDenied(w, reqCtx, active.plugin,
 		corev1.AccessLog_Entry_Info_LLM_Guardrail_ERROR)
 	return false
 }
 
 func (m *guardrail) writeDenied(w http.ResponseWriter,
 	reqCtx *middlewares.RequestContext,
-	cfg *corev1.Service_Spec_Config_LLM_Plugin_Guardrail, plugin string,
-	leg corev1.Service_Spec_Config_LLM_Plugin_Guardrail_Leg,
+	plugin *corev1.Service_Spec_Config_LLM_Plugin,
 	result corev1.AccessLog_Entry_Info_LLM_Guardrail_Result) {
 
-	reqCtx.SetLLMGuardrail(result, leg, plugin)
+	reqCtx.SetLLMGuardrail(result,
+		corev1.Service_Spec_Config_LLM_Plugin_Guardrail_REQUEST, plugin.GetName())
+	commonplugin.AddResult(reqCtx, plugin, metrics.PluginLegRequest, getGuardrailPluginResult(result))
 
 	WriteError(w, &WriteErrorOpts{
 		Protocol:   reqCtx.LLM.GetProtocol(),
 		HTTPStatus: http.StatusForbidden,
 		Type:       ErrTypePermission,
 		Code:       ErrCodeGuardrail,
-		Message:    guardrailDenyMessage(cfg),
+		Message:    guardrailDenyMessage(plugin.GetGuardrail()),
 	})
+}
+
+func getGuardrailPluginResult(result corev1.AccessLog_Entry_Info_LLM_Guardrail_Result) string {
+	if result == corev1.AccessLog_Entry_Info_LLM_Guardrail_ERROR {
+		return metrics.PluginResultErrorDenied
+	}
+
+	return metrics.PluginResultDenied
 }
 
 func guardrailDenyMessage(cfg *corev1.Service_Spec_Config_LLM_Plugin_Guardrail) string {

@@ -27,6 +27,7 @@ import (
 	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/loadbalancer"
 	"github.com/octelium/octelium/cluster/vigil/vigil/logentry"
+	"github.com/octelium/octelium/cluster/vigil/vigil/metricutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/secretman"
 	"github.com/octelium/octelium/cluster/vigil/vigil/vigilutils"
 )
@@ -43,10 +44,13 @@ type dctx struct {
 
 	svcConfig *corev1.Service_Spec_Config
 	authResp  *coctovigilv1.AuthenticateAndAuthorizeResponse
+
+	metrics *metricutils.ServiceMetrics
 }
 
 func newDctx(ctx context.Context, conn net.Conn, i *corev1.RequestContext,
-	authResp *coctovigilv1.AuthenticateAndAuthorizeResponse, clientX224 []byte) *dctx {
+	authResp *coctovigilv1.AuthenticateAndAuthorizeResponse, clientX224 []byte,
+	metrics *metricutils.ServiceMetrics) *dctx {
 	return &dctx{
 		network:    logentry.GetNetwork(conn.RemoteAddr()),
 		id:         vutils.GenerateLogID(),
@@ -56,13 +60,13 @@ func newDctx(ctx context.Context, conn net.Conn, i *corev1.RequestContext,
 		clientX224: clientX224,
 		svcConfig:  vigilutils.GetServiceConfig(ctx, authResp),
 		authResp:   authResp,
+		metrics:    metrics,
 	}
 }
 
 func (c *dctx) close() error {
 	if c.conn != nil {
 		c.conn.Close()
-		c.conn = nil
 	}
 	return nil
 }

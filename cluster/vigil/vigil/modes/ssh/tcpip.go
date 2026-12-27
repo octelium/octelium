@@ -24,8 +24,10 @@ import (
 	"time"
 
 	"github.com/octelium/octelium/apis/main/corev1"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/otelutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/logentry"
+	"github.com/octelium/octelium/cluster/vigil/vigil/metricutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes"
 	"github.com/pkg/errors"
 	"go.uber.org/zap"
@@ -56,7 +58,7 @@ func (c *dctx) handleDirectTCPIP(_ context.Context, nch ssh.NewChannel) {
 
 	if svcCfg == nil || svcCfg.GetSsh() == nil || !svcCfg.GetSsh().EnableLocalPortForwarding {
 		zap.L().Debug("Handling TCPIP rejected since local port forwarding is not enabled", zap.String("id", c.id))
-		c.sshMetrics.AddChannel("direct-tcpip", "DENIED")
+		c.addChannel("direct-tcpip", metrics.OutcomeRejected)
 		nch.Reject(ssh.UnknownChannelType,
 			fmt.Sprintf("Channel type: %s is unsupported", nch.ChannelType()))
 		return
@@ -70,7 +72,7 @@ func (c *dctx) handleDirectTCPIP(_ context.Context, nch ssh.NewChannel) {
 	if err := ssh.Unmarshal(nch.ExtraData(), tcpIPReq); err != nil {
 		zap.L().Debug("Could not parse Direct TCP_IP request",
 			zap.String("id", c.id), zap.Error(err))
-		c.sshMetrics.AddChannel("direct-tcpip", "DENIED")
+		c.addChannel("direct-tcpip", metrics.OutcomeRejected)
 		nch.Reject(ssh.Prohibited, "invalid direct-tcpip request")
 		return
 	}
@@ -79,12 +81,10 @@ func (c *dctx) handleDirectTCPIP(_ context.Context, nch ssh.NewChannel) {
 	if err != nil {
 		zap.L().Debug("Could not accept the new channel",
 			zap.String("id", c.id), zap.Error(err))
-		c.sshMetrics.AddChannel("direct-tcpip", "DENIED")
+		c.addChannel("direct-tcpip", metrics.OutcomeFailure)
 		return
 	}
 	defer ch.Close()
-
-	c.sshMetrics.AddChannel("direct-tcpip", "ALLOWED")
 
 	remoteAddr := net.JoinHostPort(tcpIPReq.Host, fmt.Sprintf("%d", tcpIPReq.Port))
 
@@ -95,11 +95,13 @@ func (c *dctx) handleDirectTCPIP(_ context.Context, nch ssh.NewChannel) {
 	if err != nil {
 		zap.L().Debug("Could not connect to remote addr",
 			zap.String("id", c.id), zap.String("addr", remoteAddr), zap.Error(err))
+		c.addChannel("direct-tcpip", metrics.OutcomeFailure)
 		c.setLogDirectTCPIPStart(startTime, tcpIPReq, true)
 		return
 	}
 	defer conn.Close()
 
+	c.addChannel("direct-tcpip", metrics.OutcomeSuccess)
 	c.setLogDirectTCPIPStart(startTime, tcpIPReq, false)
 
 	errCh := make(chan error, 2)
@@ -111,9 +113,8 @@ func (c *dctx) handleDirectTCPIP(_ context.Context, nch ssh.NewChannel) {
 			errCh <- err
 		}()
 
-		var n int64
-		n, err = io.Copy(ch, conn)
-		c.commonMetrics.AddBytesTransferred(n, 0)
+		mult := io.MultiWriter(ch, metricutils.BytesWriter(c.metrics.AddSentBytes))
+		_, err = io.Copy(mult, conn)
 	}()
 
 	go func() {
@@ -123,9 +124,8 @@ func (c *dctx) handleDirectTCPIP(_ context.Context, nch ssh.NewChannel) {
 			errCh <- err
 		}()
 
-		var n int64
-		n, err = io.Copy(conn, ch)
-		c.commonMetrics.AddBytesTransferred(0, n)
+		mult := io.MultiWriter(conn, metricutils.BytesWriter(c.metrics.AddReceivedBytes))
+		_, err = io.Copy(mult, ch)
 	}()
 
 	zap.L().Debug("Waiting for port forwarding to close", zap.String("id", c.id))

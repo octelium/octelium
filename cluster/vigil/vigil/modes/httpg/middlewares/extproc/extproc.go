@@ -32,6 +32,7 @@ import (
 	extprocsvc "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/cluster/common/celengine"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares/commonplugin"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
@@ -81,10 +82,14 @@ type extProcClient struct {
 }
 
 type clientInfo struct {
-	c        extprocsvc.ExternalProcessor_ProcessClient
-	plugin   *corev1.Service_Spec_Config_HTTP_Plugin_ExtProc
-	duration time.Duration
-	cancelFn context.CancelFunc
+	c          extprocsvc.ExternalProcessor_ProcessClient
+	httpPlugin ucorev1.HTTPPlugin
+	plugin     *corev1.Service_Spec_Config_HTTP_Plugin_ExtProc
+	duration   time.Duration
+	cancelFn   context.CancelFunc
+
+	isResponseProcessed bool
+	isResponseModified  bool
 }
 
 const maxBodySize = 32 * 1024 * 1024
@@ -131,7 +136,7 @@ func (m *middleware) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 
 			c, err := m.getClient(plugin.GetExtProc())
 			if err != nil {
-				m.handleError(rw, err)
+				m.handlePluginError(ctx, rw, reqCtx, plugin, metrics.PluginLegRequest, err)
 				return
 			}
 
@@ -159,24 +164,25 @@ func (m *middleware) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 			case <-ctx.Done():
 				timer.Stop()
 				cancelFn()
-				m.handleError(rw, ctx.Err())
+				m.handlePluginError(ctx, rw, reqCtx, plugin, metrics.PluginLegRequest, ctx.Err())
 				return
 			case <-timer.C:
 				cancelFn()
-				m.handleError(rw, errors.Errorf("open stream timeout"))
+				m.handlePluginError(ctx, rw, reqCtx, plugin, metrics.PluginLegRequest, errors.Errorf("open stream timeout"))
 				return
 			}
 			if err != nil {
 				cancelFn()
-				m.handleError(rw, err)
+				m.handlePluginError(ctx, rw, reqCtx, plugin, metrics.PluginLegRequest, err)
 				return
 			}
 
 			clientInfos = append(clientInfos, &clientInfo{
-				c:        client,
-				plugin:   plugin.GetExtProc(),
-				duration: duration,
-				cancelFn: cancelFn,
+				c:          client,
+				httpPlugin: plugin,
+				plugin:     plugin.GetExtProc(),
+				duration:   duration,
+				cancelFn:   cancelFn,
 			})
 		default:
 			continue
@@ -206,12 +212,15 @@ func (m *middleware) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	}
 
 	for _, c := range clientInfos {
+		var isProcessed, isModified bool
+
 		if c.plugin.ProcessingMode == nil ||
 			c.plugin.ProcessingMode.RequestHeaderMode ==
 				corev1.Service_Spec_Config_HTTP_Plugin_ExtProc_ProcessingMode_HEADER_SEND_MODE_UNSET ||
 			c.plugin.ProcessingMode.RequestHeaderMode ==
 				corev1.Service_Spec_Config_HTTP_Plugin_ExtProc_ProcessingMode_SEND {
 
+			isProcessed = true
 			msg, err := c.process(ctx, &extprocsvc.ProcessingRequest{
 				MetadataContext: metadataContext,
 				Request: &extprocsvc.ProcessingRequest_RequestHeaders{
@@ -221,7 +230,7 @@ func (m *middleware) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 				},
 			})
 			if err != nil {
-				m.handleError(rw, err)
+				m.handlePluginError(ctx, rw, reqCtx, c.httpPlugin, metrics.PluginLegRequest, err)
 				return
 			}
 
@@ -229,11 +238,12 @@ func (m *middleware) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 			case *extprocsvc.ProcessingResponse_RequestHeaders:
 				resp := msg.GetRequestHeaders()
 				if resp == nil {
-					m.handleError(rw, errors.Errorf("nil extProc response"))
+					m.handlePluginError(ctx, rw, reqCtx, c.httpPlugin, metrics.PluginLegRequest, errors.Errorf("nil extProc response"))
 					return
 				}
 				if resp != nil && resp.Response != nil && resp.Response.HeaderMutation != nil {
 					mut := resp.Response.HeaderMutation
+					isModified = isModified || isHeaderMutation(mut)
 					for _, hdr := range mut.RemoveHeaders {
 						req.Header.Del(hdr)
 					}
@@ -246,10 +256,11 @@ func (m *middleware) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 					}
 				}
 			case *extprocsvc.ProcessingResponse_ImmediateResponse:
+				addImmediateResponseResult(reqCtx, c, metrics.PluginLegRequest, msg.GetImmediateResponse())
 				writeImmediateResponse(rw, msg.GetImmediateResponse())
 				return
 			default:
-				m.handleError(rw, errors.Errorf("unexpected extProc response"))
+				m.handlePluginError(ctx, rw, reqCtx, c.httpPlugin, metrics.PluginLegRequest, errors.Errorf("unexpected extProc response"))
 				return
 			}
 		}
@@ -257,6 +268,7 @@ func (m *middleware) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		if c.plugin.ProcessingMode != nil &&
 			c.plugin.ProcessingMode.RequestBodyMode ==
 				corev1.Service_Spec_Config_HTTP_Plugin_ExtProc_ProcessingMode_BUFFERED {
+			isProcessed = true
 			msg, err := c.process(ctx, &extprocsvc.ProcessingRequest{
 				MetadataContext: metadataContext,
 				Request: &extprocsvc.ProcessingRequest_RequestBody{
@@ -267,7 +279,7 @@ func (m *middleware) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 				},
 			})
 			if err != nil {
-				m.handleError(rw, err)
+				m.handlePluginError(ctx, rw, reqCtx, c.httpPlugin, metrics.PluginLegRequest, err)
 				return
 			}
 
@@ -275,13 +287,14 @@ func (m *middleware) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 			case *extprocsvc.ProcessingResponse_RequestBody:
 				resp := msg.GetRequestBody()
 				if resp == nil {
-					m.handleError(rw, errors.Errorf("nil extProc response"))
+					m.handlePluginError(ctx, rw, reqCtx, c.httpPlugin, metrics.PluginLegRequest, errors.Errorf("nil extProc response"))
 					return
 				}
 				if resp != nil && resp.Response != nil && resp.Response.BodyMutation != nil {
 					mut := resp.Response.BodyMutation
 					switch mut.Mutation.(type) {
 					case *extprocsvc.BodyMutation_Body:
+						isModified = true
 						if req.Body != nil {
 							req.Body.Close()
 						}
@@ -291,6 +304,7 @@ func (m *middleware) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 						req.ContentLength = int64(len(mut.GetBody()))
 						req.TransferEncoding = nil
 					case *extprocsvc.BodyMutation_ClearBody:
+						isModified = true
 						if req.Body != nil {
 							req.Body.Close()
 						}
@@ -303,36 +317,47 @@ func (m *middleware) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 					}
 				}
 			case *extprocsvc.ProcessingResponse_ImmediateResponse:
+				addImmediateResponseResult(reqCtx, c, metrics.PluginLegRequest, msg.GetImmediateResponse())
 				writeImmediateResponse(rw, msg.GetImmediateResponse())
 				return
 			default:
-				m.handleError(rw, errors.Errorf("unexpected extProc response"))
+				m.handlePluginError(ctx, rw, reqCtx, c.httpPlugin, metrics.PluginLegRequest, errors.Errorf("unexpected extProc response"))
 				return
 			}
 		}
 
+		if isProcessed {
+			addResult(reqCtx, c, metrics.PluginLegRequest, isModified)
+		}
 	}
 
 	responseCtx, cancelFn := context.WithCancel(ctx)
 	defer cancelFn()
 	crw := newResponseWriter(rw, isResponseBodyBuffered(clientInfos), cancelFn)
 	crw.processHeaders = func() bool {
-		resp, err := processResponseHeaders(responseCtx, clientInfos,
+		resp, c, err := processResponseHeaders(responseCtx, clientInfos,
 			metadataContext, crw.Header())
 		if err != nil {
-			m.handleError(rw, err)
+			addResponseResults(reqCtx, clientInfos, c)
+			m.handlePluginError(ctx, rw, reqCtx, c.httpPlugin, metrics.PluginLegResponse, err)
 			return false
 		}
 		if resp != nil {
+			addResponseResults(reqCtx, clientInfos, c)
+			addImmediateResponseResult(reqCtx, c, metrics.PluginLegResponse, resp)
 			writeImmediateResponse(rw, resp)
 			return false
+		}
+		if !crw.buffering {
+			addResponseResults(reqCtx, clientInfos, nil)
 		}
 		return true
 	}
 	crw.closeFn = closeGRPC
 	m.next.ServeHTTP(crw, req.WithContext(responseCtx))
 	if crw.err != nil {
-		m.handleError(rw, crw.err)
+		addResponseResults(reqCtx, clientInfos, clientInfos[0])
+		m.handlePluginError(ctx, rw, reqCtx, clientInfos[0].httpPlugin, metrics.PluginLegResponse, crw.err)
 		return
 	}
 	if !crw.buffering {
@@ -347,6 +372,7 @@ func (m *middleware) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 		if c.plugin.ProcessingMode != nil &&
 			c.plugin.ProcessingMode.ResponseBodyMode ==
 				corev1.Service_Spec_Config_HTTP_Plugin_ExtProc_ProcessingMode_BUFFERED {
+			c.isResponseProcessed = true
 			msg, err := c.process(ctx, &extprocsvc.ProcessingRequest{
 				MetadataContext: metadataContext,
 				Request: &extprocsvc.ProcessingRequest_ResponseBody{
@@ -357,7 +383,8 @@ func (m *middleware) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 				},
 			})
 			if err != nil {
-				m.handleError(rw, err)
+				addResponseResults(reqCtx, clientInfos, c)
+				m.handlePluginError(ctx, rw, reqCtx, c.httpPlugin, metrics.PluginLegResponse, err)
 				return
 			}
 
@@ -365,12 +392,14 @@ func (m *middleware) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 			case *extprocsvc.ProcessingResponse_ResponseBody:
 				resp := msg.GetResponseBody()
 				if resp == nil {
-					m.handleError(rw, errors.Errorf("nil extProc response"))
+					addResponseResults(reqCtx, clientInfos, c)
+					m.handlePluginError(ctx, rw, reqCtx, c.httpPlugin, metrics.PluginLegResponse, errors.Errorf("nil extProc response"))
 					return
 				}
 
 				if resp != nil && resp.Response != nil && resp.Response.HeaderMutation != nil {
 					mut := resp.Response.HeaderMutation
+					c.isResponseModified = c.isResponseModified || isHeaderMutation(mut)
 					for _, hdr := range mut.RemoveHeaders {
 						crw.Header().Del(hdr)
 					}
@@ -388,28 +417,36 @@ func (m *middleware) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 					switch mut.Mutation.(type) {
 					case *extprocsvc.BodyMutation_Body:
 						if len(mut.GetBody()) > maxBodySize {
-							m.handleError(rw, errBodyTooLarge)
+							addResponseResults(reqCtx, clientInfos, c)
+							m.handlePluginError(ctx, rw, reqCtx, c.httpPlugin, metrics.PluginLegResponse, errBodyTooLarge)
 							return
 						}
 						crw.body.Reset()
 						crw.body.Write(mut.GetBody())
 						crw.isSet = true
+						c.isResponseModified = true
 					case *extprocsvc.BodyMutation_ClearBody:
 						crw.body.Reset()
 						crw.isSet = true
+						c.isResponseModified = true
 					default:
 					}
 				}
 			case *extprocsvc.ProcessingResponse_ImmediateResponse:
+				addResponseResults(reqCtx, clientInfos, c)
+				addImmediateResponseResult(reqCtx, c, metrics.PluginLegResponse, msg.GetImmediateResponse())
 				writeImmediateResponse(rw, msg.GetImmediateResponse())
 				return
 			default:
-				m.handleError(rw, errors.Errorf("unexpected extProc response"))
+				addResponseResults(reqCtx, clientInfos, c)
+				m.handlePluginError(ctx, rw, reqCtx, c.httpPlugin, metrics.PluginLegResponse, errors.Errorf("unexpected extProc response"))
 				return
 			}
 		}
 
 	}
+
+	addResponseResults(reqCtx, clientInfos, nil)
 
 	{
 		if req.Method != http.MethodHead {
@@ -570,6 +607,49 @@ func (m *middleware) handleError(rw http.ResponseWriter, err error) {
 	http.Error(rw, "Octelium: external processor error", http.StatusBadGateway)
 }
 
+func (m *middleware) handlePluginError(ctx context.Context, rw http.ResponseWriter,
+	reqCtx *middlewares.RequestContext, plugin ucorev1.HTTPPlugin, leg string, err error) {
+	if ctx.Err() == nil {
+		commonplugin.AddResult(reqCtx, plugin, leg, metrics.PluginResultErrorDenied)
+	}
+
+	m.handleError(rw, err)
+}
+
+func isHeaderMutation(mut *extprocsvc.HeaderMutation) bool {
+	return len(mut.GetSetHeaders()) > 0 || len(mut.GetRemoveHeaders()) > 0
+}
+
+func addResult(reqCtx *middlewares.RequestContext, c *clientInfo, leg string, isModified bool) {
+	result := metrics.PluginResultPassed
+	if isModified {
+		result = metrics.PluginResultModified
+	}
+
+	commonplugin.AddResult(reqCtx, c.httpPlugin, leg, result)
+}
+
+func addResponseResults(reqCtx *middlewares.RequestContext, clientInfos []*clientInfo, last *clientInfo) {
+	for _, c := range clientInfos {
+		if c.isResponseProcessed && c != last {
+			addResult(reqCtx, c, metrics.PluginLegResponse, c.isResponseModified)
+		}
+	}
+}
+
+func addImmediateResponseResult(reqCtx *middlewares.RequestContext, c *clientInfo,
+	leg string, resp *extprocsvc.ImmediateResponse) {
+	commonplugin.AddResponseResult(reqCtx, c.httpPlugin, leg, getImmediateResponseStatusCode(resp))
+}
+
+func getImmediateResponseStatusCode(resp *extprocsvc.ImmediateResponse) int {
+	if code := int(resp.GetStatus().GetCode()); code >= 200 && code < 600 {
+		return code
+	}
+
+	return http.StatusForbidden
+}
+
 func writeImmediateResponse(rw http.ResponseWriter, resp *extprocsvc.ImmediateResponse) {
 	for k := range rw.Header() {
 		rw.Header().Del(k)
@@ -591,11 +671,7 @@ func writeImmediateResponse(rw http.ResponseWriter, resp *extprocsvc.ImmediateRe
 		}
 	}
 	rw.Header().Set("Server", "octelium")
-	if resp.Status != nil && resp.Status.Code >= 200 && resp.Status.Code < 600 {
-		rw.WriteHeader(int(resp.Status.Code))
-	} else {
-		rw.WriteHeader(http.StatusForbidden)
-	}
+	rw.WriteHeader(getImmediateResponseStatusCode(resp))
 	rw.Write(resp.Body)
 }
 
@@ -611,7 +687,7 @@ func isResponseBodyBuffered(clientInfos []*clientInfo) bool {
 }
 
 func processResponseHeaders(ctx context.Context, clientInfos []*clientInfo,
-	metadataContext *envoycore.Metadata, headers http.Header) (*extprocsvc.ImmediateResponse, error) {
+	metadataContext *envoycore.Metadata, headers http.Header) (*extprocsvc.ImmediateResponse, *clientInfo, error) {
 	for _, c := range clientInfos {
 		if c.plugin.ProcessingMode != nil &&
 			c.plugin.ProcessingMode.ResponseHeaderMode !=
@@ -632,6 +708,7 @@ func processResponseHeaders(ctx context.Context, clientInfos []*clientInfo,
 			})
 		}
 
+		c.isResponseProcessed = true
 		msg, err := c.process(ctx, &extprocsvc.ProcessingRequest{
 			MetadataContext: metadataContext,
 			Request: &extprocsvc.ProcessingRequest_ResponseHeaders{
@@ -641,17 +718,18 @@ func processResponseHeaders(ctx context.Context, clientInfos []*clientInfo,
 			},
 		})
 		if err != nil {
-			return nil, err
+			return nil, c, err
 		}
 
 		switch msg.Response.(type) {
 		case *extprocsvc.ProcessingResponse_ResponseHeaders:
 			resp := msg.GetResponseHeaders()
 			if resp == nil {
-				return nil, errors.Errorf("nil extProc response")
+				return nil, c, errors.Errorf("nil extProc response")
 			}
 			if resp != nil && resp.Response != nil && resp.Response.HeaderMutation != nil {
 				mut := resp.Response.HeaderMutation
+				c.isResponseModified = c.isResponseModified || isHeaderMutation(mut)
 				for _, hdr := range mut.RemoveHeaders {
 					headers.Del(hdr)
 				}
@@ -664,12 +742,12 @@ func processResponseHeaders(ctx context.Context, clientInfos []*clientInfo,
 				}
 			}
 		case *extprocsvc.ProcessingResponse_ImmediateResponse:
-			return msg.GetImmediateResponse(), nil
+			return msg.GetImmediateResponse(), c, nil
 		default:
-			return nil, errors.Errorf("unexpected extProc response")
+			return nil, c, errors.Errorf("unexpected extProc response")
 		}
 	}
-	return nil, nil
+	return nil, nil, nil
 }
 
 type responseWriter struct {

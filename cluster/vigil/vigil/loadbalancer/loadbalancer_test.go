@@ -783,7 +783,8 @@ func TestSetUpstreamSession(t *testing.T) {
 		},
 	})
 	assert.NotNil(t, err)
-	assert.Equal(t, ErrNoUpstream, err)
+	assert.ErrorIs(t, err, ErrNoUpstream)
+	assert.ErrorIs(t, err, ErrSessionNotConnected)
 
 	lb.SetSession(usr.Session)
 
@@ -804,7 +805,8 @@ func TestSetUpstreamSession(t *testing.T) {
 		},
 	})
 	assert.NotNil(t, err)
-	assert.Equal(t, ErrNoUpstream, err)
+	assert.ErrorIs(t, err, ErrNoUpstream)
+	assert.ErrorIs(t, err, ErrSessionNotConnected)
 }
 
 func TestUpstreamGetPath(t *testing.T) {

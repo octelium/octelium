@@ -28,6 +28,7 @@ import (
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares/lua/modules/regexp"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares/lua/modules/strings"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares/lua/modules/table"
+	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	lua "github.com/yuin/gopher-lua"
 	"go.uber.org/zap"
 )
@@ -50,9 +51,10 @@ type luaCtx struct {
 	fnProto      *lua.FunctionProto
 	reqCtxLValue lua.LValue
 	isExit       bool
+	isModified   bool
 
-	pluginName string
-	timeout    time.Duration
+	plugin  ucorev1.HTTPPlugin
+	timeout time.Duration
 
 	hasOnRequest  bool
 	hasOnResponse bool
@@ -60,12 +62,12 @@ type luaCtx struct {
 }
 
 type newCtxOpts struct {
-	req        *http.Request
-	rw         *responseWriter
-	fnProto    *lua.FunctionProto
-	reqCtxMap  map[string]any
-	pluginName string
-	timeout    time.Duration
+	req       *http.Request
+	rw        *responseWriter
+	fnProto   *lua.FunctionProto
+	reqCtxMap map[string]any
+	plugin    ucorev1.HTTPPlugin
+	timeout   time.Duration
 }
 
 var schemaCache = jsonschemautils.NewCache()
@@ -73,11 +75,11 @@ var schemaCache = jsonschemautils.NewCache()
 func newCtx(o *newCtxOpts) (*luaCtx, error) {
 
 	ret := &luaCtx{
-		req:        o.req,
-		rw:         o.rw,
-		fnProto:    o.fnProto,
-		pluginName: o.pluginName,
-		timeout:    o.timeout,
+		req:     o.req,
+		rw:      o.rw,
+		fnProto: o.fnProto,
+		plugin:  o.plugin,
+		timeout: o.timeout,
 	}
 	if ret.timeout <= 0 {
 		ret.timeout = defaultPhaseTimeout
@@ -138,6 +140,7 @@ func (c *luaCtx) callHook(name string) error {
 	}
 
 	startedAt := time.Now()
+	c.isModified = false
 
 	err := c.withBudget(func() error {
 		c.state.Push(f)

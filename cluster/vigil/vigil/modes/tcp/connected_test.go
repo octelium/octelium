@@ -133,7 +133,7 @@ func TestTCPConnectedLogTLS(t *testing.T) {
 			reqCtx := &corev1.RequestContext{
 				Service: svc, Session: &corev1.Session{Metadata: &metav1.Metadata{Uid: "session"}},
 			}
-			d := newDctx(ctx, downstream, reqCtx, &coctovigilv1.AuthenticateAndAuthorizeResponse{RequestContext: reqCtx})
+			d := newDctx(ctx, downstream, reqCtx, &coctovigilv1.AuthenticateAndAuthorizeResponse{RequestContext: reqCtx}, nil)
 			startTime := time.Now().Add(-time.Second)
 			done := make(chan struct{})
 			go func() {

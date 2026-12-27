@@ -29,6 +29,7 @@ import (
 	"github.com/octelium/octelium/apis/cluster/coctovigilv1"
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/cluster/common/celengine"
+	"github.com/octelium/octelium/cluster/vigil/vigil/metricutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/httputils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares/commonguardrail"
@@ -76,6 +77,8 @@ type pluginOpts struct {
 	embedding    *fakeEmbeddings
 	embeddingCfg *corev1.Service_Spec_Config_LLM_Embedding
 	configName   string
+
+	metrics *metricutils.ServiceMetrics
 }
 
 func newPlugin(name string,
@@ -241,6 +244,7 @@ func servePlugins(t *testing.T, o *pluginOpts) *pluginResult {
 		LLM:               llmReq,
 		DownstreamRequest: downstreamReq,
 		DownstreamInfo:    downstreamInfo,
+		Metrics:           o.metrics,
 	}
 	reqCtx.SetBodyDigest()
 	reqCtx.SetReqCtxMap()

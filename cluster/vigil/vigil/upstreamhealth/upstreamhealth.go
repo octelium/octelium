@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/octelium/octelium/apis/main/corev1"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/rscutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/metricutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/secretman"
@@ -57,7 +58,6 @@ func (s State) String() string {
 }
 
 type Opts struct {
-	Service   *corev1.Service
 	SecretMan *secretman.SecretManager
 	Domain    string
 }
@@ -67,7 +67,6 @@ type Checker struct {
 	cancelFn  context.CancelFunc
 	secretMan *secretman.SecretManager
 	domain    string
-	metrics   *metricutils.UpstreamHealthMetrics
 	sem       chan struct{}
 	wg        sync.WaitGroup
 
@@ -106,7 +105,7 @@ type targetSpec struct {
 	configNames []string
 }
 
-func New(ctx context.Context, opts *Opts) (*Checker, error) {
+func New(ctx context.Context, opts *Opts) *Checker {
 	ctx, cancelFn := context.WithCancel(ctx)
 
 	ret := &Checker{
@@ -119,14 +118,9 @@ func New(ctx context.Context, opts *Opts) (*Checker, error) {
 	}
 	ret.snapshot.Store(&snapshot{})
 
-	var err error
-	ret.metrics, err = metricutils.NewUpstreamHealthMetrics(ctx, opts.Service, ret.getUnhealthyCount)
-	if err != nil {
-		cancelFn()
-		return nil, err
-	}
+	metrics.UpstreamEndpointUnhealthyCount.Observe(ret.observeUnhealthyCount)
 
-	return ret, nil
+	return ret
 }
 
 func (c *Checker) Reconcile(svc *corev1.Service) {
@@ -239,24 +233,24 @@ func (c *Checker) Close() {
 	c.mu.Unlock()
 
 	c.wg.Wait()
-
-	if err := c.metrics.Close(); err != nil {
-		zap.L().Debug("Could not close the upstream health metrics", zap.Error(err))
-	}
 }
 
-func (c *Checker) getUnhealthyCount() int64 {
+func (c *Checker) observeUnhealthyCount(observe metrics.ObserveFn[int64]) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
-	var ret int64
+	var svc *corev1.Service
+	var count int64
 	for _, t := range c.targets {
+		svc = t.spec.Load().svc
 		if State(t.state.Load()) == StateUnhealthy {
-			ret++
+			count++
 		}
 	}
 
-	return ret
+	if svc != nil {
+		observe(count, metricutils.GetServiceAttributes(svc)...)
+	}
 }
 
 func (c *Checker) startTarget(fingerprint string, spec *targetSpec) *target {
@@ -327,13 +321,17 @@ func (c *Checker) setResult(t *target, spec *targetSpec, err error) {
 		t.successes = 0
 	}
 
-	result := "SUCCESS"
+	outcome := metrics.OutcomeSuccess
 	if !isSuccess {
-		result = "FAILURE"
+		outcome = metrics.OutcomeFailure
 	}
 
+	attrs := metricutils.GetServiceAttributes(spec.svc)
 	for _, name := range spec.configNames {
-		c.metrics.AddHealthCheck(name, result)
+		metrics.UpstreamHealthChecks.Add(context.Background(), 1,
+			append(slices.Clone(attrs),
+				metrics.AttrServiceConfig.String(name),
+				metrics.AttrOutcome.String(outcome))...)
 	}
 
 	cur := State(t.state.Load())

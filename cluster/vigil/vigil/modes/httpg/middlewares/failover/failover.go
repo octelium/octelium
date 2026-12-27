@@ -24,7 +24,6 @@ import (
 
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/cluster/vigil/vigil/loadbalancer"
-	"github.com/octelium/octelium/cluster/vigil/vigil/metricutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares/llm"
 	"github.com/octelium/octelium/cluster/vigil/vigil/vcache"
@@ -56,16 +55,14 @@ type middleware struct {
 	next      http.Handler
 	vCache    *vcache.Cache
 	lbManager *loadbalancer.LBManager
-	metrics   *metricutils.CommonMetrics
 }
 
 func New(ctx context.Context, next http.Handler, vCache *vcache.Cache,
-	lbManager *loadbalancer.LBManager, metrics *metricutils.CommonMetrics) (http.Handler, error) {
+	lbManager *loadbalancer.LBManager) (http.Handler, error) {
 	return &middleware{
 		next:      next,
 		vCache:    vCache,
 		lbManager: lbManager,
-		metrics:   metrics,
 	}, nil
 }
 
@@ -108,8 +105,11 @@ func (m *middleware) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		}
 
 		if !m.isAvailable(reqCtx.Service, cand) {
-			m.addFailedAttempt(reqCtx, cand,
-				corev1.AccessLog_Entry_Common_Upstream_Attempt_UNAVAILABLE, 0)
+			result := corev1.AccessLog_Entry_Common_Upstream_Attempt_UNAVAILABLE
+			addFailedAttempt(reqCtx, cand, result, 0)
+			if i < len(p.candidates)-1 {
+				reqCtx.Metrics.AddUpstreamFailover(cand.name, result.String())
+			}
 			continue
 		}
 
@@ -154,10 +154,14 @@ func (m *middleware) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			zap.String("outcome", outcome.Kind.String()),
 			zap.Int("statusCode", outcome.StatusCode))
 
-		m.addFailedAttempt(reqCtx, cand, getAttemptResult(&outcome), outcome.StatusCode)
+		result := getAttemptResult(&outcome)
+		addFailedAttempt(reqCtx, cand, result, outcome.StatusCode)
+		reqCtx.Metrics.AddUpstreamFailover(cand.name, result.String())
 	}
 
 	reqCtx.Upstream.ConfigName = ""
+	reqCtx.SetUpstreamStarted()
+	reqCtx.SetUpstreamError(middlewares.UpstreamOutcomeNoUpstream, loadbalancer.ErrNoHealthyUpstream)
 	WriteUnavailable(w, reqCtx)
 }
 
@@ -248,7 +252,7 @@ func (m *middleware) hasAvailableAfter(svc *corev1.Service, p *plan, idx int) bo
 	return false
 }
 
-func (m *middleware) addFailedAttempt(reqCtx *middlewares.RequestContext, cand *candidate,
+func addFailedAttempt(reqCtx *middlewares.RequestContext, cand *candidate,
 	result corev1.AccessLog_Entry_Common_Upstream_Attempt_Result, statusCode int) {
 	reqCtx.Upstream.FailedAttempts = append(reqCtx.Upstream.FailedAttempts,
 		&corev1.AccessLog_Entry_Common_Upstream_Attempt{
@@ -256,10 +260,6 @@ func (m *middleware) addFailedAttempt(reqCtx *middlewares.RequestContext, cand *
 			Result:     result,
 			StatusCode: int32(statusCode),
 		})
-
-	if m.metrics != nil {
-		m.metrics.AddUpstreamFailover(cand.name, result.String())
-	}
 }
 
 func getFailover(svc *corev1.Service,

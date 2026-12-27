@@ -40,6 +40,8 @@ import (
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/admin"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/user"
+	"github.com/octelium/octelium/cluster/common/metrics"
+	"github.com/octelium/octelium/cluster/common/metrics/metricstest"
 	"github.com/octelium/octelium/cluster/common/ocrypto"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/tests"
@@ -54,23 +56,8 @@ import (
 	"github.com/octelium/octelium/pkg/utils/utilrand"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.opentelemetry.io/otel"
-	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
-	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"google.golang.org/grpc"
 )
-
-func setTestMeterProvider(t *testing.T) *sdkmetric.ManualReader {
-	prevProvider := otel.GetMeterProvider()
-	t.Cleanup(func() {
-		otel.SetMeterProvider(prevProvider)
-	})
-
-	reader := sdkmetric.NewManualReader()
-	otel.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)))
-
-	return reader
-}
 
 func TestTarget(t *testing.T) {
 	for _, tc := range []struct {
@@ -92,7 +79,6 @@ func TestTarget(t *testing.T) {
 			assert.Equal(t, tc.want, got.addr)
 			assert.Equal(t, tc.typ, got.toRequestAddressType())
 			assert.NotEmpty(t, got.toLogAddressType().String())
-			assert.NotEmpty(t, got.metricAddressType())
 			request := (&Server{}).getDownstreamReq(t.Context(), nil, got)
 			assert.Equal(t, got.host, request.Request.GetSocks5().GetConnect().Host)
 			assert.Equal(t, uint32(got.port), request.Request.GetSocks5().GetConnect().Port)
@@ -163,41 +149,6 @@ func TestEmbeddedSessionInvalid(t *testing.T) {
 			Payload: map[string]string{"username": "root"},
 		},
 	}))
-}
-
-func findSumDataPointByState(t *testing.T, rm *metricdata.ResourceMetrics, name, state string) (metricdata.DataPoint[int64], bool) {
-	for _, sm := range rm.ScopeMetrics {
-		for _, m := range sm.Metrics {
-			if m.Name != name {
-				continue
-			}
-			sum, ok := m.Data.(metricdata.Sum[int64])
-			assert.True(t, ok, name)
-			for _, dp := range sum.DataPoints {
-				stateVal, ok := dp.Attributes.Value("state")
-				if ok && stateVal.AsString() == state {
-					return dp, true
-				}
-			}
-		}
-	}
-	return metricdata.DataPoint[int64]{}, false
-}
-
-func findSumDataPoint(t *testing.T, rm *metricdata.ResourceMetrics, name string) metricdata.DataPoint[int64] {
-	for _, sm := range rm.ScopeMetrics {
-		for _, m := range sm.Metrics {
-			if m.Name != name {
-				continue
-			}
-			sum, ok := m.Data.(metricdata.Sum[int64])
-			assert.True(t, ok, name)
-			assert.Len(t, sum.DataPoints, 1)
-			return sum.DataPoints[0]
-		}
-	}
-	t.Fatalf("metric %s not found", name)
-	return metricdata.DataPoint[int64]{}
 }
 
 type echoServer struct {
@@ -387,7 +338,7 @@ func TestServer(t *testing.T) {
 	secretMan, err := secretman.New(ctx, fakeC.OcteliumC, vCache)
 	assert.Nil(t, err)
 
-	metricsReader := setTestMeterProvider(t)
+	metricsReader := metricstest.New(t)
 
 	srv, err := New(ctx, &modes.Opts{
 		OcteliumC:  fakeC.OcteliumC,
@@ -411,12 +362,7 @@ func TestServer(t *testing.T) {
 	}
 
 	{
-		var rm metricdata.ResourceMetrics
-		assert.Nil(t, metricsReader.Collect(ctx, &rm))
-
-		dp, found := findSumDataPointByState(t, &rm, "req.total", "DENIED")
-		assert.True(t, found)
-		assert.True(t, dp.Value > 0)
+		assert.Equal(t, 1.0, metricsReader.GetValue(metrics.AccessDecisions.Definition, metrics.AttrDecision.String(metrics.DecisionUnauthenticated)))
 	}
 
 	usr, err := tstuser.NewUser(fakeC.OcteliumC, adminSrv, usrSrv, nil)
@@ -455,18 +401,12 @@ func TestServer(t *testing.T) {
 	time.Sleep(1 * time.Second)
 
 	{
-		var rm metricdata.ResourceMetrics
-		assert.Nil(t, metricsReader.Collect(ctx, &rm))
-
-		dp, found := findSumDataPointByState(t, &rm, "req.total", "ALLOWED")
-		assert.True(t, found)
-		assert.Equal(t, int64(1), dp.Value)
-
-		sentDP := findSumDataPoint(t, &rm, "req.bytes_sent")
-		assert.True(t, sentDP.Value > 0)
-
-		receivedDP := findSumDataPoint(t, &rm, "req.bytes_received")
-		assert.True(t, receivedDP.Value > 0)
+		assert.Equal(t, 1.0, metricsReader.GetValue(metrics.AccessDecisions.Definition, metrics.AttrDecision.String(metrics.DecisionAllowed)))
+		assert.Equal(t, 1.0, metricsReader.GetValue(metrics.UpstreamRequests.Definition, metrics.AttrOutcome.String(metrics.OutcomeSuccess)))
+		assert.Equal(t, 0.0, metricsReader.GetValue(metrics.AccessSessionActive.Definition))
+		assert.Equal(t, 1, metricsReader.GetCount(metrics.AccessSessionDuration.Definition))
+		assert.True(t, metricsReader.GetValue(metrics.AccessIO.Definition, metrics.AttrNetworkIODirection.String(metrics.NetworkIODirectionTransmit)) > 0)
+		assert.True(t, metricsReader.GetValue(metrics.AccessIO.Definition, metrics.AttrNetworkIODirection.String(metrics.NetworkIODirectionReceive)) > 0)
 	}
 
 	{

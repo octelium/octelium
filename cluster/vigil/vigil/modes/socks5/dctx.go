@@ -29,6 +29,7 @@ import (
 	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/loadbalancer"
 	"github.com/octelium/octelium/cluster/vigil/vigil/logentry"
+	"github.com/octelium/octelium/cluster/vigil/vigil/metricutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/secretman"
 )
 
@@ -55,6 +56,8 @@ type dctx struct {
 
 	upstreamHost string
 	upstreamPort int
+
+	metrics *metricutils.ServiceMetrics
 }
 
 func newDctx(
@@ -65,6 +68,7 @@ func newDctx(
 	authResp *coctovigilv1.AuthenticateAndAuthorizeResponse,
 	svcConfig *corev1.Service_Spec_Config,
 	upstreamSession *corev1.Session,
+	metrics *metricutils.ServiceMetrics,
 ) *dctx {
 	return &dctx{
 		network:          logentry.GetNetwork(conn.RemoteAddr()),
@@ -79,13 +83,13 @@ func newDctx(
 		svcConfig:        svcConfig,
 		authResp:         authResp,
 		upstreamSession:  upstreamSession,
+		metrics:          metrics,
 	}
 }
 
 func (c *dctx) close() error {
 	if c.conn != nil {
 		c.conn.Close()
-		c.conn = nil
 	}
 	return nil
 }

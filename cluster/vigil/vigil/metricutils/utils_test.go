@@ -18,34 +18,53 @@ package metricutils
 
 import (
 	"context"
+	"crypto/tls"
+	"crypto/x509"
 	"fmt"
-	"math"
+	"io"
+	"net"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/octelium/octelium/apis/cluster/coctovigilv1"
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
+	"github.com/octelium/octelium/cluster/common/metrics"
+	"github.com/octelium/octelium/cluster/common/metrics/metricstest"
+	"github.com/octelium/octelium/cluster/vigil/vigil/loadbalancer"
+	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
-	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/metric"
-	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
-	"go.opentelemetry.io/otel/sdk/metric/metricdata"
+	"golang.org/x/net/http2"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
-func newTestSvc() *corev1.Service {
+func newTestSvc(mode corev1.Service_Spec_Mode) *corev1.Service {
 	return &corev1.Service{
 		Metadata: &metav1.Metadata{
-			Name: "svc1",
+			Name: "svc1.ns1",
 		},
-		Spec: &corev1.Service_Spec{},
+		Spec: &corev1.Service_Spec{
+			Mode: mode,
+		},
 		Status: &corev1.Service_Status{
 			NamespaceRef: &metav1.ObjectReference{Name: "ns1"},
 			RegionRef:    &metav1.ObjectReference{Name: "region1"},
 		},
 	}
+}
+
+func getAttributes(point *metricstest.Point) map[string]string {
+	ret := make(map[string]string)
+	for _, attr := range point.Attributes.ToSlice() {
+		ret[string(attr.Key)] = attr.Value.Emit()
+	}
+
+	return ret
 }
 
 func TestBoundedCardinalityConcurrent(t *testing.T) {
@@ -54,7 +73,7 @@ func TestBoundedCardinalityConcurrent(t *testing.T) {
 	for i := range 64 {
 		wg.Go(func() {
 			for range 16 {
-				got := b.Get(fmt.Sprintf("route-%d", i))
+				got := b.Get(fmt.Sprintf("route-%d", i), false)
 				assert.True(t, got == ValueOther || got == fmt.Sprintf("route-%d", i))
 			}
 		})
@@ -62,389 +81,503 @@ func TestBoundedCardinalityConcurrent(t *testing.T) {
 	wg.Wait()
 	assert.Len(t, b.vals, 8)
 	for value := range b.vals {
-		assert.Equal(t, value, b.Get(value))
+		assert.Equal(t, value, b.Get(value, false))
 	}
 	for _, max := range []int{0, -1} {
 		bounded := NewBoundedValues(max)
-		assert.Equal(t, "first", bounded.Get("first"))
-		assert.Equal(t, ValueOther, bounded.Get("second"))
+		assert.Equal(t, "first", bounded.Get("first", false))
+		assert.Equal(t, ValueOther, bounded.Get("second", false))
 	}
-	assert.Equal(t, "allowed", Bounded("allowed", map[string]struct{}{"allowed": {}}))
-	assert.Equal(t, ValueOther, Bounded("unknown", nil))
-	assert.Equal(t, ValueUnset, Bounded("", nil))
 	assert.Equal(t, "allowed", BoundedSlice("allowed", []string{"allowed"}))
 	assert.Equal(t, ValueOther, BoundedSlice("unknown", nil))
 	assert.Equal(t, ValueUnset, BoundedSlice("", nil))
 }
 
-func TestPacketCountersSkipNonPositiveValues(t *testing.T) {
-	reader := setTestMeterProvider(t)
-	m, err := NewCommonMetrics(t.Context(), newTestSvc())
-	assert.Nil(t, err)
-	m.AddPacketsTransferred(3, 5, metric.WithAttributes(attribute.String("state", "ALLOWED")))
-	m.AddPacketsTransferred(0, -1)
-	var rm metricdata.ResourceMetrics
-	assert.Nil(t, reader.Collect(t.Context(), &rm))
-	sent := findSumDataPoint(t, &rm, "req.packets_sent")
-	received := findSumDataPoint(t, &rm, "req.packets_received")
-	assert.Equal(t, int64(3), sent.Value)
-	assert.Equal(t, int64(5), received.Value)
-	value, ok := sent.Attributes.Value("state")
-	assert.True(t, ok)
-	assert.Equal(t, "ALLOWED", value.AsString())
-}
-
-func setTestMeterProvider(t *testing.T) *sdkmetric.ManualReader {
-	prevProvider := otel.GetMeterProvider()
-	t.Cleanup(func() {
-		otel.SetMeterProvider(prevProvider)
-	})
-
-	reader := sdkmetric.NewManualReader()
-	otel.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)))
-
-	return reader
-}
-
-func findSumDataPoint(t *testing.T, rm *metricdata.ResourceMetrics, name string) metricdata.DataPoint[int64] {
-	for _, sm := range rm.ScopeMetrics {
-		for _, m := range sm.Metrics {
-			if m.Name != name {
-				continue
-			}
-			sum, ok := m.Data.(metricdata.Sum[int64])
-			assert.True(t, ok, name)
-			assert.Len(t, sum.DataPoints, 1)
-			return sum.DataPoints[0]
-		}
-	}
-	t.Fatalf("metric %s not found", name)
-	return metricdata.DataPoint[int64]{}
-}
-
-func findHistogramDataPoint(t *testing.T, rm *metricdata.ResourceMetrics, name string) metricdata.HistogramDataPoint[float64] {
-	for _, sm := range rm.ScopeMetrics {
-		for _, m := range sm.Metrics {
-			if m.Name != name {
-				continue
-			}
-			his, ok := m.Data.(metricdata.Histogram[float64])
-			assert.True(t, ok, name)
-			assert.Len(t, his.DataPoints, 1)
-			return his.DataPoints[0]
-		}
-	}
-	t.Fatalf("metric %s not found", name)
-	return metricdata.HistogramDataPoint[float64]{}
-}
-
-func TestAtRequestEndWithAdditionalAttrs(t *testing.T) {
-	ctx := context.Background()
-	reader := setTestMeterProvider(t)
-
-	m, err := NewCommonMetrics(ctx, newTestSvc())
-	assert.Nil(t, err)
-
-	m.AtRequestStart()
-	m.AtRequestEnd(time.Now(), metric.WithAttributes(attribute.String("state", "DENIED")))
-
-	var rm metricdata.ResourceMetrics
-	assert.Nil(t, reader.Collect(ctx, &rm))
-
-	totalDP := findSumDataPoint(t, &rm, "req.total")
-	stateVal, ok := totalDP.Attributes.Value("state")
-	assert.True(t, ok)
-	assert.Equal(t, "DENIED", stateVal.AsString())
-
-	svcVal, ok := totalDP.Attributes.Value(attribute.Key(GetKey("name")))
-	assert.True(t, ok)
-	assert.Equal(t, "svc1", svcVal.AsString())
-
-	durationDP := findHistogramDataPoint(t, &rm, "req.duration")
-	stateVal2, ok := durationDP.Attributes.Value("state")
-	assert.True(t, ok)
-	assert.Equal(t, "DENIED", stateVal2.AsString())
-}
-
-func TestAtRequestEndWithoutAdditionalAttrs(t *testing.T) {
-	ctx := context.Background()
-	reader := setTestMeterProvider(t)
-
-	m, err := NewCommonMetrics(ctx, newTestSvc())
-	assert.Nil(t, err)
-
-	m.AtRequestStart()
-	m.AtRequestEnd(time.Now(), nil)
-
-	var rm metricdata.ResourceMetrics
-	assert.Nil(t, reader.Collect(ctx, &rm))
-
-	totalDP := findSumDataPoint(t, &rm, "req.total")
-	_, ok := totalDP.Attributes.Value("state")
-	assert.False(t, ok)
-
-	svcVal, ok := totalDP.Attributes.Value(attribute.Key(GetKey("name")))
-	assert.True(t, ok)
-	assert.Equal(t, "svc1", svcVal.AsString())
-}
-
-func TestAddBytesTransferred(t *testing.T) {
-	ctx := context.Background()
-	reader := setTestMeterProvider(t)
-
-	m, err := NewCommonMetrics(ctx, newTestSvc())
-	assert.Nil(t, err)
-
-	m.AddBytesTransferred(100, 42)
-
-	var rm metricdata.ResourceMetrics
-	assert.Nil(t, reader.Collect(ctx, &rm))
-
-	sentDP := findSumDataPoint(t, &rm, "req.bytes_sent")
-	assert.Equal(t, int64(100), sentDP.Value)
-
-	receivedDP := findSumDataPoint(t, &rm, "req.bytes_received")
-	assert.Equal(t, int64(42), receivedDP.Value)
-}
-
-func TestAddBytesTransferredSkipsZero(t *testing.T) {
-	ctx := context.Background()
-	reader := setTestMeterProvider(t)
-
-	m, err := NewCommonMetrics(ctx, newTestSvc())
-	assert.Nil(t, err)
-
-	m.AddBytesTransferred(0, 0)
-
-	var rm metricdata.ResourceMetrics
-	assert.Nil(t, reader.Collect(ctx, &rm))
-
-	for _, sm := range rm.ScopeMetrics {
-		for _, mt := range sm.Metrics {
-			assert.NotEqual(t, "req.bytes_sent", mt.Name)
-			assert.NotEqual(t, "req.bytes_received", mt.Name)
-		}
-	}
-}
-
-func TestAtSessionEndWithDurationAttrs(t *testing.T) {
-	ctx := context.Background()
-	reader := setTestMeterProvider(t)
-
-	m, err := NewCommonMetrics(ctx, newTestSvc())
-	assert.Nil(t, err)
-
-	for i := 0; i < 3; i++ {
-		m.AtSessionStart()
-		m.AtSessionEnd(time.Now(),
-			metric.WithAttributes(attribute.String("state", "ALLOWED")))
-	}
-
-	var rm metricdata.ResourceMetrics
-	assert.Nil(t, reader.Collect(ctx, &rm))
-
-	activeDP := findSumDataPoint(t, &rm, "session.active")
-	assert.Equal(t, int64(0), activeDP.Value)
-
-	_, ok := activeDP.Attributes.Value("state")
-	assert.False(t, ok)
-
-	durationDP := findHistogramDataPoint(t, &rm, "session.duration")
-	assert.Equal(t, uint64(3), durationDP.Count)
-
-	stateVal, ok := durationDP.Attributes.Value("state")
-	assert.True(t, ok)
-	assert.Equal(t, "ALLOWED", stateVal.AsString())
-}
-
-func TestAddConnRejected(t *testing.T) {
-	ctx := context.Background()
-	reader := setTestMeterProvider(t)
-
-	m, err := NewCommonMetrics(ctx, newTestSvc())
-	assert.Nil(t, err)
-
-	m.AddConnRejected("HANDSHAKE")
-
-	var rm metricdata.ResourceMetrics
-	assert.Nil(t, reader.Collect(ctx, &rm))
-
-	dp := findSumDataPoint(t, &rm, "conn.rejected")
-	assert.Equal(t, int64(1), dp.Value)
-
-	stageVal, ok := dp.Attributes.Value("stage")
-	assert.True(t, ok)
-	assert.Equal(t, "HANDSHAKE", stageVal.AsString())
-}
-
-func TestAddUpstreamFailover(t *testing.T) {
-	ctx := context.Background()
-	reader := setTestMeterProvider(t)
-
-	m, err := NewCommonMetrics(ctx, newTestSvc())
-	assert.Nil(t, err)
-
-	m.AddUpstreamFailover("default", "STATUS_CODE")
-
-	var rm metricdata.ResourceMetrics
-	assert.Nil(t, reader.Collect(ctx, &rm))
-
-	dp := findSumDataPoint(t, &rm, "upstream.failover")
-	assert.Equal(t, int64(1), dp.Value)
-
-	val, ok := dp.Attributes.Value("config")
-	assert.True(t, ok)
-	assert.Equal(t, "default", val.AsString())
-
-	val, ok = dp.Attributes.Value("result")
-	assert.True(t, ok)
-	assert.Equal(t, "STATUS_CODE", val.AsString())
-
-	val, ok = dp.Attributes.Value(attribute.Key(GetKey("name")))
-	assert.True(t, ok)
-	assert.Equal(t, "svc1", val.AsString())
-}
-
 func TestBoundedValues(t *testing.T) {
 	b := NewBoundedValues(2)
 
-	assert.Equal(t, ValueUnset, b.Get(""))
-	assert.Equal(t, "a", b.Get("a"))
-	assert.Equal(t, "b", b.Get("b"))
-	assert.Equal(t, "a", b.Get("a"))
-	assert.Equal(t, ValueOther, b.Get("c"))
+	assert.Equal(t, ValueUnset, b.Get("", false))
+	assert.Equal(t, ValueOther, b.Get("a", true))
+	assert.Empty(t, b.vals)
+	assert.Equal(t, "a", b.Get("a", false))
+	assert.Equal(t, "a", b.Get("a", true))
+	assert.Equal(t, "b", b.Get("b", false))
+	assert.Equal(t, "a", b.Get("a", false))
+	assert.Equal(t, ValueOther, b.Get("c", false))
 
 	assert.Equal(t, ValueOther,
-		NewBoundedValues(8).Get(strings.Repeat("x", maxBoundedValueLen+1)))
+		NewBoundedValues(8).Get(strings.Repeat("x", maxBoundedValueLen+1), false))
 }
 
-func TestAddUsageSkipsOverflow(t *testing.T) {
-	ctx := context.Background()
-	reader := setTestMeterProvider(t)
+func TestServiceMetricsAttributes(t *testing.T) {
+	reader := metricstest.New(t)
+	m := NewServiceMetrics(newTestSvc(corev1.Service_Spec_TCP))
 
-	m, err := NewLLMMetrics(ctx, newTestSvc())
-	assert.Nil(t, err)
+	startedAt := time.Now().Add(-90 * time.Second)
+	m.AtRequestStart()
+	m.AtSessionStart()
+	m.AddConnectionRejection(metrics.ConnectionRejectionReasonHandshake)
+	m.AddUpstreamFailover("default", "STATUS_CODE")
+	m.AddPluginResult("LUA", metrics.PluginLegRequest, metrics.PluginResultPassed)
 
-	m.AddUsage(&LLMUsageOpts{
-		InputTokens:  math.MaxUint64,
-		OutputTokens: 42,
-	}, nil)
+	assert.Equal(t, 1.0, reader.GetValue(metrics.AccessRequestActive.Definition))
+	assert.Equal(t, 1.0, reader.GetValue(metrics.AccessSessionActive.Definition))
 
-	var rm metricdata.ResourceMetrics
-	assert.Nil(t, reader.Collect(ctx, &rm))
+	m.AtRequestEnd()
+	m.AtSessionEnd(startedAt)
 
-	outputDP := findSumDataPoint(t, &rm, "llm.tokens.output")
-	assert.Equal(t, int64(42), outputDP.Value)
-
-	for _, sm := range rm.ScopeMetrics {
-		for _, mt := range sm.Metrics {
-			assert.NotEqual(t, "llm.tokens.input", mt.Name)
-		}
+	svcAttrs := map[string]string{
+		"octelium.service.name":   "svc1.ns1",
+		"octelium.namespace.name": "ns1",
+		"octelium.service.mode":   "TCP",
 	}
-}
 
-func TestAddUsageRegistersZeroedCounters(t *testing.T) {
-	ctx := context.Background()
-	reader := setTestMeterProvider(t)
-
-	m, err := NewLLMMetrics(ctx, newTestSvc())
-	assert.Nil(t, err)
-
-	m.AddUsage(&LLMUsageOpts{
-		InputTokens:  10,
-		OutputTokens: 20,
-		TotalTokens:  30,
-	}, nil)
-
-	var rm metricdata.ResourceMetrics
-	assert.Nil(t, reader.Collect(ctx, &rm))
-
-	for _, name := range []string{
-		"llm.tokens.input",
-		"llm.tokens.output",
-		"llm.tokens.total",
-		"llm.tokens.cache_read",
-		"llm.tokens.cache_write",
-		"llm.tokens.reasoning",
-		"llm.stream.events",
+	for _, tc := range []struct {
+		def   *metrics.Definition
+		val   float64
+		attrs map[string]string
+	}{
+		{def: metrics.AccessRequestActive.Definition},
+		{def: metrics.AccessSessionActive.Definition},
+		{def: metrics.AccessSessionDuration.Definition, val: 90},
+		{
+			def: metrics.AccessConnectionRejections.Definition,
+			val: 1,
+			attrs: map[string]string{
+				"octelium.reason": "HANDSHAKE",
+			},
+		},
+		{
+			def: metrics.UpstreamFailovers.Definition,
+			val: 1,
+			attrs: map[string]string{
+				"octelium.service.config": "default",
+				"octelium.reason":         "STATUS_CODE",
+			},
+		},
+		{
+			def: metrics.PluginResults.Definition,
+			val: 1,
+			attrs: map[string]string{
+				"octelium.plugin.type":   "LUA",
+				"octelium.plugin.leg":    "REQUEST",
+				"octelium.plugin.result": "PASSED",
+			},
+		},
 	} {
-		findSumDataPoint(t, &rm, name)
-	}
-
-	assert.Equal(t, int64(0), findSumDataPoint(t, &rm, "llm.tokens.reasoning").Value)
-	assert.Equal(t, int64(10), findSumDataPoint(t, &rm, "llm.tokens.input").Value)
-
-	for _, sm := range rm.ScopeMetrics {
-		for _, mt := range sm.Metrics {
-			assert.NotEqual(t, "llm.ttft", mt.Name)
+		points := reader.ListPoints(tc.def)
+		if !assert.Len(t, points, 1, tc.def.Name) {
+			continue
 		}
+
+		expected := make(map[string]string)
+		for _, attrs := range []map[string]string{svcAttrs, tc.attrs} {
+			for k, v := range attrs {
+				expected[k] = v
+			}
+		}
+		assert.Equal(t, expected, getAttributes(points[0]), tc.def.Name)
+		assert.InDelta(t, tc.val, points[0].Value, 1, tc.def.Name)
 	}
 }
 
-func findGaugeDataPoints(rm *metricdata.ResourceMetrics, name string) []metricdata.DataPoint[int64] {
-	for _, sm := range rm.ScopeMetrics {
-		for _, m := range sm.Metrics {
-			if m.Name != name {
-				continue
-			}
-			if gauge, ok := m.Data.(metricdata.Gauge[int64]); ok {
-				return gauge.DataPoints
-			}
-		}
-	}
+func TestServiceMetricsTransferred(t *testing.T) {
+	transmitAttr := metrics.AttrNetworkIODirection.String(metrics.NetworkIODirectionTransmit)
+	receiveAttr := metrics.AttrNetworkIODirection.String(metrics.NetworkIODirectionReceive)
 
-	return nil
-}
+	t.Run("TCP", func(t *testing.T) {
+		reader := metricstest.New(t)
+		m := NewServiceMetrics(newTestSvc(corev1.Service_Spec_TCP))
 
-func TestUpstreamHealthMetrics(t *testing.T) {
-	ctx := context.Background()
-	reader := setTestMeterProvider(t)
+		n, err := BytesWriter(m.AddSentBytes).Write(make([]byte, 100))
+		assert.Nil(t, err)
+		assert.Equal(t, 100, n)
+		m.AddReceivedBytes(42)
+		m.AddSentBytes(0)
+		m.AddSentBytes(-1)
+		m.AddReceivedBytes(-1)
 
-	var unhealthy int64 = 2
-	m, err := NewUpstreamHealthMetrics(ctx, newTestSvc(), func() int64 {
-		return unhealthy
+		assert.Equal(t, 100.0, reader.GetValue(metrics.AccessIO.Definition, transmitAttr))
+		assert.Equal(t, 42.0, reader.GetValue(metrics.AccessIO.Definition, receiveAttr))
+		assert.Empty(t, reader.ListPoints(metrics.AccessPackets.Definition))
 	})
-	assert.Nil(t, err)
 
-	m.AddHealthCheck("default", "FAILURE")
-	m.AddHealthCheck("default", "FAILURE")
+	t.Run("UDP", func(t *testing.T) {
+		reader := metricstest.New(t)
+		m := NewServiceMetrics(newTestSvc(corev1.Service_Spec_UDP))
 
-	var rm metricdata.ResourceMetrics
-	assert.Nil(t, reader.Collect(ctx, &rm))
+		m.AddSentPacket(100)
+		m.AddSentPacket(0)
+		m.AddReceivedPacket(42)
 
-	dp := findSumDataPoint(t, &rm, "upstream.health_check")
-	assert.Equal(t, int64(2), dp.Value)
+		assert.Equal(t, 100.0, reader.GetValue(metrics.AccessIO.Definition, transmitAttr))
+		assert.Equal(t, 42.0, reader.GetValue(metrics.AccessIO.Definition, receiveAttr))
+		assert.Equal(t, 2.0, reader.GetValue(metrics.AccessPackets.Definition, transmitAttr))
+		assert.Equal(t, 1.0, reader.GetValue(metrics.AccessPackets.Definition, receiveAttr))
+	})
 
-	val, ok := dp.Attributes.Value("config")
-	assert.True(t, ok)
-	assert.Equal(t, "default", val.AsString())
+	t.Run("Reload", func(t *testing.T) {
+		reader := metricstest.New(t)
+		svc := newTestSvc(corev1.Service_Spec_TCP)
+		NewServiceMetrics(svc).AddSentBytes(100)
+		NewServiceMetrics(svc).AddSentBytes(20)
 
-	val, ok = dp.Attributes.Value("result")
-	assert.True(t, ok)
-	assert.Equal(t, "FAILURE", val.AsString())
+		assert.Equal(t, 120.0, reader.GetValue(metrics.AccessIO.Definition, transmitAttr))
+	})
+}
 
-	val, ok = dp.Attributes.Value(attribute.Key(GetKey("name")))
-	assert.True(t, ok)
-	assert.Equal(t, "svc1", val.AsString())
+func TestServiceMetricsActive(t *testing.T) {
+	for _, tc := range []struct {
+		mode     corev1.Service_Spec_Mode
+		requests int
+		sessions int
+	}{
+		{corev1.Service_Spec_HTTP, 1, 1},
+		{corev1.Service_Spec_LLM, 1, 1},
+		{corev1.Service_Spec_RDP_WEB, 1, 1},
+		{corev1.Service_Spec_DNS, 1, 0},
+		{corev1.Service_Spec_TCP, 0, 1},
+		{corev1.Service_Spec_SSH, 0, 1},
+	} {
+		t.Run(tc.mode.String(), func(t *testing.T) {
+			reader := metricstest.New(t)
+			NewServiceMetrics(newTestSvc(tc.mode))
 
-	gauge := findGaugeDataPoints(&rm, "upstream.unhealthy")
-	assert.Len(t, gauge, 1)
-	assert.Equal(t, int64(2), gauge[0].Value)
+			assert.Len(t, reader.ListPoints(metrics.AccessRequestActive.Definition), tc.requests)
+			assert.Len(t, reader.ListPoints(metrics.AccessSessionActive.Definition), tc.sessions)
+			assert.Zero(t, reader.GetValue(metrics.AccessRequestActive.Definition))
+			assert.Zero(t, reader.GetValue(metrics.AccessSessionActive.Definition))
+		})
+	}
+}
 
-	val, ok = gauge[0].Attributes.Value(attribute.Key(GetKey("name")))
-	assert.True(t, ok)
-	assert.Equal(t, "svc1", val.AsString())
+func TestServiceMetricsNil(t *testing.T) {
+	reader := metricstest.New(t)
 
-	unhealthy = 0
-	rm = metricdata.ResourceMetrics{}
-	assert.Nil(t, reader.Collect(ctx, &rm))
-	gauge = findGaugeDataPoints(&rm, "upstream.unhealthy")
-	assert.Len(t, gauge, 1)
-	assert.Equal(t, int64(0), gauge[0].Value)
+	var m *ServiceMetrics
+	m.AddSentBytes(1)
+	m.AddReceivedBytes(1)
+	m.AddSentPacket(1)
+	m.AddReceivedPacket(1)
+	m.AddConnectionRejection(metrics.ConnectionRejectionReasonHandshake)
+	m.AddUpstreamFailover("default", "STATUS_CODE")
+	m.AddPluginResult("LUA", metrics.PluginLegRequest, metrics.PluginResultPassed)
+	m.AddDecision(metrics.AccessStageRequest, nil, nil)
+	m.AddCommandDecision(true, nil, nil)
+	m.AddPostAuthorizeDecision(metrics.AccessStageRequest, "", nil)
+	m.AddUpstreamResult(time.Now(), nil)
 
-	assert.Nil(t, m.Close())
+	assert.Empty(t, reader.ListPoints(metrics.AccessDecisions.Definition))
+	assert.Empty(t, reader.ListPoints(metrics.UpstreamRequests.Definition))
+}
 
-	rm = metricdata.ResourceMetrics{}
-	assert.Nil(t, reader.Collect(ctx, &rm))
-	assert.Empty(t, findGaugeDataPoints(&rm, "upstream.unhealthy"))
+func TestAddDecision(t *testing.T) {
+	policyMatch := func(match *corev1.AccessLog_Entry_Common_Reason_Details_PolicyMatch) *corev1.AccessLog_Entry_Common_Reason {
+		return &corev1.AccessLog_Entry_Common_Reason{
+			Type: corev1.AccessLog_Entry_Common_Reason_POLICY_MATCH,
+			Details: &corev1.AccessLog_Entry_Common_Reason_Details{
+				Type: &corev1.AccessLog_Entry_Common_Reason_Details_PolicyMatch_{
+					PolicyMatch: match,
+				},
+			},
+		}
+	}
+	inlinePolicyMatch := func(ref *metav1.ObjectReference) *corev1.AccessLog_Entry_Common_Reason {
+		return policyMatch(&corev1.AccessLog_Entry_Common_Reason_Details_PolicyMatch{
+			Type: &corev1.AccessLog_Entry_Common_Reason_Details_PolicyMatch_InlinePolicy_{
+				InlinePolicy: &corev1.AccessLog_Entry_Common_Reason_Details_PolicyMatch_InlinePolicy{
+					ResourceRef: ref,
+				},
+			},
+		})
+	}
+
+	for _, tc := range []struct {
+		name     string
+		resp     *coctovigilv1.AuthenticateAndAuthorizeResponse
+		err      error
+		decision string
+		reason   string
+	}{
+		{
+			name:     "Error",
+			err:      errors.New("error"),
+			decision: metrics.DecisionError,
+			reason:   metrics.DecisionReasonAuthorizationError,
+		},
+		{
+			name:     "Unavailable",
+			err:      status.Error(codes.Unavailable, "unavailable"),
+			decision: metrics.DecisionError,
+			reason:   metrics.DecisionReasonAuthorizationUnavailable,
+		},
+		{
+			name:     "DeadlineExceeded",
+			err:      errors.Wrap(context.DeadlineExceeded, "timeout"),
+			decision: metrics.DecisionError,
+			reason:   metrics.DecisionReasonAuthorizationUnavailable,
+		},
+		{
+			name: "Allowed",
+			resp: &coctovigilv1.AuthenticateAndAuthorizeResponse{
+				IsAuthenticated:             true,
+				IsAuthorized:                true,
+				AuthorizationDecisionReason: policyMatch(nil),
+			},
+			decision: metrics.DecisionAllowed,
+			reason:   "POLICY_MATCH",
+		},
+		{
+			name: "AllowedInlinePolicyOfRiskResponse",
+			resp: &coctovigilv1.AuthenticateAndAuthorizeResponse{
+				IsAuthenticated: true,
+				IsAuthorized:    true,
+				AuthorizationDecisionReason: inlinePolicyMatch(&metav1.ObjectReference{
+					ApiVersion: riskAPIVersion, Kind: riskKindResponseAction,
+				}),
+			},
+			decision: metrics.DecisionAllowed,
+			reason:   "POLICY_MATCH",
+		},
+		{
+			name: "AllowedWithoutReason",
+			resp: &coctovigilv1.AuthenticateAndAuthorizeResponse{
+				IsAuthorized: true,
+			},
+			decision: metrics.DecisionAllowed,
+		},
+		{
+			name:     "Unauthenticated",
+			resp:     &coctovigilv1.AuthenticateAndAuthorizeResponse{},
+			decision: metrics.DecisionUnauthenticated,
+		},
+		{
+			name: "SessionNotUsable",
+			resp: &coctovigilv1.AuthenticateAndAuthorizeResponse{
+				RequestContext: &corev1.RequestContext{},
+				AuthorizationDecisionReason: &corev1.AccessLog_Entry_Common_Reason{
+					Type: corev1.AccessLog_Entry_Common_Reason_SESSION_EXPIRED,
+				},
+			},
+			decision: metrics.DecisionDenied,
+			reason:   "SESSION_EXPIRED",
+		},
+		{
+			name: "NoPolicyMatch",
+			resp: &coctovigilv1.AuthenticateAndAuthorizeResponse{
+				IsAuthenticated: true,
+				AuthorizationDecisionReason: &corev1.AccessLog_Entry_Common_Reason{
+					Type: corev1.AccessLog_Entry_Common_Reason_NO_POLICY_MATCH,
+				},
+			},
+			decision: metrics.DecisionDenied,
+			reason:   "NO_POLICY_MATCH",
+		},
+		{
+			name: "PolicyMatch",
+			resp: &coctovigilv1.AuthenticateAndAuthorizeResponse{
+				IsAuthenticated: true,
+				AuthorizationDecisionReason: inlinePolicyMatch(&metav1.ObjectReference{
+					ApiVersion: "core/v1", Kind: "User",
+				}),
+			},
+			decision: metrics.DecisionDenied,
+			reason:   "POLICY_MATCH",
+		},
+		{
+			name: "StepUp",
+			resp: &coctovigilv1.AuthenticateAndAuthorizeResponse{
+				IsAuthenticated: true,
+				AuthorizationDecisionReason: policyMatch(&corev1.AccessLog_Entry_Common_Reason_Details_PolicyMatch{
+					StepUp: &corev1.Policy_Spec_Rule_Action_StepUp{},
+				}),
+			},
+			decision: metrics.DecisionDenied,
+			reason:   metrics.DecisionReasonPolicyMatchStepUp,
+		},
+		{
+			name: "RiskResponse",
+			resp: &coctovigilv1.AuthenticateAndAuthorizeResponse{
+				IsAuthenticated: true,
+				AuthorizationDecisionReason: inlinePolicyMatch(&metav1.ObjectReference{
+					ApiVersion: riskAPIVersion, Kind: riskKindResponseAction,
+				}),
+			},
+			decision: metrics.DecisionDenied,
+			reason:   metrics.DecisionReasonPolicyMatchRiskResponse,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := metricstest.New(t)
+			m := NewServiceMetrics(newTestSvc(corev1.Service_Spec_HTTP))
+			m.AddDecision(metrics.AccessStageRequest, tc.resp, tc.err)
+			assertDecision(t, reader, metrics.AccessStageRequest, tc.decision, tc.reason)
+		})
+	}
+}
+
+func TestAddDecisionCanceled(t *testing.T) {
+	reader := metricstest.New(t)
+	m := NewServiceMetrics(newTestSvc(corev1.Service_Spec_HTTP))
+	for _, err := range []error{
+		context.Canceled,
+		errors.Wrap(context.Canceled, "wrapped"),
+		status.Error(codes.Canceled, "canceled"),
+	} {
+		m.AddDecision(metrics.AccessStageConnection, nil, err)
+		m.AddCommandDecision(false, nil, err)
+	}
+	assert.Empty(t, reader.ListPoints(metrics.AccessDecisions.Definition))
+}
+
+func assertDecision(t *testing.T, reader *metricstest.Reader, stage, decision, reason string) {
+	t.Helper()
+
+	points := reader.ListPoints(metrics.AccessDecisions.Definition)
+	if !assert.Len(t, points, 1) {
+		return
+	}
+
+	attrs := getAttributes(points[0])
+	assert.Equal(t, 1.0, points[0].Value)
+	assert.Equal(t, stage, attrs[string(metrics.AttrAccessStage)])
+	assert.Equal(t, decision, attrs[string(metrics.AttrDecision)])
+
+	val, ok := attrs[string(metrics.AttrReason)]
+	assert.Equal(t, reason != "", ok)
+	assert.Equal(t, reason, val)
+}
+
+func TestAddCommandDecision(t *testing.T) {
+	noPolicyMatch := &corev1.AccessLog_Entry_Common_Reason{
+		Type: corev1.AccessLog_Entry_Common_Reason_NO_POLICY_MATCH,
+	}
+
+	for _, tc := range []struct {
+		name         string
+		isAuthorized bool
+		reason       *corev1.AccessLog_Entry_Common_Reason
+		err          error
+		decision     string
+		outReason    string
+	}{
+		{name: "Allowed", isAuthorized: true, decision: metrics.DecisionAllowed},
+		{name: "Denied", reason: noPolicyMatch, decision: metrics.DecisionDenied, outReason: "NO_POLICY_MATCH"},
+		{
+			name: "Unavailable", err: status.Error(codes.Unavailable, "error"),
+			decision: metrics.DecisionError, outReason: metrics.DecisionReasonAuthorizationUnavailable,
+		},
+		{
+			name: "Error", err: errors.New("error"),
+			decision: metrics.DecisionError, outReason: metrics.DecisionReasonAuthorizationError,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := metricstest.New(t)
+			m := NewServiceMetrics(newTestSvc(corev1.Service_Spec_POSTGRES))
+			m.AddCommandDecision(tc.isAuthorized, tc.reason, tc.err)
+			assertDecision(t, reader, metrics.AccessStageCommand, tc.decision, tc.outReason)
+		})
+	}
+}
+
+func TestAddPostAuthorizeDecision(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		reason    string
+		err       error
+		decision  string
+		outReason string
+	}{
+		{name: "Default", decision: metrics.DecisionDenied, outReason: metrics.DecisionReasonPostAuthorize},
+		{name: "Reason", reason: "SANDBOX_NOT_READY", decision: metrics.DecisionDenied, outReason: "SANDBOX_NOT_READY"},
+		{
+			name: "Unavailable", err: status.Error(codes.Unavailable, "error"),
+			decision: metrics.DecisionError, outReason: metrics.DecisionReasonAuthorizationUnavailable,
+		},
+		{
+			name: "Error", err: errors.New("error"),
+			decision: metrics.DecisionError, outReason: metrics.DecisionReasonAuthorizationError,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reader := metricstest.New(t)
+			m := NewServiceMetrics(newTestSvc(corev1.Service_Spec_SSH))
+			m.AddPostAuthorizeDecision(metrics.AccessStageConnection, tc.reason, tc.err)
+			assertDecision(t, reader, metrics.AccessStageConnection, tc.decision, tc.outReason)
+		})
+	}
+}
+
+func TestAddUpstreamResult(t *testing.T) {
+	reader := metricstest.New(t)
+	m := NewServiceMetrics(newTestSvc(corev1.Service_Spec_HTTP))
+
+	m.AddUpstreamResultDuration(2*time.Second, nil)
+	m.AddUpstreamResultDuration(time.Second, errors.Wrap(context.Canceled, "canceled"))
+	m.AddUpstreamResultDuration(3*time.Second, errors.Wrap(io.EOF, "eof"))
+
+	for _, tc := range []struct {
+		outcome string
+		sum     float64
+		reason  string
+	}{
+		{outcome: metrics.OutcomeSuccess, sum: 2},
+		{outcome: metrics.OutcomeCancelled, sum: 1},
+		{outcome: metrics.OutcomeFailure, sum: 3, reason: metrics.UpstreamReasonReset},
+	} {
+		outcomeAttr := metrics.AttrOutcome.String(tc.outcome)
+
+		points := reader.ListPoints(metrics.UpstreamRequests.Definition, outcomeAttr)
+		if assert.Len(t, points, 1, tc.outcome) {
+			assert.Equal(t, 1.0, points[0].Value)
+			assert.Equal(t, tc.reason, getAttributes(points[0])[string(metrics.AttrReason)])
+		}
+
+		points = reader.ListPoints(metrics.UpstreamDuration.Definition, outcomeAttr)
+		if assert.Len(t, points, 1, tc.outcome) {
+			assert.Equal(t, tc.sum, points[0].Value)
+			assert.False(t, points[0].Attributes.HasValue(attribute.Key("octelium.reason")))
+		}
+	}
+}
+
+type testTimeoutError struct {
+	error
+}
+
+func (e *testTimeoutError) Timeout() bool   { return true }
+func (e *testTimeoutError) Temporary() bool { return true }
+
+func TestGetUpstreamErrorReason(t *testing.T) {
+	assert.Nil(t, NewUpstreamError(nil, metrics.UpstreamReasonCredential))
+
+	for _, tc := range []struct {
+		err    error
+		reason string
+	}{
+		{NewUpstreamError(io.EOF, metrics.UpstreamReasonCredential), metrics.UpstreamReasonCredential},
+		{errors.Wrap(NewUpstreamError(context.DeadlineExceeded, metrics.UpstreamReasonTLS), "wrapped"), metrics.UpstreamReasonTLS},
+		{loadbalancer.ErrSessionNotConnected, metrics.UpstreamReasonSessionNotConnected},
+		{errors.Wrap(loadbalancer.ErrSessionNotConnected, "wrapped"), metrics.UpstreamReasonSessionNotConnected},
+		{loadbalancer.ErrNoUpstream, metrics.UpstreamReasonNoEndpoint},
+		{loadbalancer.ErrNoHealthyUpstream, metrics.UpstreamReasonNoEndpoint},
+		{context.DeadlineExceeded, metrics.UpstreamReasonTimeout},
+		{&net.OpError{Op: "dial", Err: &testTimeoutError{errors.New("i/o timeout")}}, metrics.UpstreamReasonTimeout},
+		{tls.RecordHeaderError{Msg: "first record does not look like a TLS handshake"}, metrics.UpstreamReasonTLS},
+		{&tls.CertificateVerificationError{Err: x509.UnknownAuthorityError{}}, metrics.UpstreamReasonTLS},
+		{errors.New("remote error: tls: handshake failure"), metrics.UpstreamReasonTLS},
+		{&net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}, metrics.UpstreamReasonDial},
+		{&net.DNSError{Name: "example.com", IsNotFound: true}, metrics.UpstreamReasonDial},
+		{&net.OpError{Op: "dial", Err: syscall.EHOSTUNREACH}, metrics.UpstreamReasonDial},
+		{&net.OpError{Op: "read", Err: syscall.ECONNRESET}, metrics.UpstreamReasonReset},
+		{&net.OpError{Op: "write", Err: syscall.EPIPE}, metrics.UpstreamReasonReset},
+		{io.ErrUnexpectedEOF, metrics.UpstreamReasonReset},
+		{net.ErrClosed, metrics.UpstreamReasonReset},
+		{http2.StreamError{Code: http2.ErrCodeInternal}, metrics.UpstreamReasonReset},
+		{http2.GoAwayError{ErrCode: http2.ErrCodeNo}, metrics.UpstreamReasonReset},
+		{errors.New("something"), metrics.UpstreamReasonOther},
+	} {
+		assert.Equal(t, tc.reason, GetUpstreamErrorReason(tc.err), "%+v", tc.err)
+	}
 }

@@ -22,6 +22,7 @@ import (
 
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/cluster/common/celengine"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/httputils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares/commonplugin"
@@ -73,6 +74,7 @@ func (m *middleware) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 
 			pth := plugin.GetPath()
 			httputils.RewriteRequestPath(req, pth.RemovePrefix, pth.AddPrefix)
+			commonplugin.AddResult(reqCtx, plugin, metrics.PluginLegRequest, metrics.PluginResultModified)
 		default:
 			continue
 		}

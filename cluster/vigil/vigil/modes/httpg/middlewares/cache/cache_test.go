@@ -255,10 +255,12 @@ func TestCacheReplayRejectsInvalidEntries(t *testing.T) {
 			client := &testCacheClient{response: &rcachev1.GetCacheResponse{Data: tc.data}, err: tc.err}
 			m := &middleware{octeliumC: &testOcteliumClient{cache: client}}
 			rw := httptest.NewRecorder()
-			assert.False(t, m.serveCachedResponse(t.Context(), rw, httptest.NewRequest(http.MethodGet, "/", nil), []byte("key"), &corev1.Service_Spec_Config_HTTP_Plugin_Cache{MaxSize: 4}))
+			isServed, _ := m.serveCachedResponse(t.Context(), rw, httptest.NewRequest(http.MethodGet, "/", nil), []byte("key"), &corev1.Service_Spec_Config_HTTP_Plugin_Cache{MaxSize: 4})
+			assert.False(t, isServed)
 			assert.Empty(t, rw.Body.String())
 			client.response = nil
-			assert.False(t, m.serveCachedResponse(t.Context(), rw, httptest.NewRequest(http.MethodGet, "/", nil), []byte("key"), &corev1.Service_Spec_Config_HTTP_Plugin_Cache{}))
+			isServed, _ = m.serveCachedResponse(t.Context(), rw, httptest.NewRequest(http.MethodGet, "/", nil), []byte("key"), &corev1.Service_Spec_Config_HTTP_Plugin_Cache{})
+			assert.False(t, isServed)
 		})
 	}
 }
@@ -277,7 +279,8 @@ func TestCacheReplaySanitizesHeadersAndHEAD(t *testing.T) {
 	for _, method := range []string{http.MethodGet, http.MethodHead} {
 		t.Run(method, func(t *testing.T) {
 			rw := httptest.NewRecorder()
-			assert.True(t, m.serveCachedResponse(t.Context(), rw, httptest.NewRequest(method, "/", nil), []byte("key"), &corev1.Service_Spec_Config_HTTP_Plugin_Cache{UseXCacheHeader: true}))
+			isServed, _ := m.serveCachedResponse(t.Context(), rw, httptest.NewRequest(method, "/", nil), []byte("key"), &corev1.Service_Spec_Config_HTTP_Plugin_Cache{UseXCacheHeader: true})
+			assert.True(t, isServed)
 			assert.Equal(t, http.StatusOK, rw.Code)
 			assert.Equal(t, "HIT", rw.Header().Get("X-Cache"))
 			assert.Equal(t, []string{"safe"}, rw.Header().Values("X-Valid"))

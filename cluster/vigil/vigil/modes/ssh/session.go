@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/octelium/octelium/apis/main/corev1"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/otelutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/logentry"
 	"github.com/octelium/octelium/cluster/vigil/vigil/metricutils"
@@ -59,9 +60,9 @@ func (c *dctx) runSessionLoop(ctx context.Context,
 		defer modes.Recover()
 		defer upstreamOutput.Done()
 
-		mult := io.MultiWriter(outputWriter, downstreamCh)
+		mult := io.MultiWriter(outputWriter, downstreamCh,
+			metricutils.BytesWriter(c.metrics.AddSentBytes))
 		n, err := io.Copy(mult, upstreamCh)
-		c.commonMetrics.AddBytesTransferred(n, 0)
 		stdoutDrained = err == nil || errors.Is(err, io.EOF)
 
 		zap.L().Debug("Upstream stdout goroutine ended",
@@ -72,9 +73,9 @@ func (c *dctx) runSessionLoop(ctx context.Context,
 		defer modes.Recover()
 		defer upstreamOutput.Done()
 
-		mult := io.MultiWriter(outputWriter, downstreamCh.Stderr())
+		mult := io.MultiWriter(outputWriter, downstreamCh.Stderr(),
+			metricutils.BytesWriter(c.metrics.AddSentBytes))
 		n, err := io.Copy(mult, upstreamCh.Stderr())
-		c.commonMetrics.AddBytesTransferred(n, 0)
 		stderrDrained = err == nil || errors.Is(err, io.EOF)
 
 		zap.L().Debug("Upstream stderr goroutine ended",
@@ -114,9 +115,9 @@ func (c *dctx) runSessionLoop(ctx context.Context,
 			downCopyDone <- struct{}{}
 		}()
 
-		mult := io.MultiWriter(stdinWriter, upstreamCh)
+		mult := io.MultiWriter(stdinWriter, upstreamCh,
+			metricutils.BytesWriter(c.metrics.AddReceivedBytes))
 		n, err := io.Copy(mult, downstreamCh)
-		c.commonMetrics.AddBytesTransferred(0, n)
 		if err == nil || errors.Is(err, io.EOF) {
 			if err := upstreamCh.CloseWrite(); err != nil {
 				zap.L().Debug("Could not upstream closeWrite", zap.String("id", c.id), zap.Error(err))
@@ -275,11 +276,10 @@ func (c *dctx) handleSessionDownstreamReq(req *ssh.Request, ch ssh.Channel, sess
 		return nil
 	case "pty-req", "shell", "exec", "window-change", "signal", "env":
 		ok, err := ch.SendRequest(req.Type, req.WantReply, req.Payload)
+		c.addChannelRequest(req.Type, getRequestOutcome(req, ok, err))
 		if err != nil {
 			return err
 		}
-
-		c.sshMetrics.AddRequest(req.Type, "ALLOWED", metricutils.ValueUnset)
 
 		if req.WantReply {
 			req.Reply(ok, nil)
@@ -287,27 +287,37 @@ func (c *dctx) handleSessionDownstreamReq(req *ssh.Request, ch ssh.Channel, sess
 	case "subsystem":
 		svcCfg := c.svcConfig
 		if svcCfg == nil || svcCfg.GetSsh() == nil || !svcCfg.GetSsh().EnableSubsystem {
-			c.sshMetrics.AddRequest(req.Type, "DENIED", "SUBSYSTEM_DISABLED")
+			c.addChannelRequest(req.Type, metrics.OutcomeRejected)
 			return req.Reply(false, []byte("Subsystem requests are not supported"))
 		}
 
 		ok, err := ch.SendRequest(req.Type, req.WantReply, req.Payload)
+		c.addChannelRequest(req.Type, getRequestOutcome(req, ok, err))
 		if err != nil {
 			return err
 		}
-
-		c.sshMetrics.AddRequest(req.Type, "ALLOWED", metricutils.ValueUnset)
 
 		if req.WantReply {
 			req.Reply(ok, nil)
 		}
 	default:
 		zap.L().Debug("Unsupported session req", zap.String("type", req.Type))
-		c.sshMetrics.AddRequest(metricutils.ValueOther, "DENIED", "UNSUPPORTED")
+		c.addChannelRequest(metricutils.ValueOther, metrics.OutcomeRejected)
 		return req.Reply(false, nil)
 	}
 
 	return c.setLogSessionDownstreamReq(req, sessionID)
+}
+
+func getRequestOutcome(req *ssh.Request, ok bool, err error) string {
+	switch {
+	case err != nil:
+		return metrics.OutcomeFailure
+	case req.WantReply && !ok:
+		return metrics.OutcomeRejected
+	default:
+		return metrics.OutcomeSuccess
+	}
 }
 
 func (c *dctx) handleSessionUpstreamReq(req *ssh.Request, ch ssh.Channel) error {
@@ -342,11 +352,9 @@ func (c *dctx) handleSessionRequests(ctx context.Context, newChannel ssh.NewChan
 	sesschan, reqs, err := newChannel.Accept()
 	if err != nil {
 		zap.L().Debug("Could not accept a new channel", zap.Error(err))
-		c.sshMetrics.AddChannel("session", "DENIED")
+		c.addChannel("session", metrics.OutcomeFailure)
 		return
 	}
-
-	c.sshMetrics.AddChannel("session", "ALLOWED")
 
 	defer sesschan.Close()
 
@@ -357,11 +365,14 @@ func (c *dctx) handleSessionRequests(ctx context.Context, newChannel ssh.NewChan
 	upstreamCh, upstreamReqs, err := c.remoteConn.sshClient.OpenChannel("session", []byte{})
 	if err != nil {
 		zap.L().Debug("Could not open channel on upstream", zap.String("id", c.id), zap.Error(err))
+		c.addChannel("session", metrics.OutcomeFailure)
 		fmt.Fprintf(stderr, "Could not open channel on upstream\r\n")
 		return
 	}
 
 	defer upstreamCh.Close()
+
+	c.addChannel("session", metrics.OutcomeSuccess)
 
 	c.runSessionLoop(ctx, reqs, upstreamReqs, sesschan, upstreamCh)
 	zap.L().Debug("proxy loop ended for session", zap.String("id", c.id))

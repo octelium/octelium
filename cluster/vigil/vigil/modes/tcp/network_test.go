@@ -77,7 +77,7 @@ func TestTCPNetwork(t *testing.T) {
 				reqCtx := &corev1.RequestContext{
 					Service: svc, Session: &corev1.Session{Metadata: &metav1.Metadata{Uid: "session"}},
 				}
-				d := newDctx(ctx, downstream, reqCtx, &coctovigilv1.AuthenticateAndAuthorizeResponse{RequestContext: reqCtx})
+				d := newDctx(ctx, downstream, reqCtx, &coctovigilv1.AuthenticateAndAuthorizeResponse{RequestContext: reqCtx}, nil)
 				start := logentry.InitializeLogEntry(&logentry.InitializeLogEntryOpts{
 					StartTime: startTime, ReqCtx: reqCtx, Network: d.network,
 				})

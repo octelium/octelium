@@ -81,6 +81,7 @@ func (c *luaCtx) setRequestHeader(L *lua.LState) int {
 	}
 
 	c.req.Header.Set(name.String(), value.String())
+	c.isModified = true
 
 	return 0
 }
@@ -111,6 +112,7 @@ func (c *luaCtx) setRequestBody(L *lua.LState) int {
 			json.Unmarshal(bodyBytes, &reqCtx.BodyJSONMap)
 		}
 	}
+	c.isModified = true
 
 	return 0
 }
@@ -130,6 +132,7 @@ func (c *luaCtx) setResponseHeader(L *lua.LState) int {
 	}
 
 	c.rw.Header().Set(name.String(), value.String())
+	c.isModified = true
 
 	return 0
 }
@@ -143,6 +146,7 @@ func (c *luaCtx) deleteResponseHeader(L *lua.LState) int {
 	}
 
 	c.rw.Header().Del(name.String())
+	c.isModified = true
 
 	return 0
 }
@@ -166,6 +170,7 @@ func (c *luaCtx) setResponseBody(L *lua.LState) int {
 
 	c.rw.body.Reset()
 	c.rw.body.Write(bodyBytes)
+	c.isModified = true
 
 	return 0
 }
@@ -223,6 +228,7 @@ func (c *luaCtx) setQueryParam(L *lua.LState) int {
 	qry := c.req.URL.Query()
 	qry.Set(name.String(), value.String())
 	c.req.URL.RawQuery = qry.Encode()
+	c.isModified = true
 
 	return 0
 }
@@ -238,6 +244,7 @@ func (c *luaCtx) deleteQueryParam(L *lua.LState) int {
 	qry := c.req.URL.Query()
 	qry.Del(name.String())
 	c.req.URL.RawQuery = qry.Encode()
+	c.isModified = true
 
 	return 0
 }
@@ -277,6 +284,7 @@ func (c *luaCtx) setStatusCode(L *lua.LState) int {
 	}
 
 	c.rw.statusCode = code
+	c.isModified = true
 
 	return 0
 }
@@ -298,6 +306,7 @@ func (c *luaCtx) setPath(L *lua.LState) int {
 	c.req.URL.Path = path
 	c.req.URL.RawPath = ""
 	c.req.RequestURI = c.req.URL.RequestURI()
+	c.isModified = true
 
 	return 0
 }
@@ -322,6 +331,7 @@ func (c *luaCtx) deleteRequestHeader(L *lua.LState) int {
 	}
 
 	c.req.Header.Del(name.String())
+	c.isModified = true
 
 	return 0
 }

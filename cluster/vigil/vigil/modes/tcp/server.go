@@ -27,6 +27,7 @@ import (
 	"github.com/octelium/octelium/apis/cluster/coctovigilv1"
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/ocrypto"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/otelutils"
@@ -42,8 +43,6 @@ import (
 	"github.com/octelium/octelium/cluster/vigil/vigil/vigilutils"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/octelium/octelium/pkg/grpcerr"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/metric"
 	"go.uber.org/zap"
 )
 
@@ -78,11 +77,7 @@ type Server struct {
 		tlsCfg *tls.Config
 		mu     sync.RWMutex
 	}
-	metricsStore *metricsStore
-}
-
-type metricsStore struct {
-	*metricutils.CommonMetrics
+	metricsStore *metricutils.ServiceMetrics
 }
 
 func (s *Server) svc() *corev1.Service {
@@ -104,16 +99,10 @@ func New(ctx context.Context, opts *modes.Opts) (*Server, error) {
 		svcCtl:       &controllers.ServiceController{},
 		sessionCtl:   &controllers.SessionController{},
 		secretMan:    opts.SecretMan,
-		metricsStore: &metricsStore{},
+		metricsStore: metricutils.NewServiceMetrics(opts.VCache.GetService()),
 	}
 
 	server.dctxMap.dctxMap = make(map[string]*dctx)
-
-	var err error
-	server.metricsStore.CommonMetrics, err = metricutils.NewCommonMetrics(ctx, opts.VCache.GetService())
-	if err != nil {
-		return nil, err
-	}
 
 	return server, nil
 }
@@ -189,7 +178,7 @@ func (s *Server) handleConn(ctx context.Context, c net.Conn) {
 
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
 			zap.L().Debug("Could not do the TLS handshake", zap.Error(err))
-			s.metricsStore.AddConnRejected("HANDSHAKE")
+			s.metricsStore.AddConnectionRejection(metrics.ConnectionRejectionReasonHandshake)
 			c.Close()
 			return
 		}
@@ -205,17 +194,14 @@ func (s *Server) handleConn(ctx context.Context, c net.Conn) {
 		Request: s.getDownstreamReq(ctx, c),
 		Service: svc,
 	})
+	s.metricsStore.AddDecision(metrics.AccessStageConnection, authResp, err)
 	if err != nil {
 		zap.L().Debug("Could not auth conn", zap.Error(err))
-		s.metricsStore.AtRequestStart()
-		s.metricsStore.AtRequestEnd(startTime, metric.WithAttributes(attribute.String("state", "DENIED")))
 		c.Close()
 		return
 	}
 
 	if !authResp.IsAuthenticated {
-		s.metricsStore.AtRequestStart()
-		s.metricsStore.AtRequestEnd(startTime, metric.WithAttributes(attribute.String("state", "DENIED")))
 		c.Close()
 		return
 	}
@@ -234,17 +220,12 @@ func (s *Server) handleConn(ctx context.Context, c net.Conn) {
 			},
 		}
 		otelutils.EmitAccessLog(logE)
-		s.metricsStore.AtRequestStart()
-		s.metricsStore.AtRequestEnd(startTime, metric.WithAttributeSet(attribute.NewSet(
-			attribute.String("state", "DENIED"),
-			attribute.String("reason", authResp.AuthorizationDecisionReason.GetType().String()),
-		)))
 		c.Close()
 		return
 	}
 
 	i := authResp.RequestContext
-	dctx := newDctx(ctx, c, i, authResp)
+	dctx := newDctx(ctx, c, i, authResp, s.metricsStore)
 
 	logE := logentry.InitializeLogEntry(&logentry.InitializeLogEntryOpts{
 		StartTime:       startTime,
@@ -266,21 +247,9 @@ func (s *Server) handleConn(ctx context.Context, c net.Conn) {
 	s.dctxMap.dctxMap[dctx.id] = dctx
 	s.dctxMap.mu.Unlock()
 
-	s.metricsStore.AtRequestStart()
-	s.metricsStore.AtSessionStart()
-
 	func() {
-		defer func() {
-			attrs := metric.WithAttributes(attribute.String("state", "ALLOWED"))
-			s.metricsStore.AtRequestEnd(dctx.createdAt, attrs)
-			s.metricsStore.AtSessionEnd(dctx.createdAt, attrs)
-			s.metricsStore.AddBytesTransferred(
-				dctx.proxy.bytesToDownstream, dctx.proxy.bytesFromDownstream, attrs)
-
-			if dctx.proxy.upstreamErr != nil {
-				s.metricsStore.AddConnRejected("UPSTREAM_DIAL")
-			}
-		}()
+		s.metricsStore.AtSessionStart()
+		defer s.metricsStore.AtSessionEnd(dctx.createdAt)
 
 		dctx.serve(ctx, s.lbManager, svc, s.secretMan, startTime)
 	}()

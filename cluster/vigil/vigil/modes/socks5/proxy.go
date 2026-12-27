@@ -17,10 +17,12 @@
 package socks5
 
 import (
+	"bufio"
 	"context"
 	"io"
 	"net"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -29,13 +31,15 @@ import (
 	xproxy "golang.org/x/net/proxy"
 
 	"github.com/octelium/octelium/apis/main/corev1"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/vigil/vigil/loadbalancer"
 	"github.com/octelium/octelium/cluster/vigil/vigil/logentry"
+	"github.com/octelium/octelium/cluster/vigil/vigil/metricutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes"
 	"github.com/octelium/octelium/cluster/vigil/vigil/secretman"
+	"github.com/octelium/octelium/cluster/vigil/vigil/vigilutils"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
-	"github.com/octelium/octelium/pkg/utils/netutils"
 	"github.com/pkg/errors"
 	"go.uber.org/zap"
 )
@@ -46,8 +50,6 @@ type proxy struct {
 
 	bytesFromDownstream int64
 	bytesToDownstream   int64
-
-	upstreamErr error
 
 	wg sync.WaitGroup
 }
@@ -60,7 +62,9 @@ func newProxy(dctx *dctx, lbManager *loadbalancer.LBManager) *proxy {
 }
 
 func (p *proxy) serve(ctx context.Context, svc *corev1.Service, secretMan *secretman.SecretManager) error {
+	dialStartedAt := time.Now()
 	upstreamConn, err := p.getUpstreamConn(ctx, svc, secretMan)
+	p.dctx.metrics.AddUpstreamResult(dialStartedAt, err)
 	if err != nil {
 		zap.L().Warn("Could not get SOCKS5 upstream conn",
 			zap.String("id", p.dctx.id),
@@ -68,7 +72,6 @@ func (p *proxy) serve(ctx context.Context, svc *corev1.Service, secretMan *secre
 			zap.Error(err))
 
 		gosocks5.SendReply(p.dctx.downstreamConn, statute.RepServerFailure, nil)
-		p.upstreamErr = err
 		return err
 	}
 
@@ -128,7 +131,7 @@ func (p *proxy) getUpstreamConn(
 
 		passwordSecret, err := secretMan.GetByName(ctx, up.Password.GetFromSecret())
 		if err != nil {
-			return nil, err
+			return nil, metricutils.NewUpstreamError(err, metrics.UpstreamReasonCredential)
 		}
 
 		auth = &xproxy.Auth{
@@ -142,21 +145,21 @@ func (p *proxy) getUpstreamConn(
 
 func (p *proxy) getEmbeddedUpstreamConn(ctx context.Context) (net.Conn, error) {
 	if p.dctx.upstreamSession == nil {
-		return nil, errors.Errorf("Nil embedded SOCKS5 upstream Session")
+		return nil, errors.Wrap(loadbalancer.ErrSessionNotConnected, "Nil embedded SOCKS5 upstream Session")
 	}
 
 	if !ucorev1.ToSession(p.dctx.upstreamSession).IsClientConnectedSOCKS5() {
-		return nil, errors.Errorf("Upstream Session is not connected or not SOCKS5 embedded")
+		return nil, errors.Wrap(loadbalancer.ErrSessionNotConnected, "Upstream Session is not connected or not SOCKS5 embedded")
 	}
 
 	addr := getEmbeddedSessionAddr(p.dctx.upstreamSession)
 	if addr == "" {
-		return nil, errors.Errorf("Could not find upstream Session IP addr")
+		return nil, errors.Wrap(loadbalancer.ErrSessionNotConnected, "Could not find upstream Session IP addr")
 	}
 
 	port := p.dctx.upstreamSession.Status.Connection.ESOCKS5Port
 	if port == 0 {
-		return nil, errors.Errorf("Upstream Session SOCKS5 port is not set")
+		return nil, errors.Wrap(loadbalancer.ErrSessionNotConnected, "Upstream Session SOCKS5 port is not set")
 	}
 
 	p.dctx.upstreamHost = addr
@@ -184,6 +187,9 @@ func (p *proxy) dialViaSOCKS5(ctx context.Context, socksAddr string, auth *xprox
 		return nil, ctx.Err()
 	}
 	if err != nil {
+		if strings.Contains(err.Error(), "authentication failed") {
+			return nil, metricutils.NewUpstreamError(err, metrics.UpstreamReasonCredential)
+		}
 		return nil, err
 	}
 
@@ -213,21 +219,42 @@ func (p *proxy) doServe(clientConn net.Conn, clientReader io.Reader, upstreamCon
 		upstreamConn.Close()
 	}
 
+	src := clientReader
+	bufferedReader, ok := clientReader.(*bufio.Reader)
+	if ok {
+		src = clientConn
+	}
+
 	p.wg.Add(2)
 
-	go p.connCopy(upstreamConn, clientReader, true, closeConns)
-	go p.connCopy(clientConn, upstreamConn, false, closeConns)
+	go p.connCopy(upstreamConn, src, bufferedReader, true, closeConns)
+	go p.connCopy(clientConn, upstreamConn, nil, false, closeConns)
 
 	p.wg.Wait()
 }
 
-func (p *proxy) connCopy(dst io.Writer, src io.Reader, isFromDownstream bool, closeConns func()) {
+func (p *proxy) connCopy(dst io.Writer, src io.Reader, bufferedReader *bufio.Reader,
+	isFromDownstream bool, closeConns func()) {
 	defer p.wg.Done()
 	defer modes.Recover(func(any) {
 		closeConns()
 	})
 
-	n, err := netutils.CopyAndCloseWrite(dst, src, closeConns)
+	onCopied := p.dctx.metrics.AddSentBytes
+	if isFromDownstream {
+		onCopied = p.dctx.metrics.AddReceivedBytes
+	}
+
+	n, err := copyBuffered(dst, bufferedReader)
+	onCopied(n)
+	if err != nil {
+		closeConns()
+	} else {
+		var copied int64
+		copied, err = vigilutils.CopyAndCloseWrite(dst, src, closeConns, onCopied)
+		n += copied
+	}
+
 	if err != nil && !isExpectedNetErr(err) {
 		zap.L().Debug("SOCKS5 copy error",
 			zap.String("id", p.dctx.id),
@@ -240,6 +267,14 @@ func (p *proxy) connCopy(dst io.Writer, src io.Reader, isFromDownstream bool, cl
 	} else {
 		p.bytesToDownstream = n
 	}
+}
+
+func copyBuffered(dst io.Writer, reader *bufio.Reader) (int64, error) {
+	if reader == nil || reader.Buffered() == 0 {
+		return 0, nil
+	}
+
+	return io.CopyN(dst, reader, int64(reader.Buffered()))
 }
 
 type upstreamDialer struct {

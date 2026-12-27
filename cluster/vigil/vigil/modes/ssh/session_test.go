@@ -28,13 +28,14 @@ import (
 
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
+	"github.com/octelium/octelium/cluster/common/metrics"
+	"github.com/octelium/octelium/cluster/common/metrics/metricstest"
 	"github.com/octelium/octelium/cluster/common/sshutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/metricutils"
 	"github.com/octelium/octelium/pkg/utils/utilrand"
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"golang.org/x/crypto/ssh"
 )
 
@@ -58,8 +59,6 @@ func tstPayload(n int) []byte {
 }
 
 func newTstDctx(t *testing.T, skipRecording bool) *dctx {
-	ctx := context.Background()
-
 	svc := &corev1.Service{
 		Metadata: &metav1.Metadata{
 			Name: fmt.Sprintf("%s.default", utilrand.GetRandomStringCanonical(6)),
@@ -78,12 +77,6 @@ func newTstDctx(t *testing.T, skipRecording bool) *dctx {
 		},
 	}
 
-	commonMetrics, err := metricutils.NewCommonMetrics(ctx, svc)
-	require.Nil(t, err)
-
-	sshMetrics, err := metricutils.NewSSHMetrics(ctx, svc)
-	require.Nil(t, err)
-
 	return &dctx{
 		id:          utilrand.GetRandomStringCanonical(8),
 		svc:         svc,
@@ -92,8 +85,7 @@ func newTstDctx(t *testing.T, skipRecording bool) *dctx {
 		i: &corev1.RequestContext{
 			Service: svc,
 		},
-		commonMetrics: commonMetrics,
-		sshMetrics:    sshMetrics,
+		metrics: metricutils.NewServiceMetrics(svc),
 		recordOpts: recordOpts{
 			skipRecording: skipRecording,
 		},
@@ -657,8 +649,7 @@ func TestRunSessionLoopExit(t *testing.T) {
 }
 
 func TestRunSessionLoopMetrics(t *testing.T) {
-	ctx := context.Background()
-	metricsReader := setTestMeterProvider(t)
+	metricsReader := metricstest.New(t)
 
 	stdout := tstPayload(2048)
 	stderr := tstPayload(4096)
@@ -672,11 +663,8 @@ func TestRunSessionLoopMetrics(t *testing.T) {
 
 	assert.Nil(t, res.err, "%+v", res.err)
 
-	rm := collectMetrics(t, ctx, metricsReader, func(rm *metricdata.ResourceMetrics) bool {
-		return hasSumDataPoint(rm, "req.bytes_sent")
-	})
-
-	sentDP := findSumDataPoint(t, rm, "req.bytes_sent")
-	assert.Equal(t, int64(len(stdout)+len(stderr)), sentDP.Value,
-		"the upstream stderr bytes must be accounted for")
+	assert.Eventually(t, func() bool {
+		return metricsReader.GetValue(metrics.AccessIO.Definition, metrics.AttrNetworkIODirection.String(metrics.NetworkIODirectionTransmit)) ==
+			float64(len(stdout)+len(stderr))
+	}, 5*time.Second, 50*time.Millisecond, "the upstream stderr bytes must be accounted for")
 }

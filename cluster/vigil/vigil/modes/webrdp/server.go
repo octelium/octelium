@@ -37,6 +37,7 @@ import (
 	"github.com/octelium/octelium/apis/cluster/coctovigilv1"
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
+	cmetrics "github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/ocrypto"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/vutils"
@@ -89,7 +90,7 @@ type Server struct {
 	secretMan *secretman.SecretManager
 
 	crtMan       ocrypto.TLSCertificateManager
-	metricsStore *metricutils.CommonMetrics
+	metricsStore *metricutils.ServiceMetrics
 	domain       string
 }
 
@@ -113,10 +114,7 @@ func New(ctx context.Context, opts *modes.Opts) (*Server, error) {
 	}
 
 	var err error
-	ret.metricsStore, err = metricutils.NewCommonMetrics(ctx, opts.VCache.GetService())
-	if err != nil {
-		return nil, err
-	}
+	ret.metricsStore = metricutils.NewServiceMetrics(opts.VCache.GetService())
 
 	cc, err := ret.octeliumC.CoreV1Utils().GetClusterConfig(ctx)
 	if err != nil {
@@ -236,7 +234,7 @@ func (s *Server) getHTTPHandler(ctx context.Context) (http.Handler, error) {
 	})
 
 	chain = chain.Append(func(next http.Handler) (http.Handler, error) {
-		return metrics.New(ctx, next, s.metricsStore, nil)
+		return metrics.New(ctx, next, s.metricsStore)
 	})
 
 	chain = chain.Append(func(next http.Handler) (http.Handler, error) {
@@ -501,10 +499,13 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		zap.Int("clientX224Length", len(rdcpReq.X224ConnectionPDU)))
 
 	reqCtx := middlewares.GetCtxRequestContext(ctx)
+	startedAt := time.Now()
 
 	cred, err := rdp.GetInjectedCredential(ctx, s.secretMan, reqCtx.ServiceConfig)
 	if err != nil {
 		zap.L().Debug("Could not resolve webrdp injected credential", zap.Error(err))
+		s.metricsStore.AddUpstreamResult(startedAt,
+			metricutils.NewUpstreamError(err, cmetrics.UpstreamReasonCredential))
 		writeRDCleanPathError(ctx, ws, encodeRDCleanPathGeneralError())
 		ws.Close(websocket.StatusInternalError, "could not resolve injected credential")
 		return
@@ -513,6 +514,8 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	trust, err := rdp.GetUpstreamTLSTrust(reqCtx.ServiceConfig)
 	if err != nil {
 		zap.L().Warn("Could not resolve webrdp upstream TLS trust", zap.Error(err))
+		s.metricsStore.AddUpstreamResult(startedAt,
+			metricutils.NewUpstreamError(err, cmetrics.UpstreamReasonTLS))
 		writeRDCleanPathError(ctx, ws, encodeRDCleanPathGeneralError())
 		ws.Close(websocket.StatusInternalError, "could not resolve upstream TLS trust")
 		return
@@ -523,6 +526,7 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		zap.L().Debug("Could not get webrdp upstream",
 			zap.String("requestedDestination", rdcpReq.Destination),
 			zap.Error(err))
+		s.metricsStore.AddUpstreamResult(startedAt, err)
 		writeRDCleanPathError(ctx, ws, encodeRDCleanPathHTTPError(http.StatusBadGateway))
 		ws.Close(websocket.StatusTryAgainLater, "could not resolve upstream")
 		return
@@ -536,6 +540,7 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		Credential: cred,
 		Trust:      trust,
 	})
+	s.metricsStore.AddUpstreamResult(startedAt, err)
 	if err != nil {
 		zap.L().Debug("Could not perform RDP handshake",
 			zap.String("requestedDestination", rdcpReq.Destination),
@@ -604,7 +609,7 @@ func (s *Server) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		zap.String("upstream", upstream.HostPort),
 		zap.Bool("secretless", cred != nil))
 
-	recvBytes, sentBytes := rdp.Relay(ctx, wsConn, handshake.TLSConn, handshake.RelayOptions)
+	recvBytes, sentBytes := rdp.Relay(ctx, wsConn, handshake.TLSConn, handshake.RelayOptions, nil)
 
 	zap.L().Debug("webrdp session ended",
 		zap.String("remoteAddr", r.RemoteAddr),

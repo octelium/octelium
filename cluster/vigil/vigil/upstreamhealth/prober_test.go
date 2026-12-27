@@ -34,6 +34,8 @@ import (
 
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
+	"github.com/octelium/octelium/cluster/common/metrics"
+	"github.com/octelium/octelium/cluster/common/metrics/metricstest"
 	"github.com/octelium/octelium/cluster/common/rscutils"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	utils_cert "github.com/octelium/octelium/pkg/utils/cert"
@@ -538,6 +540,7 @@ func TestProbe(t *testing.T) {
 }
 
 func TestCheckerProbes(t *testing.T) {
+	metricsReader := metricstest.New(t)
 	upstream := newTstUpstream(t, nil)
 
 	synctest.Test(t, func(t *testing.T) {
@@ -581,7 +584,7 @@ func TestCheckerProbes(t *testing.T) {
 		waitProbes(3)
 		assert.Equal(t, StateUnhealthy, c.GetState("default", endpoint))
 		assert.False(t, c.IsHealthy("inheriting", endpoint))
-		assert.Equal(t, int64(1), c.getUnhealthyCount())
+		assert.Equal(t, 1.0, metricsReader.GetValue(metrics.UpstreamEndpointUnhealthyCount.Definition))
 
 		upstream.set(http.StatusOK)
 
@@ -590,7 +593,7 @@ func TestCheckerProbes(t *testing.T) {
 
 		waitProbes(5)
 		assert.Equal(t, StateHealthy, c.GetState("default", endpoint))
-		assert.Equal(t, int64(0), c.getUnhealthyCount())
+		assert.Equal(t, 0.0, metricsReader.GetValue(metrics.UpstreamEndpointUnhealthyCount.Definition))
 
 		c.Close()
 		count := len(upstream.getReqs())

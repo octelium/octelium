@@ -22,6 +22,8 @@ import (
 
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/cluster/common/celengine"
+	"github.com/octelium/octelium/cluster/common/metrics"
+	"github.com/octelium/octelium/cluster/vigil/vigil/metricutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/pkg/errors"
@@ -72,6 +74,17 @@ func ShouldEnforcePluginErr(ctx context.Context, o *ShouldEnforcePluginOpts) (bo
 
 	reqCtx := middlewares.GetCtxRequestContext(ctx)
 
+	isMatched, err := evalCondition(ctx, reqCtx, o.CELEngine, cond)
+	if err != nil {
+		AddResult(reqCtx, plugin, metrics.PluginLegRequest, metrics.PluginResultErrorDenied)
+		return false, err
+	}
+
+	return isMatched, nil
+}
+
+func evalCondition(ctx context.Context, reqCtx *middlewares.RequestContext,
+	celEngine *celengine.CELEngine, cond *corev1.Condition) (bool, error) {
 	if ucorev1.GetRequestHTTP(reqCtx.DownstreamInfo.GetRequest()).GetIsBodyOmitted() &&
 		celengine.IsBodyCondition(cond) {
 		return false, errors.Errorf("Cannot evaluate the Plugin condition without the request body")
@@ -89,7 +102,7 @@ func ShouldEnforcePluginErr(ctx context.Context, o *ShouldEnforcePluginOpts) (bo
 		"ctx": reqCtx.ReqCtxMap,
 	}
 
-	isMatched, err := o.CELEngine.EvalCondition(ctx, cond, inputMap)
+	isMatched, err := celEngine.EvalCondition(ctx, cond, inputMap)
 	if err != nil {
 		zap.L().Error("Could not eval plugin condition", zap.Any("condition", cond))
 		return false, err
@@ -113,4 +126,90 @@ func matchesPhase(plugin ucorev1.HTTPPlugin, phase corev1.Service_Spec_Config_HT
 		zap.L().Warn("Middleware Phase is unset. This should not happen in production")
 		return false
 	}
+}
+
+func AddResult(reqCtx *middlewares.RequestContext, plugin ucorev1.HTTPPlugin, leg, result string) {
+	reqCtx.Metrics.AddPluginResult(getPluginType(plugin), leg, result)
+}
+
+func AddResponseResult(reqCtx *middlewares.RequestContext, plugin ucorev1.HTTPPlugin,
+	leg string, statusCode int) {
+	result := metrics.PluginResultResponded
+	if statusCode >= http.StatusBadRequest {
+		result = metrics.PluginResultDenied
+	}
+
+	AddResult(reqCtx, plugin, leg, result)
+}
+
+func getPluginType(plugin ucorev1.HTTPPlugin) string {
+	switch plugin := plugin.(type) {
+	case *corev1.Service_Spec_Config_HTTP_Plugin:
+		switch plugin.Type.(type) {
+		case *corev1.Service_Spec_Config_HTTP_Plugin_ExtProc_:
+			return "EXT_PROC"
+		case *corev1.Service_Spec_Config_HTTP_Plugin_Lua_:
+			return "LUA"
+		case *corev1.Service_Spec_Config_HTTP_Plugin_Direct_:
+			return "DIRECT"
+		case *corev1.Service_Spec_Config_HTTP_Plugin_RateLimit_:
+			return "RATE_LIMIT"
+		case *corev1.Service_Spec_Config_HTTP_Plugin_Cache_:
+			return "CACHE"
+		case *corev1.Service_Spec_Config_HTTP_Plugin_JsonSchema:
+			return "JSON_SCHEMA"
+		case *corev1.Service_Spec_Config_HTTP_Plugin_Path_:
+			return "PATH"
+		}
+	case *corev1.Service_Spec_Config_MCP_Plugin:
+		switch plugin.Type.(type) {
+		case *corev1.Service_Spec_Config_MCP_Plugin_ExtProc:
+			return "EXT_PROC"
+		case *corev1.Service_Spec_Config_MCP_Plugin_Lua:
+			return "LUA"
+		case *corev1.Service_Spec_Config_MCP_Plugin_Direct:
+			return "DIRECT"
+		case *corev1.Service_Spec_Config_MCP_Plugin_RateLimit:
+			return "RATE_LIMIT"
+		case *corev1.Service_Spec_Config_MCP_Plugin_JsonSchema:
+			return "JSON_SCHEMA"
+		case *corev1.Service_Spec_Config_MCP_Plugin_Path:
+			return "PATH"
+		case *corev1.Service_Spec_Config_MCP_Plugin_Guardrail_:
+			return "GUARDRAIL"
+		}
+	case *corev1.Service_Spec_Config_LLM_Plugin:
+		switch plugin.Type.(type) {
+		case *corev1.Service_Spec_Config_LLM_Plugin_ExtProc:
+			return "EXT_PROC"
+		case *corev1.Service_Spec_Config_LLM_Plugin_Lua:
+			return "LUA"
+		case *corev1.Service_Spec_Config_LLM_Plugin_Direct:
+			return "DIRECT"
+		case *corev1.Service_Spec_Config_LLM_Plugin_RateLimit:
+			return "RATE_LIMIT"
+		case *corev1.Service_Spec_Config_LLM_Plugin_JsonSchema:
+			return "JSON_SCHEMA"
+		case *corev1.Service_Spec_Config_LLM_Plugin_Path:
+			return "PATH"
+		case *corev1.Service_Spec_Config_LLM_Plugin_Prompt_:
+			return "PROMPT"
+		case *corev1.Service_Spec_Config_LLM_Plugin_Tools_:
+			return "TOOLS"
+		case *corev1.Service_Spec_Config_LLM_Plugin_Guardrail_:
+			return "GUARDRAIL"
+		case *corev1.Service_Spec_Config_LLM_Plugin_Model:
+			return "MODEL"
+		case *corev1.Service_Spec_Config_LLM_Plugin_Reasoning:
+			return "REASONING"
+		case *corev1.Service_Spec_Config_LLM_Plugin_TokenRateLimit_:
+			return "TOKEN_RATE_LIMIT"
+		case *corev1.Service_Spec_Config_LLM_Plugin_SemanticCache_:
+			return "SEMANTIC_CACHE"
+		case *corev1.Service_Spec_Config_LLM_Plugin_SemanticRouter_:
+			return "SEMANTIC_ROUTER"
+		}
+	}
+
+	return metricutils.ValueOther
 }

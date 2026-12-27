@@ -24,8 +24,10 @@ import (
 
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/cluster/common/celengine"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares/commonguardrail"
+	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares/commonplugin"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/pkg/errors"
 	"go.uber.org/zap"
@@ -89,22 +91,24 @@ func (m *prompt) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			if err != nil {
 				zap.L().Warn("Could not read the LLM request instructions",
 					zap.Error(err))
-				m.writeFailed(w, reqCtx)
+				m.writeFailed(w, reqCtx, plugin)
 				return
 			}
 			hasDownstreamInstructions = ret
 			isInstructionsRead = true
 		}
 
-		denied, err := m.apply(ctx, req, reqCtx, cfg, hasDownstreamInstructions)
+		result, err := m.apply(ctx, req, reqCtx, cfg, hasDownstreamInstructions)
 		if err != nil {
 			zap.L().Warn("Could not apply the LLM Prompt Plugin",
 				zap.String("plugin", plugin.GetName()), zap.Error(err))
-			m.writeFailed(w, reqCtx)
+			m.writeFailed(w, reqCtx, plugin)
 			return
 		}
 
-		if denied {
+		commonplugin.AddResult(reqCtx, plugin, metrics.PluginLegRequest, result)
+
+		if result == metrics.PluginResultDenied {
 			WriteError(w, &WriteErrorOpts{
 				Protocol:   reqCtx.LLM.GetProtocol(),
 				HTTPStatus: http.StatusForbidden,
@@ -138,7 +142,10 @@ func (m *prompt) hasInstructions(reqCtx *middlewares.RequestContext) (bool, erro
 	return ret != "", nil
 }
 
-func (m *prompt) writeFailed(w http.ResponseWriter, reqCtx *middlewares.RequestContext) {
+func (m *prompt) writeFailed(w http.ResponseWriter, reqCtx *middlewares.RequestContext,
+	plugin *corev1.Service_Spec_Config_LLM_Plugin) {
+	commonplugin.AddResult(reqCtx, plugin, metrics.PluginLegRequest, metrics.PluginResultErrorDenied)
+
 	WriteError(w, &WriteErrorOpts{
 		Protocol:   reqCtx.LLM.GetProtocol(),
 		HTTPStatus: http.StatusInternalServerError,
@@ -151,46 +158,50 @@ func (m *prompt) writeFailed(w http.ResponseWriter, reqCtx *middlewares.RequestC
 func (m *prompt) apply(ctx context.Context, req *http.Request,
 	reqCtx *middlewares.RequestContext,
 	cfg *corev1.Service_Spec_Config_LLM_Plugin_Prompt,
-	hasDownstreamInstructions bool) (bool, error) {
+	hasDownstreamInstructions bool) (string, error) {
 
 	if !isBodyParsedRoute(reqCtx.LLM.GetRoute()) || !reqCtx.LLM.IsBodyValid {
-		return false, nil
+		return metrics.PluginResultPassed, nil
 	}
 
 	d, err := newDoc(reqCtx.LLM.GetProtocol(), reqCtx.LLM.GetRoute(), reqCtx.Body)
 	if err != nil {
-		return false, err
+		return "", err
 	}
 
 	switch {
 	case cfg.GetSystem() != nil:
 		if !d.hasInstructionsCarrier() {
-			return false, nil
+			return metrics.PluginResultPassed, nil
 		}
 		denied, err := m.applySystem(ctx, reqCtx, d, cfg.GetSystem(),
 			hasDownstreamInstructions)
 		if err != nil {
-			return false, err
+			return "", err
 		}
 		if denied {
-			return true, nil
+			return metrics.PluginResultDenied, nil
 		}
 	case cfg.GetMessage() != nil:
 		if !d.hasMessagesCarrier() {
-			return false, nil
+			return metrics.PluginResultPassed, nil
 		}
 		if err := m.applyMessage(ctx, reqCtx, d, cfg.GetMessage()); err != nil {
-			return false, err
+			return "", err
 		}
 	default:
-		return false, nil
+		return metrics.PluginResultPassed, nil
 	}
 
 	if !d.isChanged() {
-		return false, nil
+		return metrics.PluginResultPassed, nil
 	}
 
-	return false, writeDoc(req, reqCtx, d)
+	if err := writeDoc(req, reqCtx, d); err != nil {
+		return "", err
+	}
+
+	return metrics.PluginResultModified, nil
 }
 
 func (m *prompt) applySystem(ctx context.Context, reqCtx *middlewares.RequestContext,

@@ -29,7 +29,9 @@ import (
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/cluster/common/celengine"
 	"github.com/octelium/octelium/cluster/common/k8sutils"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/vutils"
+	"github.com/octelium/octelium/cluster/vigil/vigil/metricutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/httputils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares/llm"
@@ -60,6 +62,9 @@ func (m *middleware) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 
 	if err := m.setRequestHeaders(req, reqCtx); err != nil {
 		zap.L().Warn("Could not setRequestHeaders", zap.Error(err))
+		reqCtx.SetUpstreamStarted()
+		reqCtx.SetUpstreamError(middlewares.UpstreamOutcomeError,
+			metricutils.NewUpstreamError(err, metrics.UpstreamReasonCredential))
 		if ucorev1.ToService(reqCtx.Service).IsLLM() {
 			llm.WriteError(rw, &llm.WriteErrorOpts{
 				Protocol:   reqCtx.LLM.GetProtocol(),

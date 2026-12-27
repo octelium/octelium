@@ -23,6 +23,7 @@ import (
 	"github.com/octelium/octelium/apis/cluster/coctovigilv1"
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/cluster/common/identityassertion"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/vigil/vigil/loadbalancer"
 	"github.com/octelium/octelium/cluster/vigil/vigil/octovigilc"
@@ -33,6 +34,7 @@ import (
 
 func Recover(fns ...func(any)) {
 	if err := recover(); err != nil {
+		metrics.PanicRecoveries.Add(context.Background(), 1)
 		zap.L().Error("Recovered from Vigil connection panic",
 			zap.Any("error", err),
 			zap.ByteString("stack", debug.Stack()))
@@ -68,4 +70,5 @@ type PostAuthorizeRequest struct {
 
 type PostAuthorizeResponse struct {
 	IsAuthorized bool
+	Reason       string
 }

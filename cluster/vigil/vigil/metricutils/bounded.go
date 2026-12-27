@@ -25,20 +25,9 @@ const (
 	ValueUnset   = "UNSET"
 	ValueOther   = "OTHER"
 	ValueUnknown = "UNKNOWN"
-	ValueNone    = "NONE"
 )
 
 const maxBoundedValueLen = 128
-
-func Bounded(arg string, allowed map[string]struct{}) string {
-	if arg == "" {
-		return ValueUnset
-	}
-	if _, ok := allowed[arg]; ok {
-		return arg
-	}
-	return ValueOther
-}
 
 func BoundedSlice(arg string, allowed []string) string {
 	if arg == "" {
@@ -66,7 +55,7 @@ func NewBoundedValues(max int) *BoundedValues {
 	}
 }
 
-func (b *BoundedValues) Get(arg string) string {
+func (b *BoundedValues) Get(arg string, isKnownOnly bool) string {
 	if arg == "" {
 		return ValueUnset
 	}
@@ -82,7 +71,7 @@ func (b *BoundedValues) Get(arg string) string {
 	if ok {
 		return arg
 	}
-	if isFull {
+	if isFull || isKnownOnly {
 		return ValueOther
 	}
 

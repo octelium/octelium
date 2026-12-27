@@ -35,6 +35,7 @@ import (
 	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/apis/rsc/rcachev1"
 	"github.com/octelium/octelium/cluster/common/celengine"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares"
@@ -126,61 +127,40 @@ func (m *middleware) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 			continue
 		}
 
-		if !m.canUseCacheInPhase(reqCtx) || isStreamingRequest(req, reqCtx) {
-			m.next.ServeHTTP(rw, req)
-			return
-		}
-
-		if !cacheC.AllowUnsafeMethods {
-			switch req.Method {
-			case http.MethodGet, http.MethodHead:
-			default:
-				m.next.ServeHTTP(rw, req)
-				return
-			}
-		}
-
-		key, isCustomKey := m.getKey(ctx, cacheC, reqCtx, req)
+		key := m.getRequestKey(ctx, cacheC, reqCtx, req)
 		if len(key) == 0 {
+			commonplugin.AddResult(reqCtx, plugin, metrics.PluginLegRequest, metrics.PluginResultPassed)
 			m.next.ServeHTTP(rw, req)
 			return
 		}
 
-		if !requestAllowsCache(req, isCustomKey, m.phase) {
-			m.next.ServeHTTP(rw, req)
+		isServed, err := m.serveCachedResponse(ctx, rw, req, key, cacheC)
+		if isServed {
+			addResult(ctx, reqCtx, plugin, true, nil)
 			return
 		}
 
-		if m.serveCachedResponse(ctx, rw, req, key, cacheC) {
-			return
-		}
-
-		release, isLeader, err := m.fills.acquire(ctx, string(key))
-		if err != nil {
-			m.next.ServeHTTP(rw, req)
-			return
-		}
-
-		if !isLeader {
-			if m.serveCachedResponse(ctx, rw, req, key, cacheC) {
-				return
-			}
-
-			if cacheC.UseXCacheHeader {
-				rw.Header().Set("X-Cache", "MISS")
-			}
-
+		release, isLeader, acquireErr := m.fills.acquire(ctx, string(key))
+		if acquireErr != nil {
+			addResult(ctx, reqCtx, plugin, false, acquireErr)
 			m.next.ServeHTTP(rw, req)
 			return
 		}
 		defer release()
 
-		if m.serveCachedResponse(ctx, rw, req, key, cacheC) {
+		isServed, err = m.serveCachedResponse(ctx, rw, req, key, cacheC)
+		addResult(ctx, reqCtx, plugin, isServed, err)
+		if isServed {
 			return
 		}
 
 		if cacheC.UseXCacheHeader {
 			rw.Header().Set("X-Cache", "MISS")
+		}
+
+		if !isLeader {
+			m.next.ServeHTTP(rw, req)
+			return
 		}
 
 		crw := newResponseWriter(rw, getMaxCacheBodySize(cacheC))
@@ -194,6 +174,43 @@ func (m *middleware) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 	}
 
 	m.next.ServeHTTP(rw, req)
+}
+
+func addResult(ctx context.Context, reqCtx *middlewares.RequestContext,
+	plugin ucorev1.HTTPPlugin, isServed bool, err error) {
+	result := metrics.PluginResultPassed
+	switch {
+	case isServed:
+		result = metrics.PluginResultResponded
+	case err != nil && ctx.Err() == nil:
+		result = metrics.PluginResultErrorAllowed
+	}
+
+	commonplugin.AddResult(reqCtx, plugin, metrics.PluginLegRequest, result)
+}
+
+func (m *middleware) getRequestKey(ctx context.Context,
+	cacheC *corev1.Service_Spec_Config_HTTP_Plugin_Cache,
+	reqCtx *middlewares.RequestContext,
+	req *http.Request) []byte {
+	if !m.canUseCacheInPhase(reqCtx) || isStreamingRequest(req, reqCtx) {
+		return nil
+	}
+
+	if !cacheC.AllowUnsafeMethods {
+		switch req.Method {
+		case http.MethodGet, http.MethodHead:
+		default:
+			return nil
+		}
+	}
+
+	key, isCustomKey := m.getKey(ctx, cacheC, reqCtx, req)
+	if len(key) == 0 || !requestAllowsCache(req, isCustomKey, m.phase) {
+		return nil
+	}
+
+	return key
 }
 
 func (m *middleware) canUseCacheInPhase(reqCtx *middlewares.RequestContext) bool {
@@ -402,7 +419,7 @@ func (m *middleware) serveCachedResponse(ctx context.Context,
 	rw http.ResponseWriter,
 	req *http.Request,
 	key []byte,
-	cacheC *corev1.Service_Spec_Config_HTTP_Plugin_Cache) bool {
+	cacheC *corev1.Service_Spec_Config_HTTP_Plugin_Cache) (bool, error) {
 	cacheCtx, cancel := context.WithTimeout(ctx, cacheOperationTimeout)
 	defer cancel()
 
@@ -410,27 +427,28 @@ func (m *middleware) serveCachedResponse(ctx context.Context,
 		Key: key,
 	})
 	if err != nil {
-		if !grpcerr.IsNotFound(err) {
-			zap.L().Warn("Could not read HTTP cache", zap.Error(err))
+		if grpcerr.IsNotFound(err) {
+			return false, nil
 		}
-		return false
+		zap.L().Warn("Could not read HTTP cache", zap.Error(err))
+		return false, err
 	}
 
 	if resp == nil || len(resp.Data) == 0 || len(resp.Data) > maxCachedEntrySize {
-		return false
+		return false, nil
 	}
 
 	cached := &cvigilv1.CacheHTTP{}
 	if err := pbutils.Unmarshal(resp.Data, cached); err != nil {
 		zap.L().Warn("Could not unmarshal cached HTTP response", zap.Error(err))
-		return false
+		return false, err
 	}
 
 	if !isCacheableStatus(int(cached.Code)) ||
 		len(cached.Body) > absoluteMaxCacheBodySize ||
 		len(cached.Headers) > maxCachedHeaderCount ||
 		uint64(len(cached.Body)) > getMaxCacheBodySize(cacheC) {
-		return false
+		return false, nil
 	}
 
 	hdr := rw.Header()
@@ -467,7 +485,7 @@ func (m *middleware) serveCachedResponse(ctx context.Context,
 		}
 	}
 
-	return true
+	return true, nil
 }
 
 func (m *middleware) cacheResponse(req *http.Request,

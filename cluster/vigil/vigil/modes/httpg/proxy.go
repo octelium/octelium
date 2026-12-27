@@ -283,7 +283,7 @@ func (s *Server) getProxy(ctx context.Context) (http.Handler, error) {
 				statusCode = http.StatusBadGateway
 				kind = middlewares.UpstreamOutcomeConnectionError
 			case errors.Is(err, context.Canceled):
-				statusCode = 499
+				statusCode = statusClientClosedRequest
 			case errors.Is(err, errUpstreamCredentials):
 				zap.L().Warn("Could not set the upstream credentials", zap.Error(err))
 				statusCode = http.StatusBadGateway
@@ -308,7 +308,7 @@ func (s *Server) getProxy(ctx context.Context) (http.Handler, error) {
 				kind = middlewares.UpstreamOutcomeError
 			}
 
-			reqCtx.SetUpstreamOutcome(kind, 0)
+			reqCtx.SetUpstreamError(kind, getUpstreamError(request.Context(), statusCode, err))
 
 			w.Header().Set("Server", "octelium")
 			w.WriteHeader(statusCode)
@@ -316,6 +316,17 @@ func (s *Server) getProxy(ctx context.Context) (http.Handler, error) {
 		},
 	}
 	return ret, nil
+}
+
+func getUpstreamError(ctx context.Context, statusCode int, err error) error {
+	switch {
+	case errors.Is(context.Cause(ctx), errUpstreamTimeout):
+		return errUpstreamTimeout
+	case statusCode == statusClientClosedRequest, errors.Is(ctx.Err(), context.Canceled):
+		return context.Canceled
+	default:
+		return err
+	}
 }
 
 func removeAcceptEncoding(outReq *http.Request, svc *corev1.Service) {

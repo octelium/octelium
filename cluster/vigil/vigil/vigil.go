@@ -19,6 +19,8 @@ package vigil
 import (
 	"context"
 	"os"
+	"sync"
+	"time"
 
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
@@ -53,12 +55,16 @@ import (
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/webrdp"
 )
 
+const sessionCloseTimeout = 500 * time.Millisecond
+
 type Server struct {
 	opts       *Opts
 	octeliumC  octeliumc.ClientInterface
 	octovigilC *octovigilc.Client
 	svcUID     string
+	serverMu   sync.Mutex
 	server     modes.Server
+	isClosed   bool
 	svcCtl     *controllers.ServiceController
 	secretMan  *secretman.SecretManager
 	lbManager  *loadbalancer.LBManager
@@ -119,14 +125,10 @@ func NewServer(ctx context.Context, opts *Opts) (*Server, error) {
 		return nil, err
 	}
 
-	ret.healthChecker, err = upstreamhealth.New(ctx, &upstreamhealth.Opts{
-		Service:   svc,
+	ret.healthChecker = upstreamhealth.New(ctx, &upstreamhealth.Opts{
 		SecretMan: ret.secretMan,
 		Domain:    cc.Status.Domain,
 	})
-	if err != nil {
-		return nil, err
-	}
 
 	ret.lbManager.SetEndpointFilter(ret.healthChecker)
 
@@ -154,6 +156,12 @@ func NewServer(ctx context.Context, opts *Opts) (*Server, error) {
 
 		if (new.Spec.Mode != old.Spec.Mode) ||
 			(ucorev1.ToService(new).RealPort() != ucorev1.ToService(old).RealPort()) {
+			ret.serverMu.Lock()
+			defer ret.serverMu.Unlock()
+			if ret.isClosed {
+				return nil
+			}
+
 			zap.L().Info("Mode or Port changed. Reloading Service...")
 			ret.server.Close()
 			zap.L().Debug("Server is now closed")
@@ -180,6 +188,7 @@ func NewServer(ctx context.Context, opts *Opts) (*Server, error) {
 func (s *Server) createServer(ctx context.Context) error {
 	mode := ucorev1.ToService(s.vCache.GetService()).GetMode()
 
+	var server modes.Server
 	var err error
 
 	opts := &modes.Opts{
@@ -199,19 +208,19 @@ func (s *Server) createServer(ctx context.Context) error {
 	switch mode {
 	case corev1.Service_Spec_SSH:
 		zap.L().Debug("Starting in SSH mode")
-		s.server, err = ssh.New(ctx, opts)
+		server, err = ssh.New(ctx, opts)
 	case corev1.Service_Spec_UDP:
 		zap.L().Debug("Starting in UDP mode")
-		s.server, err = udp.New(ctx, opts)
+		server, err = udp.New(ctx, opts)
 	case corev1.Service_Spec_TCP, corev1.Service_Spec_MODE_UNSET:
 		zap.L().Debug("Starting in TCP mode")
-		s.server, err = tcp.New(ctx, opts)
+		server, err = tcp.New(ctx, opts)
 	case corev1.Service_Spec_RDP:
 		zap.L().Debug("Starting in RDP mode")
-		s.server, err = rdp.New(ctx, opts)
+		server, err = rdp.New(ctx, opts)
 	case corev1.Service_Spec_DNS:
 		zap.L().Debug("Starting in DNS mode")
-		s.server, err = dns.New(ctx, opts)
+		server, err = dns.New(ctx, opts)
 	case corev1.Service_Spec_HTTP,
 		corev1.Service_Spec_KUBERNETES,
 		corev1.Service_Spec_GRPC,
@@ -219,24 +228,30 @@ func (s *Server) createServer(ctx context.Context) error {
 		corev1.Service_Spec_MCP,
 		corev1.Service_Spec_LLM:
 		zap.L().Debug("Starting in HTTP mode", zap.String("mode", mode.String()))
-		s.server, err = httpg.New(ctx, opts)
+		server, err = httpg.New(ctx, opts)
 	case corev1.Service_Spec_RDP_WEB:
 		zap.L().Debug("Starting in Web RDP mode")
-		s.server, err = webrdp.New(ctx, opts)
+		server, err = webrdp.New(ctx, opts)
 	case corev1.Service_Spec_POSTGRES:
 		zap.L().Debug("Starting in Postgres mode", zap.String("mode", mode.String()))
-		s.server, err = postgres.New(ctx, opts)
+		server, err = postgres.New(ctx, opts)
 	case corev1.Service_Spec_MYSQL:
 		zap.L().Debug("Starting in MySQL mode", zap.String("mode", mode.String()))
-		s.server, err = mysql.New(ctx, opts)
+		server, err = mysql.New(ctx, opts)
 	case corev1.Service_Spec_SOCKS5:
 		zap.L().Debug("Starting in SOCKS5 mode", zap.String("mode", mode.String()))
-		s.server, err = socks5.New(ctx, opts)
+		server, err = socks5.New(ctx, opts)
 	default:
 		return errors.Errorf("Unsupported protocol type by Vigil's server: %s", mode)
 	}
 
-	return err
+	if err != nil {
+		return err
+	}
+
+	s.server = server
+
+	return nil
 }
 
 func (s *srvMainI) GetService() *corev1.Service {
@@ -283,6 +298,20 @@ func (s *Server) Run(ctx context.Context) error {
 	return nil
 }
 
+func (s *Server) close() {
+	s.healthChecker.Close()
+
+	s.serverMu.Lock()
+	defer s.serverMu.Unlock()
+
+	s.isClosed = true
+	if err := s.server.Close(); err != nil {
+		zap.L().Debug("Could not close the server", zap.Error(err))
+	}
+
+	time.Sleep(sessionCloseTimeout)
+}
+
 func Run(ctx context.Context) error {
 
 	pprofsrv.New().Run(ctx)
@@ -318,7 +347,7 @@ func Run(ctx context.Context) error {
 
 	<-ctx.Done()
 
-	s.healthChecker.Close()
+	s.close()
 
 	return nil
 }

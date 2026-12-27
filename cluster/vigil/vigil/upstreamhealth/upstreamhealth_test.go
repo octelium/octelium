@@ -28,6 +28,8 @@ import (
 	"github.com/octelium/octelium/apis/rsc/rcorev1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/common/grpcutils"
+	"github.com/octelium/octelium/cluster/common/metrics"
+	"github.com/octelium/octelium/cluster/common/metrics/metricstest"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/vigil/vigil/secretman"
 	"github.com/octelium/octelium/cluster/vigil/vigil/vcache"
@@ -146,12 +148,10 @@ func newTstChecker(t *testing.T, secrets ...*corev1.Secret) *Checker {
 	}, cache)
 	require.Nil(t, err)
 
-	ret, err := New(t.Context(), &Opts{
-		Service:   tstService(corev1.Service_Spec_HTTP, nil),
+	ret := New(t.Context(), &Opts{
 		SecretMan: secretMan,
 		Domain:    "example.com",
 	})
-	require.Nil(t, err)
 	t.Cleanup(ret.Close)
 
 	return ret
@@ -202,6 +202,7 @@ func TestGetNextState(t *testing.T) {
 }
 
 func TestSetResultFlapping(t *testing.T) {
+	metricsReader := metricstest.New(t)
 	c := newTstChecker(t)
 	healthCheck := tstHealthCheck("/health")
 	healthCheck.SuccessThreshold = 2
@@ -210,6 +211,7 @@ func TestSetResultFlapping(t *testing.T) {
 		endpoint:    tstEndpoint("http://localhost"),
 		healthCheck: healthCheck,
 		configNames: []string{"default"},
+		svc:         tstService(corev1.Service_Spec_HTTP, nil),
 	}
 	tgt := &target{}
 
@@ -235,7 +237,9 @@ func TestSetResultFlapping(t *testing.T) {
 		assert.Equal(t, tc.want, State(tgt.state.Load()))
 	}
 
-	assert.Equal(t, int64(0), c.getUnhealthyCount())
+	assert.Equal(t, 5.0, metricsReader.GetValue(metrics.UpstreamHealthChecks.Definition,
+		metrics.AttrServiceConfig.String("default"),
+		metrics.AttrOutcome.String(metrics.OutcomeFailure)))
 }
 
 func TestSchedulingDelays(t *testing.T) {
@@ -250,6 +254,8 @@ func TestSchedulingDelays(t *testing.T) {
 }
 
 func TestReconcile(t *testing.T) {
+	metricsReader := metricstest.New(t)
+
 	synctest.Test(t, func(t *testing.T) {
 		c := newTstChecker(t)
 
@@ -293,7 +299,7 @@ func TestReconcile(t *testing.T) {
 			Url:  "http://a.example.com",
 			User: "john",
 		}))
-		assert.Equal(t, int64(1), c.getUnhealthyCount())
+		assert.Equal(t, 1.0, metricsReader.GetValue(metrics.UpstreamEndpointUnhealthyCount.Definition))
 
 		svc = pbutils.Clone(svc).(*corev1.Service)
 		svc.Spec.Config.GetHttp().EnableRequestBuffering = true

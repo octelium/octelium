@@ -26,7 +26,9 @@ import (
 
 	"github.com/octelium/octelium/apis/cluster/coctovigilv1"
 	"github.com/octelium/octelium/apis/main/corev1"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/vutils"
+	"github.com/octelium/octelium/cluster/vigil/vigil/metricutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/httputils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares"
 	"github.com/octelium/octelium/cluster/vigil/vigil/octovigilc"
@@ -324,19 +326,22 @@ func hasPreAuthPlugin(cfg *corev1.Service_Spec_Config) bool {
 	})
 }
 
-func writeBodyError(ctx context.Context, w http.ResponseWriter, err error) {
+func writeBodyError(ctx context.Context, w http.ResponseWriter,
+	serviceMetrics *metricutils.ServiceMetrics, err error) {
 	switch {
 	case errors.Is(err, errBodyTooLarge), errors.Is(err, middlewares.ErrBodyMemoryTooLarge):
 		w.WriteHeader(http.StatusRequestEntityTooLarge)
 	case errors.Is(err, errBodyTimeout):
 		w.WriteHeader(http.StatusRequestTimeout)
 	case errors.Is(err, middlewares.ErrBodyMemoryExhausted):
+		serviceMetrics.AddConnectionRejection(metrics.ConnectionRejectionReasonBodyBudget)
 		zap.L().Warn("Could not read the request body", zap.Error(err))
 		w.Header().Set("Retry-After", "1")
 		w.WriteHeader(http.StatusServiceUnavailable)
 	case ctx.Err() != nil, grpcerr.IsCanceled(err):
 		w.WriteHeader(http.StatusBadRequest)
 	case grpcerr.IsDeadlineExceeded(err), grpcerr.IsUnavailable(err):
+		serviceMetrics.AddDecision(metrics.AccessStageRequest, nil, err)
 		zap.L().Warn("Could not reach Octovigil to do Authenticate", zap.Error(err))
 		w.WriteHeader(http.StatusServiceUnavailable)
 	default:

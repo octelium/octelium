@@ -24,6 +24,7 @@ import (
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/rsc/rratelimitv1"
 	"github.com/octelium/octelium/cluster/common/celengine"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares"
@@ -85,6 +86,7 @@ func (m *middleware) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 
 			key := m.getKey(ctx, plugin.GetName(), rateLimit, reqCtx)
 			if key == "" {
+				commonplugin.AddResult(reqCtx, plugin, metrics.PluginLegRequest, metrics.PluginResultErrorAllowed)
 				continue
 			}
 
@@ -98,12 +100,18 @@ func (m *middleware) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 				if grpcerr.IsInternal(err) {
 					zap.L().Warn("CheckSlidingWindow error", zap.Error(err))
 				}
+				if ctx.Err() == nil {
+					commonplugin.AddResult(reqCtx, plugin, metrics.PluginLegRequest, metrics.PluginResultErrorAllowed)
+				}
 				continue
 			}
 
 			if resp.IsAllowed {
+				commonplugin.AddResult(reqCtx, plugin, metrics.PluginLegRequest, metrics.PluginResultPassed)
 				continue
 			}
+
+			commonplugin.AddResult(reqCtx, plugin, metrics.PluginLegRequest, metrics.PluginResultDenied)
 
 			for _, hdr := range rateLimit.Headers {
 				rw.Header().Set(hdr.Key, hdr.Value)

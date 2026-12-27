@@ -22,7 +22,9 @@ import (
 	"net"
 	"time"
 
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/vigil/vigil/loadbalancer"
+	"github.com/octelium/octelium/cluster/vigil/vigil/metricutils"
 	"github.com/pkg/errors"
 	"go.uber.org/zap"
 )
@@ -182,7 +184,7 @@ func PerformHandshake(ctx context.Context, p *HandshakeParams) (*HandshakeResult
 		}
 
 		if err := driveCredSSP(tlsConn, p.Credential, serverPublicKey, credsspTarget(p.Upstream)); err != nil {
-			return nil, err
+			return nil, metricutils.NewUpstreamError(err, metrics.UpstreamReasonCredential)
 		}
 
 		zap.L().Debug("CredSSP handshake with upstream completed",

@@ -24,9 +24,11 @@ import (
 	"sync"
 
 	"github.com/octelium/octelium/apis/main/corev1"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/httputils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares/commonguardrail"
+	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares/commonplugin"
 	"go.uber.org/zap"
 )
 
@@ -215,6 +217,9 @@ func (rw *guardResponseWriter) inspectText(text string) (*activeGuardrail,
 		if commonguardrail.DeniedFinding(findings) != nil {
 			return active, corev1.AccessLog_Entry_Info_LLM_Guardrail_DENIED
 		}
+
+		commonplugin.AddResult(rw.reqCtx, active.plugin,
+			metrics.PluginLegResponse, metrics.PluginResultPassed)
 	}
 
 	return nil, corev1.AccessLog_Entry_Info_LLM_Guardrail_RESULT_UNSET
@@ -230,15 +235,10 @@ func (rw *guardResponseWriter) writeBlocked(active *activeGuardrail,
 	rw.hdrWritten = true
 	rw.reqCtx.LLMResponseDenied = true
 
-	var cfg *corev1.Service_Spec_Config_LLM_Plugin_Guardrail
-	var plugin string
-	if active != nil {
-		cfg = active.cfg
-		plugin = active.name()
-	}
-
 	rw.reqCtx.SetLLMGuardrail(result,
-		corev1.Service_Spec_Config_LLM_Plugin_Guardrail_RESPONSE, plugin)
+		corev1.Service_Spec_Config_LLM_Plugin_Guardrail_RESPONSE, active.name())
+	commonplugin.AddResult(rw.reqCtx, active.plugin,
+		metrics.PluginLegResponse, getGuardrailPluginResult(result))
 
 	hdr := rw.Header()
 	hdr.Del("Content-Length")
@@ -250,7 +250,7 @@ func (rw *guardResponseWriter) writeBlocked(active *activeGuardrail,
 		HTTPStatus: http.StatusForbidden,
 		Type:       ErrTypePermission,
 		Code:       ErrCodeGuardrail,
-		Message:    guardrailDenyMessage(cfg),
+		Message:    guardrailDenyMessage(active.cfg),
 	})
 }
 

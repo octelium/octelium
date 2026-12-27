@@ -25,8 +25,10 @@ import (
 
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/cluster/common/celengine"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/httputils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares"
+	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares/commonplugin"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/pkg/errors"
 	"go.uber.org/zap"
@@ -78,12 +80,13 @@ func (m *reasoning) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
-	cfg, ok := m.resolve(ctx, w, reqCtx)
+	cfg, plugin, ok := m.resolve(ctx, w, reqCtx)
 	if !ok {
 		return
 	}
 
 	errOpts, err := m.setReasoning(ctx, req, reqCtx, cfg)
+	addReasoningResult(reqCtx, plugin, err != nil || errOpts != nil)
 	if err != nil {
 		zap.L().Warn("Could not set the LLM reasoning configuration", zap.Error(err))
 		WriteError(w, &WriteErrorOpts{
@@ -103,11 +106,30 @@ func (m *reasoning) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	m.next.ServeHTTP(w, req)
 }
 
+func addReasoningResult(reqCtx *middlewares.RequestContext,
+	plugin *corev1.Service_Spec_Config_LLM_Plugin, isFailed bool) {
+	if plugin == nil {
+		return
+	}
+
+	result := metrics.PluginResultPassed
+	switch {
+	case isFailed:
+		result = metrics.PluginResultErrorDenied
+	case reqCtx.LLMReasoning != nil:
+		result = metrics.PluginResultModified
+	}
+
+	commonplugin.AddResult(reqCtx, plugin, metrics.PluginLegRequest, result)
+}
+
 func (m *reasoning) resolve(ctx context.Context, w http.ResponseWriter,
-	reqCtx *middlewares.RequestContext) (*corev1.Service_Spec_Config_LLM_Reasoning, bool) {
+	reqCtx *middlewares.RequestContext) (*corev1.Service_Spec_Config_LLM_Reasoning,
+	*corev1.Service_Spec_Config_LLM_Plugin, bool) {
 
 	svcCfg := ucorev1.ToServiceConfig(reqCtx.ServiceConfig)
 	ret := svcCfg.GetLLM().GetReasoning()
+	var retPlugin *corev1.Service_Spec_Config_LLM_Plugin
 
 	for _, plugin := range svcCfg.GetLLMPlugins() {
 		cfg := plugin.GetReasoning()
@@ -123,16 +145,17 @@ func (m *reasoning) resolve(ctx context.Context, w http.ResponseWriter,
 			errCode:   ErrCodeReasoning,
 		})
 		if !ok {
-			return nil, false
+			return nil, nil, false
 		}
 		if !isEnforced {
 			continue
 		}
 
 		ret = cfg
+		retPlugin = plugin
 	}
 
-	return ret, true
+	return ret, retPlugin, true
 }
 
 func (m *reasoning) setReasoning(ctx context.Context, req *http.Request,

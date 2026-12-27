@@ -28,9 +28,11 @@ import (
 	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/apis/rsc/rvectorv1"
 	"github.com/octelium/octelium/cluster/common/celengine"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares"
+	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares/commonplugin"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	"github.com/octelium/octelium/pkg/grpcerr"
@@ -148,7 +150,7 @@ func (m *semanticCache) serve(w http.ResponseWriter, req *http.Request,
 
 	embeddingCfg := resolveEmbedding(reqCtx, cfg.GetEmbedding())
 	if !isSemanticRequest(reqCtx) || embeddingCfg == nil {
-		setSemanticCacheResult(reqCtx, plugin,
+		setSemanticCacheResult(ctx, reqCtx, plugin,
 			middlewares.LLMSemanticCacheBypass, 0)
 		m.next.ServeHTTP(w, req)
 		return
@@ -158,14 +160,14 @@ func (m *semanticCache) serve(w http.ResponseWriter, req *http.Request,
 	if err != nil {
 		zap.L().Debug("Could not build the LLM SemanticCache key",
 			zap.String("plugin", plugin.GetName()), zap.Error(err))
-		setSemanticCacheResult(reqCtx, plugin,
+		setSemanticCacheResult(ctx, reqCtx, plugin,
 			middlewares.LLMSemanticCacheBypass, 0)
 		m.next.ServeHTTP(w, req)
 		return
 	}
 
 	res := m.lookup(ctx, reqCtx, key, embeddingCfg, cfg)
-	setSemanticCacheResult(reqCtx, plugin, res.result, res.similarity)
+	setSemanticCacheResult(ctx, reqCtx, plugin, res.result, res.similarity)
 
 	if res.entry != nil {
 		m.writeEntry(w, cfg, res.entry)
@@ -421,7 +423,7 @@ func (m *semanticCache) writeEntry(w http.ResponseWriter,
 	w.Write(entry.Body)
 }
 
-func setSemanticCacheResult(reqCtx *middlewares.RequestContext,
+func setSemanticCacheResult(ctx context.Context, reqCtx *middlewares.RequestContext,
 	plugin *corev1.Service_Spec_Config_LLM_Plugin,
 	result middlewares.LLMSemanticCacheResult, similarity float32) {
 	reqCtx.LLMSemanticCache = &middlewares.LLMSemanticCacheInfo{
@@ -429,6 +431,18 @@ func setSemanticCacheResult(reqCtx *middlewares.RequestContext,
 		Similarity: similarity,
 		Plugin:     plugin.GetName(),
 	}
+
+	pluginResult := metrics.PluginResultPassed
+	switch result {
+	case middlewares.LLMSemanticCacheExactHit, middlewares.LLMSemanticCacheSemanticHit:
+		pluginResult = metrics.PluginResultResponded
+	case middlewares.LLMSemanticCacheError:
+		if ctx.Err() == nil {
+			pluginResult = metrics.PluginResultErrorAllowed
+		}
+	}
+
+	commonplugin.AddResult(reqCtx, plugin, metrics.PluginLegRequest, pluginResult)
 }
 
 func isStorableResponse(reqCtx *middlewares.RequestContext) bool {

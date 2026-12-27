@@ -26,8 +26,10 @@ import (
 
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/cluster/common/celengine"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/httputils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares"
+	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares/commonplugin"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/pkg/errors"
 	"go.uber.org/zap"
@@ -64,6 +66,7 @@ func (m *model) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 
 	if err := m.setModel(req, reqCtx, target); err != nil {
 		zap.L().Warn("Could not set the LLM upstream model", zap.Error(err))
+		target.addResult(reqCtx, metrics.PluginResultErrorDenied)
 		WriteError(w, &WriteErrorOpts{
 			Protocol:   reqCtx.LLM.GetProtocol(),
 			HTTPStatus: http.StatusInternalServerError,
@@ -74,13 +77,28 @@ func (m *model) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	result := metrics.PluginResultPassed
+	if reqCtx.LLMModel != nil {
+		result = metrics.PluginResultModified
+	}
+	target.addResult(reqCtx, result)
+
 	m.next.ServeHTTP(w, req)
 }
 
 type modelTarget struct {
-	cfg    *corev1.Service_Spec_Config_LLM_Model
-	source corev1.AccessLog_Entry_Info_LLM_Model_Source
-	plugin string
+	cfg         *corev1.Service_Spec_Config_LLM_Model
+	source      corev1.AccessLog_Entry_Info_LLM_Model_Source
+	plugin      string
+	modelPlugin *corev1.Service_Spec_Config_LLM_Plugin
+}
+
+func (t *modelTarget) addResult(reqCtx *middlewares.RequestContext, result string) {
+	if t.modelPlugin == nil {
+		return
+	}
+
+	commonplugin.AddResult(reqCtx, t.modelPlugin, metrics.PluginLegRequest, result)
 }
 
 func (m *model) resolve(ctx context.Context, w http.ResponseWriter,
@@ -126,9 +144,10 @@ func (m *model) resolve(ctx context.Context, w http.ResponseWriter,
 		}
 
 		ret = &modelTarget{
-			cfg:    cfg,
-			source: corev1.AccessLog_Entry_Info_LLM_Model_PLUGIN,
-			plugin: plugin.GetName(),
+			cfg:         cfg,
+			source:      corev1.AccessLog_Entry_Info_LLM_Model_PLUGIN,
+			plugin:      plugin.GetName(),
+			modelPlugin: plugin,
 		}
 	}
 

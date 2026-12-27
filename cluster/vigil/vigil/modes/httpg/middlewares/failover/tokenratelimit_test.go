@@ -209,7 +209,7 @@ func TestServeHTTPTokenRateLimit(t *testing.T) {
 				&fakeOcteliumC{rateLimitC: rateLimitC}, svc.Metadata.Uid)
 			require.Nil(t, err)
 
-			mdlwr, err := New(ctx, trl, vCache, loadbalancer.NewLbManager(nil, vCache, nil), nil)
+			mdlwr, err := New(ctx, trl, vCache, loadbalancer.NewLbManager(nil, vCache, nil))
 			require.Nil(t, err)
 
 			req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))

@@ -192,11 +192,13 @@ func TestSetUpstreamOutcome(t *testing.T) {
 
 	reqCtx.SetUpstreamSent()
 	assert.True(t, reqCtx.SetUpstreamOutcome(UpstreamOutcomeResponse, 503))
+	assert.False(t, reqCtx.UpstreamOutcome.EndedAt.IsZero())
 	assert.Equal(t, UpstreamOutcome{
 		Kind:       UpstreamOutcomeResponse,
 		StatusCode: 503,
 		IsSent:     true,
 		IsFailover: true,
+		EndedAt:    reqCtx.UpstreamOutcome.EndedAt,
 	}, reqCtx.UpstreamOutcome)
 
 	assert.False(t, reqCtx.SetUpstreamOutcome(UpstreamOutcomeError, 503))
@@ -394,7 +396,7 @@ func TestRequestContextAttemptFields(t *testing.T) {
 	kept := []string{
 		"Service", "CreatedAt", "IsAuthorized", "IsAuthenticated", "ServiceConfig",
 		"DecisionReason", "AuthResponse", "Upstream", "OnResponse", "onResponseRan",
-		"IsPreAuthDenied", "BodyReservation",
+		"IsPreAuthDenied", "BodyReservation", "UpstreamStartedAt", "Metrics",
 	}
 
 	typ := reflect.TypeFor[RequestContext]()

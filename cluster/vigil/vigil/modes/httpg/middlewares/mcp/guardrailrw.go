@@ -25,9 +25,11 @@ import (
 	"sync"
 
 	"github.com/octelium/octelium/apis/main/corev1"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/httputils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares/commonguardrail"
+	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares/commonplugin"
 	"go.uber.org/zap"
 )
 
@@ -160,7 +162,7 @@ func (rw *guardResponseWriter) finish() {
 
 	if rw.isOverflowed {
 		zap.L().Warn("The MCP response is too large to be inspected by a Guardrail")
-		rw.writeBlocked(rw.actives[0])
+		rw.writeBlocked(rw.actives[0], metrics.PluginResultErrorDenied)
 		return
 	}
 
@@ -168,7 +170,7 @@ func (rw *guardResponseWriter) finish() {
 
 	if rw.isEncoded && len(body) > 0 {
 		zap.L().Warn("The MCP response could not be decoded by a Guardrail")
-		rw.writeBlocked(rw.actives[0])
+		rw.writeBlocked(rw.actives[0], metrics.PluginResultErrorDenied)
 		return
 	}
 
@@ -179,8 +181,8 @@ func (rw *guardResponseWriter) finish() {
 		messages = [][]byte{body}
 	}
 
-	if active := rw.inspect(messages); active != nil {
-		rw.writeBlocked(active)
+	if active, result := rw.inspect(messages); active != nil {
+		rw.writeBlocked(active, result)
 		return
 	}
 
@@ -191,7 +193,7 @@ func (rw *guardResponseWriter) finish() {
 	rw.ResponseWriter.Write(body)
 }
 
-func (rw *guardResponseWriter) inspect(messages [][]byte) *activeGuardrail {
+func (rw *guardResponseWriter) inspect(messages [][]byte) (*activeGuardrail, string) {
 	for _, active := range rw.actives {
 		var out strings.Builder
 		for _, message := range messages {
@@ -200,6 +202,8 @@ func (rw *guardResponseWriter) inspect(messages [][]byte) *activeGuardrail {
 
 		text := out.String()
 		if text == "" {
+			commonplugin.AddResult(rw.reqCtx, active.plugin,
+				metrics.PluginLegResponse, metrics.PluginResultPassed)
 			continue
 		}
 
@@ -207,18 +211,21 @@ func (rw *guardResponseWriter) inspect(messages [][]byte) *activeGuardrail {
 		if err != nil {
 			zap.L().Warn("The MCP Guardrail could not inspect the response",
 				zap.String("plugin", active.name()), zap.Error(err))
-			return active
+			return active, metrics.PluginResultErrorDenied
 		}
 
 		if commonguardrail.DeniedFinding(findings) != nil {
-			return active
+			return active, metrics.PluginResultDenied
 		}
+
+		commonplugin.AddResult(rw.reqCtx, active.plugin,
+			metrics.PluginLegResponse, metrics.PluginResultPassed)
 	}
 
-	return nil
+	return nil, ""
 }
 
-func (rw *guardResponseWriter) writeBlocked(active *activeGuardrail) {
+func (rw *guardResponseWriter) writeBlocked(active *activeGuardrail, result string) {
 	if rw.hdrWritten {
 		zap.L().Warn("An MCP Guardrail matched a response that was already committed")
 		return
@@ -226,10 +233,7 @@ func (rw *guardResponseWriter) writeBlocked(active *activeGuardrail) {
 
 	rw.hdrWritten = true
 
-	var cfg *corev1.Service_Spec_Config_MCP_Plugin_Guardrail
-	if active != nil {
-		cfg = active.cfg
-	}
+	commonplugin.AddResult(rw.reqCtx, active.plugin, metrics.PluginLegResponse, result)
 
 	hdr := rw.Header()
 	hdr.Del("Content-Length")
@@ -239,7 +243,7 @@ func (rw *guardResponseWriter) writeBlocked(active *activeGuardrail) {
 	WriteError(rw.ResponseWriter, &WriteErrorOpts{
 		HTTPStatus: http.StatusForbidden,
 		Code:       ErrCodeGuardrail,
-		Message:    guardrailDenyMessage(cfg),
+		Message:    guardrailDenyMessage(active.cfg),
 		RequestID:  rw.reqCtx.MCP.GetRequestIDRaw(),
 	})
 }

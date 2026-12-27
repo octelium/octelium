@@ -82,6 +82,7 @@ type Upstream struct {
 
 var ErrNoUpstream = errors.Errorf("No upstreams found")
 var ErrNoHealthyUpstream = errors.Errorf("No healthy upstreams found")
+var ErrSessionNotConnected = errors.Wrap(ErrNoUpstream, "The upstream User has no connected Session")
 
 func (l *LBManager) SetEndpointFilter(filter EndpointFilter) {
 	l.filter.Store(&filter)
@@ -226,19 +227,19 @@ func (l *LBManager) doGetUpstream(
 
 	sess := l.cache.getByUserName(u.User, svc)
 	if sess == nil {
-		return nil, ErrNoUpstream
+		return nil, ErrSessionNotConnected
 	}
 
 	upstream := ucorev1.ToService(svc).GetSessionUpstream(ucorev1.ToSession(sess))
 	if upstream == nil {
-		return nil, ErrNoUpstream
+		return nil, ErrSessionNotConnected
 	}
 
 	conn := sess.Status.Connection
 
 	if len(conn.Addresses) == 0 {
 		zap.L().Warn("Connection has no addrs", zap.Any("sess", sess))
-		return nil, ErrNoUpstream
+		return nil, ErrSessionNotConnected
 	}
 
 	connAddr := umetav1.ToDualStackNetwork(conn.Addresses[0]).ToIP()
@@ -252,7 +253,7 @@ func (l *LBManager) doGetUpstream(
 	}
 
 	if host == "" {
-		return nil, ErrNoUpstream
+		return nil, ErrSessionNotConnected
 	}
 
 	port := int(upstream.Port)

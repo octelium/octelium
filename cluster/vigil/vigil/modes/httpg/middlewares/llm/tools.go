@@ -25,7 +25,9 @@ import (
 
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/cluster/common/celengine"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares"
+	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares/commonplugin"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/octelium/octelium/pkg/common/glob"
 	"github.com/pkg/errors"
@@ -84,10 +86,11 @@ func (m *tools) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			continue
 		}
 
-		denied, err := m.apply(ctx, req, reqCtx, cfg)
+		result, err := m.apply(ctx, req, reqCtx, cfg)
 		if err != nil {
 			zap.L().Warn("Could not apply the LLM Tools Plugin",
 				zap.String("plugin", plugin.GetName()), zap.Error(err))
+			commonplugin.AddResult(reqCtx, plugin, metrics.PluginLegRequest, metrics.PluginResultErrorDenied)
 			WriteError(w, &WriteErrorOpts{
 				Protocol:   reqCtx.LLM.GetProtocol(),
 				HTTPStatus: http.StatusInternalServerError,
@@ -98,7 +101,9 @@ func (m *tools) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 			return
 		}
 
-		if denied {
+		commonplugin.AddResult(reqCtx, plugin, metrics.PluginLegRequest, result)
+
+		if result == metrics.PluginResultDenied {
 			WriteError(w, &WriteErrorOpts{
 				Protocol:   reqCtx.LLM.GetProtocol(),
 				HTTPStatus: http.StatusForbidden,
@@ -115,24 +120,24 @@ func (m *tools) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 
 func (m *tools) apply(ctx context.Context, req *http.Request,
 	reqCtx *middlewares.RequestContext,
-	cfg *corev1.Service_Spec_Config_LLM_Plugin_Tools) (bool, error) {
+	cfg *corev1.Service_Spec_Config_LLM_Plugin_Tools) (string, error) {
 
 	if !isBodyParsedRoute(reqCtx.LLM.GetRoute()) || !reqCtx.LLM.IsBodyValid {
-		return false, nil
+		return metrics.PluginResultPassed, nil
 	}
 
 	d, err := newDoc(reqCtx.LLM.GetProtocol(), reqCtx.LLM.GetRoute(), reqCtx.Body)
 	if err != nil {
-		return false, err
+		return "", err
 	}
 
 	if !d.hasToolsCarrier() {
-		return false, nil
+		return metrics.PluginResultPassed, nil
 	}
 
 	declared, entries, err := d.tools()
 	if err != nil {
-		return false, err
+		return "", err
 	}
 
 	kept := make([]json.RawMessage, 0, len(entries))
@@ -146,12 +151,12 @@ func (m *tools) apply(ctx context.Context, req *http.Request,
 
 		switch decision {
 		case corev1.Service_Spec_Config_LLM_Plugin_Tools_Filter_DENY:
-			return true, nil
+			return metrics.PluginResultDenied, nil
 
 		case corev1.Service_Spec_Config_LLM_Plugin_Tools_Filter_REPLACE:
 			raw, err := m.render(ctx, reqCtx, filter.GetReplace())
 			if err != nil {
-				return false, err
+				return "", err
 			}
 			kept = append(kept, raw)
 			keptNames = append(keptNames, toolEntryName(raw))
@@ -174,7 +179,7 @@ func (m *tools) apply(ctx context.Context, req *http.Request,
 	for _, conf := range cfg.GetTools() {
 		raw, err := m.render(ctx, reqCtx, conf)
 		if err != nil {
-			return false, err
+			return "", err
 		}
 
 		if conf.GetPosition() == corev1.Service_Spec_Config_LLM_Plugin_Tools_Tool_PREPEND {
@@ -198,7 +203,7 @@ func (m *tools) apply(ctx context.Context, req *http.Request,
 		} else {
 			raw, err := json.Marshal(kept)
 			if err != nil {
-				return false, err
+				return "", err
 			}
 			d.setToolsRaw(raw)
 		}
@@ -209,10 +214,14 @@ func (m *tools) apply(ctx context.Context, req *http.Request,
 	setToolsInfo(reqCtx, keptNames, removedCount, removedNames)
 
 	if !d.isChanged() {
-		return false, nil
+		return metrics.PluginResultPassed, nil
 	}
 
-	return false, writeDoc(req, reqCtx, d)
+	if err := writeDoc(req, reqCtx, d); err != nil {
+		return "", err
+	}
+
+	return metrics.PluginResultModified, nil
 }
 
 func setToolsInfo(reqCtx *middlewares.RequestContext, names []string,

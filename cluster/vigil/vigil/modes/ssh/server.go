@@ -33,6 +33,7 @@ import (
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/common/apivalidation"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/otelutils"
 	"github.com/octelium/octelium/cluster/common/sshutils"
@@ -46,8 +47,8 @@ import (
 	"github.com/octelium/octelium/cluster/vigil/vigil/vcache"
 	"github.com/octelium/octelium/cluster/vigil/vigil/vigilutils"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/metric"
+	"github.com/octelium/octelium/pkg/grpcerr"
+	"github.com/pkg/errors"
 	"go.uber.org/zap"
 	"golang.org/x/crypto/ssh"
 )
@@ -84,12 +85,7 @@ type Server struct {
 	upstreamSigner *upstreamSigner
 
 	opts         *modes.Opts
-	metricsStore *metricsStore
-}
-
-type metricsStore struct {
-	*metricutils.CommonMetrics
-	sshMetrics *metricutils.SSHMetrics
+	metricsStore *metricutils.ServiceMetrics
 }
 
 func (s *Server) SetClusterCertificate(crt *corev1.Secret) error {
@@ -106,7 +102,7 @@ func New(ctx context.Context, opts *modes.Opts) (*Server, error) {
 		lbManager:    opts.LBManager,
 		secretMan:    opts.SecretMan,
 		opts:         opts,
-		metricsStore: &metricsStore{},
+		metricsStore: metricutils.NewServiceMetrics(opts.VCache.GetService()),
 	}
 
 	octeliumC := opts.OcteliumC
@@ -150,16 +146,6 @@ func New(ctx context.Context, opts *modes.Opts) (*Server, error) {
 	}
 
 	server.upstreamSigner, err = newUpstreamSigner(ctx, octeliumC, svc)
-	if err != nil {
-		return nil, err
-	}
-
-	server.metricsStore.CommonMetrics, err = metricutils.NewCommonMetrics(ctx, svc)
-	if err != nil {
-		return nil, err
-	}
-
-	server.metricsStore.sshMetrics, err = metricutils.NewSSHMetrics(ctx, svc)
 	if err != nil {
 		return nil, err
 	}
@@ -307,7 +293,7 @@ func (s *Server) handleConn(ctx context.Context, c net.Conn) {
 	_ = c.SetDeadline(time.Time{})
 	if err != nil {
 		zap.L().Debug("Could not establish a newServerConn")
-		s.metricsStore.AddConnRejected("HANDSHAKE")
+		s.metricsStore.AddConnectionRejection(metrics.ConnectionRejectionReasonHandshake)
 		c.Close()
 		return
 	}
@@ -318,18 +304,17 @@ func (s *Server) handleConn(ctx context.Context, c net.Conn) {
 		Request: request,
 		Service: svc,
 	})
+	if err != nil || !authResp.IsAuthorized {
+		s.metricsStore.AddDecision(metrics.AccessStageConnection, authResp, err)
+	}
 	if err != nil {
 		zap.L().Debug("Could not auth conn. Closing...", zap.Error(err))
-		s.metricsStore.AtRequestStart()
-		s.metricsStore.AtRequestEnd(startTime, metric.WithAttributes(attribute.String("state", "DENIED")))
 		sshConn.Close()
 		c.Close()
 		return
 	}
 
 	if !authResp.IsAuthenticated {
-		s.metricsStore.AtRequestStart()
-		s.metricsStore.AtRequestEnd(startTime, metric.WithAttributes(attribute.String("state", "DENIED")))
 		sshConn.Close()
 		c.Close()
 		return
@@ -349,11 +334,6 @@ func (s *Server) handleConn(ctx context.Context, c net.Conn) {
 			},
 		}
 		otelutils.EmitAccessLog(logE)
-		s.metricsStore.AtRequestStart()
-		s.metricsStore.AtRequestEnd(startTime, metric.WithAttributeSet(attribute.NewSet(
-			attribute.String("state", "DENIED"),
-			attribute.String("reason", authResp.AuthorizationDecisionReason.GetType().String()),
-		)))
 		sshConn.Close()
 		c.Close()
 		return
@@ -370,6 +350,7 @@ func (s *Server) handleConn(ctx context.Context, c net.Conn) {
 		})
 		if err != nil {
 			zap.L().Debug("could not postAuthorize", zap.Error(err))
+			s.metricsStore.AddPostAuthorizeDecision(metrics.AccessStageConnection, "", err)
 			sshConn.Close()
 			c.Close()
 			return
@@ -388,38 +369,20 @@ func (s *Server) handleConn(ctx context.Context, c net.Conn) {
 				Network:         logentry.GetNetwork(c.RemoteAddr()),
 			})
 			otelutils.EmitAccessLog(logE)
-			s.metricsStore.AtRequestStart()
-			s.metricsStore.AtRequestEnd(startTime, metric.WithAttributeSet(attribute.NewSet(
-				attribute.String("state", "DENIED"),
-				attribute.String("reason", authResp.AuthorizationDecisionReason.GetType().String()),
-			)))
+			s.metricsStore.AddPostAuthorizeDecision(metrics.AccessStageConnection, res.Reason, nil)
 			return
 		}
 	}
 
+	s.metricsStore.AddDecision(metrics.AccessStageConnection, authResp, nil)
+
+	upstreamStartedAt := time.Now()
+
 	if ucorev1.ToService(svc).IsESSH() {
-
-		sshUser := sshConn.User()
-		if err := apivalidation.ValidateName(sshUser, 0, 0); err != nil {
-			sshConn.Close()
-			c.Close()
-			return
-		}
-
-		upstreamSession, err = s.octeliumC.CoreC().GetSession(ctx, &rmetav1.GetOptions{
-			Name: sshUser,
-		})
+		upstreamSession, err = s.getUpstreamSession(ctx, sshConn.User())
 		if err != nil {
-			zap.L().Debug("Could not find eSSH Session from ssh user", zap.Error(err))
-
-			sshConn.Close()
-			c.Close()
-			return
-		}
-
-		if !ucorev1.ToSession(upstreamSession).IsClientConnectedESSH() {
-			zap.L().Debug("Upstream Session is not connected or not eSSH")
-
+			zap.L().Debug("Could not get the eSSH upstream Session", zap.Error(err))
+			s.metricsStore.AddUpstreamResult(upstreamStartedAt, err)
 			sshConn.Close()
 			c.Close()
 			return
@@ -431,11 +394,12 @@ func (s *Server) handleConn(ctx context.Context, c net.Conn) {
 		s.opts,
 		c, sshConn, i,
 		upstreamSession,
-		s.metricsStore.CommonMetrics, s.metricsStore.sshMetrics,
+		s.metricsStore,
 		authResp, authResp.AuthorizationDecisionReason)
-	if err := dctx.connect(ctx, s.octeliumC, svc, s.lbManager, s.upstreamSigner, s.secretMan); err != nil {
+	err = dctx.connect(ctx, s.octeliumC, svc, s.lbManager, s.upstreamSigner, s.secretMan)
+	s.metricsStore.AddUpstreamResult(upstreamStartedAt, err)
+	if err != nil {
 		zap.L().Warn("Could not connect to upstream", zap.Error(err))
-		s.metricsStore.AddConnRejected("UPSTREAM_DIAL")
 		sshConn.Close()
 		c.Close()
 		return
@@ -469,7 +433,6 @@ func (s *Server) handleConn(ctx context.Context, c net.Conn) {
 	s.dctxMap.dctxMap[dctx.id] = dctx
 	s.dctxMap.mu.Unlock()
 
-	s.metricsStore.AtRequestStart()
 	s.metricsStore.AtSessionStart()
 
 	defer func() {
@@ -495,11 +458,7 @@ func (s *Server) handleConn(ctx context.Context, c net.Conn) {
 		s.dctxMap.mu.Unlock()
 	}()
 
-	defer s.metricsStore.AtRequestEnd(dctx.createdAt,
-		metric.WithAttributes(attribute.String("state", "ALLOWED")))
-	defer s.metricsStore.AtSessionEnd(dctx.createdAt,
-		metric.WithAttributes(attribute.Bool("req.ssh.is_essh",
-			ucorev1.ToService(svc).IsESSH())))
+	defer s.metricsStore.AtSessionEnd(dctx.createdAt)
 
 	go dctx.startKeepAliveUpstreamLoop(ctx)
 
@@ -525,6 +484,29 @@ func (s *Server) handleConn(ctx context.Context, c net.Conn) {
 			go dctx.handleNewChannel(ctx, nch)
 		}
 	}
+}
+
+func (s *Server) getUpstreamSession(ctx context.Context, name string) (*corev1.Session, error) {
+	if err := apivalidation.ValidateName(name, 0, 0); err != nil {
+		return nil, errors.Wrap(loadbalancer.ErrSessionNotConnected, err.Error())
+	}
+
+	sess, err := s.octeliumC.CoreC().GetSession(ctx, &rmetav1.GetOptions{
+		Name: name,
+	})
+	if err != nil {
+		if grpcerr.IsNotFound(err) {
+			return nil, errors.Wrap(loadbalancer.ErrSessionNotConnected, err.Error())
+		}
+		return nil, err
+	}
+
+	if !ucorev1.ToSession(sess).IsClientConnectedESSH() {
+		return nil, errors.Wrap(loadbalancer.ErrSessionNotConnected,
+			"Upstream Session is not connected or not eSSH")
+	}
+
+	return sess, nil
 }
 
 func (s *Server) getDownstreamReq(ctx context.Context, c net.Conn, sshConn *ssh.ServerConn) *coctovigilv1.DownstreamRequest {

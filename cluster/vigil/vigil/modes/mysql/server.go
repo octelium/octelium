@@ -31,6 +31,7 @@ import (
 	"github.com/octelium/octelium/apis/cluster/coctovigilv1"
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/ocrypto"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/otelutils"
@@ -46,8 +47,6 @@ import (
 	"github.com/octelium/octelium/cluster/vigil/vigil/vigilutils"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/octelium/octelium/pkg/grpcerr"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/metric"
 	"go.uber.org/zap"
 )
 
@@ -84,12 +83,7 @@ type Server struct {
 		tlsCfg *tls.Config
 		mu     sync.RWMutex
 	}
-	metricsStore *metricsStore
-}
-
-type metricsStore struct {
-	*metricutils.CommonMetrics
-	dbMetrics *metricutils.DBMetrics
+	metricsStore *metricutils.ServiceMetrics
 }
 
 func (s *Server) svc() *corev1.Service {
@@ -112,20 +106,10 @@ func New(ctx context.Context, opts *modes.Opts) (*Server, error) {
 		svcCtl:       &controllers.ServiceController{},
 		sessionCtl:   &controllers.SessionController{},
 		secretMan:    opts.SecretMan,
-		metricsStore: &metricsStore{},
+		metricsStore: metricutils.NewServiceMetrics(opts.VCache.GetService()),
 	}
 
 	server.dctxMap.dctxMap = make(map[string]*dctx)
-	var err error
-	server.metricsStore.CommonMetrics, err = metricutils.NewCommonMetrics(ctx, opts.VCache.GetService())
-	if err != nil {
-		return nil, err
-	}
-
-	server.metricsStore.dbMetrics, err = metricutils.NewDBMetrics(ctx, opts.VCache.GetService())
-	if err != nil {
-		return nil, err
-	}
 
 	return server, nil
 }
@@ -138,7 +122,9 @@ func (s *Server) Close() error {
 	}
 
 	s.isClosed = true
-	s.cancelFn()
+	if s.cancelFn != nil {
+		s.cancelFn()
+	}
 
 	zap.L().Debug("Closing MySQL server")
 	s.dctxMap.mu.Lock()
@@ -180,17 +166,14 @@ func (s *Server) handleConn(ctx context.Context, c net.Conn) {
 		Request: s.getDownstreamReq(ctx, c),
 		Service: svc,
 	})
+	s.metricsStore.AddDecision(metrics.AccessStageConnection, authResp, err)
 	if err != nil {
 		zap.L().Warn("Could not auth conn", zap.Error(err))
-		s.metricsStore.AtRequestStart()
-		s.metricsStore.AtRequestEnd(startTime, metric.WithAttributes(attribute.String("state", "DENIED")))
 		c.Close()
 		return
 	}
 
 	if !authResp.IsAuthenticated {
-		s.metricsStore.AtRequestStart()
-		s.metricsStore.AtRequestEnd(startTime, metric.WithAttributes(attribute.String("state", "DENIED")))
 		c.Close()
 		return
 	}
@@ -209,11 +192,6 @@ func (s *Server) handleConn(ctx context.Context, c net.Conn) {
 			},
 		}
 		otelutils.EmitAccessLog(logE)
-		s.metricsStore.AtRequestStart()
-		s.metricsStore.AtRequestEnd(startTime, metric.WithAttributeSet(attribute.NewSet(
-			attribute.String("state", "DENIED"),
-			attribute.String("reason", authResp.AuthorizationDecisionReason.GetType().String()),
-		)))
 		c.Close()
 		return
 	}
@@ -229,7 +207,7 @@ func (s *Server) handleConn(ctx context.Context, c net.Conn) {
 	downstreamConn, err := s.getDownstreamConn(c)
 	if err != nil {
 		zap.L().Debug("Could not get the downstream conn", zap.Error(err))
-		s.metricsStore.AddConnRejected("HANDSHAKE")
+		s.metricsStore.AddConnectionRejection(metrics.ConnectionRejectionReasonHandshake)
 		c.Close()
 		return
 	}
@@ -241,11 +219,13 @@ func (s *Server) handleConn(ctx context.Context, c net.Conn) {
 	zap.L().Debug("Got downstream conn", zap.Int("seq", int(downstreamConn.Sequence)))
 
 	dctx := newDctx(ctx, c, i, s.secretMan, downstreamConn, s.octovigilC,
-		s.metricsStore.CommonMetrics, s.metricsStore.dbMetrics, authResp,
+		s.metricsStore, authResp,
 		authResp.AuthorizationDecisionReason)
-	if err := dctx.connect(ctx, s.lbManager, svc, s.secretMan); err != nil {
+	connectStartedAt := time.Now()
+	err = dctx.connect(ctx, s.lbManager, svc, s.secretMan)
+	s.metricsStore.AddUpstreamResult(connectStartedAt, err)
+	if err != nil {
 		zap.L().Error("Could not connect", zap.Error(err), zap.String("id", dctx.id))
-		s.metricsStore.AddConnRejected("UPSTREAM_DIAL")
 		downstreamConn.Close()
 		c.Close()
 		return
@@ -275,15 +255,9 @@ func (s *Server) handleConn(ctx context.Context, c net.Conn) {
 		s.dctxMap.mu.Unlock()
 	}
 
-	s.metricsStore.AtRequestStart()
-	s.metricsStore.AtSessionStart()
-
 	func() {
-		defer func() {
-			attrs := metric.WithAttributes(attribute.String("state", "ALLOWED"))
-			s.metricsStore.AtRequestEnd(dctx.createdAt, attrs)
-			s.metricsStore.AtSessionEnd(dctx.createdAt, attrs)
-		}()
+		s.metricsStore.AtSessionStart()
+		defer s.metricsStore.AtSessionEnd(dctx.createdAt)
 
 		dctx.serve(ctx)
 	}()

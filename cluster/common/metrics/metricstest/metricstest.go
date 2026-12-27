@@ -37,11 +37,15 @@ var (
 	rgxUnit = regexp.MustCompile(`^(s|By|1|\{[a-z_]+\})$`)
 
 	disallowedNameWords = []string{
-		"total", "count", "seconds", "milliseconds", "ms", "bytes",
+		"total", "seconds", "milliseconds", "ms", "bytes",
 	}
 
 	disallowedAttributeWords = []string{
 		"uid", "name", "email", "ip", "address", "path", "url", "id",
+	}
+
+	allowedAttributes = []attribute.Key{
+		metrics.AttrServiceName, metrics.AttrNamespaceName,
 	}
 )
 
@@ -264,7 +268,15 @@ func checkDefinition(t testing.TB, def *metrics.Definition) {
 		assert.NotContains(t, disallowedNameWords, word, "%s", def.Name)
 	}
 
+	if strings.HasSuffix(def.Name, ".count") {
+		assert.Contains(t, []metrics.Kind{metrics.KindGauge, metrics.KindUpDownCounter}, def.Kind, "%s", def.Name)
+	}
+
 	for _, key := range def.Attributes {
+		if slices.Contains(allowedAttributes, key) {
+			continue
+		}
+
 		words := strings.Split(string(key), ".")
 		assert.NotContains(t, disallowedAttributeWords, words[len(words)-1], "%s of %s", key, def.Name)
 	}

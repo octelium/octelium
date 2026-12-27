@@ -18,308 +18,248 @@ package metricutils
 
 import (
 	"context"
-	"fmt"
+	"slices"
+	"sync/atomic"
 	"time"
 
+	"github.com/octelium/octelium/apis/cluster/coctovigilv1"
 	"github.com/octelium/octelium/apis/main/corev1"
-	"github.com/octelium/octelium/cluster/common/otelutils"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
+	"github.com/octelium/octelium/pkg/grpcerr"
+	"github.com/pkg/errors"
 	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/metric"
-	"go.uber.org/zap"
 )
 
-func GetKey(arg string) string {
-	return fmt.Sprintf("octelium.vigil.svc.%s", arg)
+func GetServiceAttributes(svc *corev1.Service) []attribute.KeyValue {
+	return []attribute.KeyValue{
+		metrics.AttrServiceName.String(svc.Metadata.Name),
+		metrics.AttrNamespaceName.String(svc.Status.NamespaceRef.Name),
+		metrics.AttrServiceMode.String(ucorev1.ToService(svc).GetMode().String()),
+	}
 }
 
-func GetServiceAttributes(svc *corev1.Service) attribute.Set {
+type ServiceMetrics struct {
+	attrs []attribute.KeyValue
+	set   attribute.Set
 
-	return attribute.NewSet(
-		attribute.String(GetKey("name"), svc.Metadata.Name),
-		attribute.String(GetKey("namespace.name"), svc.Status.NamespaceRef.Name),
-		attribute.String(GetKey("region.name"), svc.Status.RegionRef.Name),
-		attribute.String(GetKey("mode"), ucorev1.ToService(svc).GetMode().String()),
-	)
+	sentBytes       atomic.Int64
+	receivedBytes   atomic.Int64
+	sentPackets     atomic.Int64
+	receivedPackets atomic.Int64
 }
 
-type CommonMetrics struct {
-	TotalRequests      metric.Int64Counter
-	ActiveRequests     metric.Int64UpDownCounter
-	RequestDuration    metric.Float64Histogram
-	BytesSent          metric.Int64Counter
-	BytesReceived      metric.Int64Counter
-	CommonAttributeSet attribute.Set
+func NewServiceMetrics(svc *corev1.Service) *ServiceMetrics {
+	attrs := GetServiceAttributes(svc)
 
-	ActiveSessions  metric.Int64UpDownCounter
-	SessionDuration metric.Float64Histogram
+	ret := &ServiceMetrics{
+		attrs: attrs,
+		set:   attribute.NewSet(attrs...),
+	}
 
-	ConnRejected metric.Int64Counter
+	ret.observeTransferred(metrics.AccessIO, &ret.sentBytes, &ret.receivedBytes)
+	if ucorev1.ToService(svc).GetMode() == corev1.Service_Spec_UDP {
+		ret.observeTransferred(metrics.AccessPackets, &ret.sentPackets, &ret.receivedPackets)
+	}
 
-	RequestTTFB metric.Float64Histogram
+	ret.setActive(ucorev1.ToService(svc).GetMode())
 
-	PacketsSent     metric.Int64Counter
-	PacketsReceived metric.Int64Counter
-
-	UpstreamFailovers metric.Int64Counter
+	return ret
 }
 
-var sessionDurationBoundaries = []float64{
-	100, 500, 1000, 5000, 15000, 60000, 300000, 900000,
-	1800000, 3600000, 14400000, 43200000, 86400000,
-}
-
-func NewCommonMetrics(ctx context.Context, svc *corev1.Service) (*CommonMetrics, error) {
-	ret := &CommonMetrics{}
-	var err error
-
-	meter := otelutils.GetMeter()
-
-	ret.ActiveRequests, err = meter.Int64UpDownCounter(
-		"req.active", metric.WithDescription("Number of active requests"))
-	if err != nil {
-		return nil, err
-	}
-
-	ret.TotalRequests, err = meter.Int64Counter("req.total",
-		metric.WithDescription("Total number of requests"))
-	if err != nil {
-		return nil, err
-	}
-
-	ret.RequestDuration, err = meter.Float64Histogram("req.duration",
-		metric.WithUnit("ms"), metric.WithDescription("Request duration in milliseconds"))
-	if err != nil {
-		return nil, err
-	}
-
-	ret.BytesSent, err = meter.Int64Counter("req.bytes_sent",
-		metric.WithUnit("bytes"), metric.WithDescription("Total bytes sent downstream"))
-	if err != nil {
-		return nil, err
-	}
-
-	ret.BytesReceived, err = meter.Int64Counter("req.bytes_received",
-		metric.WithUnit("bytes"), metric.WithDescription("Total bytes received from downstream"))
-	if err != nil {
-		return nil, err
-	}
-
-	ret.ActiveSessions, err = meter.Int64UpDownCounter("session.active",
-		metric.WithDescription("Number of active sessions"))
-	if err != nil {
-		return nil, err
-	}
-
-	ret.SessionDuration, err = meter.Float64Histogram("session.duration",
-		metric.WithUnit("ms"), metric.WithDescription("Session duration in milliseconds"),
-		metric.WithExplicitBucketBoundaries(sessionDurationBoundaries...))
-	if err != nil {
-		return nil, err
-	}
-
-	ret.ConnRejected, err = meter.Int64Counter("conn.rejected",
-		metric.WithDescription(
-			"Total number of downstream connections rejected before a session is established"))
-	if err != nil {
-		return nil, err
-	}
-
-	ret.RequestTTFB, err = meter.Float64Histogram("req.ttfb",
-		metric.WithUnit("ms"),
-		metric.WithDescription("Time to first response byte in milliseconds"))
-	if err != nil {
-		return nil, err
-	}
-
-	ret.PacketsSent, err = meter.Int64Counter("req.packets_sent",
-		metric.WithDescription("Total packets sent downstream"))
-	if err != nil {
-		return nil, err
-	}
-
-	ret.PacketsReceived, err = meter.Int64Counter("req.packets_received",
-		metric.WithDescription("Total packets received from downstream"))
-	if err != nil {
-		return nil, err
-	}
-
-	ret.UpstreamFailovers, err = meter.Int64Counter("upstream.failover",
-		metric.WithDescription("Total number of the failed upstream attempts that failed over to another Config"))
-	if err != nil {
-		return nil, err
-	}
-
-	ret.CommonAttributeSet = GetServiceAttributes(svc)
-
-	zap.L().Debug("Initialized Vigil common metrics",
-		zap.String("attributes", ret.CommonAttributeSet.Encoded(attribute.DefaultEncoder())))
-
-	return ret, nil
-}
-
-func (m *CommonMetrics) AtRequestStart() {
-	m.ActiveRequests.Add(context.Background(), 1, metric.WithAttributeSet(m.CommonAttributeSet))
-}
-
-func (m *CommonMetrics) AtRequestEnd(startTime time.Time, additionalAttrSet metric.MeasurementOption) {
-
+func (m *ServiceMetrics) setActive(mode corev1.Service_Spec_Mode) {
 	ctx := context.Background()
-	m.ActiveRequests.Add(ctx, -1,
-		metric.WithAttributeSet(m.CommonAttributeSet))
 
-	durationMs := float64(time.Since(startTime).Nanoseconds()) / 1000000
+	switch mode {
+	case corev1.Service_Spec_DNS:
+		metrics.AccessRequestActive.AddSet(ctx, 0, m.set)
+	case corev1.Service_Spec_HTTP, corev1.Service_Spec_WEB, corev1.Service_Spec_GRPC,
+		corev1.Service_Spec_KUBERNETES, corev1.Service_Spec_MCP, corev1.Service_Spec_LLM,
+		corev1.Service_Spec_RDP_WEB:
+		metrics.AccessRequestActive.AddSet(ctx, 0, m.set)
+		metrics.AccessSessionActive.AddSet(ctx, 0, m.set)
+	default:
+		metrics.AccessSessionActive.AddSet(ctx, 0, m.set)
+	}
+}
 
-	if additionalAttrSet == nil {
-		m.RequestDuration.Record(ctx, durationMs, metric.WithAttributeSet(m.CommonAttributeSet))
-		m.TotalRequests.Add(ctx, 1, metric.WithAttributeSet(m.CommonAttributeSet))
+func (m *ServiceMetrics) observeTransferred(o *metrics.Observable[int64], sent, received *atomic.Int64) {
+	sentAttrs := m.withAttributes(metrics.AttrNetworkIODirection.String(metrics.NetworkIODirectionTransmit))
+	receivedAttrs := m.withAttributes(metrics.AttrNetworkIODirection.String(metrics.NetworkIODirectionReceive))
+
+	o.Observe(func(observe metrics.ObserveFn[int64]) {
+		observe(sent.Load(), sentAttrs...)
+		observe(received.Load(), receivedAttrs...)
+	})
+}
+
+func (m *ServiceMetrics) withAttributes(attrs ...attribute.KeyValue) []attribute.KeyValue {
+	return slices.Concat(m.attrs, attrs)
+}
+
+func (m *ServiceMetrics) Add(counter *metrics.Counter, val int64, attrs ...attribute.KeyValue) {
+	if m == nil {
 		return
 	}
 
-	m.RequestDuration.Record(ctx, durationMs, metric.WithAttributeSet(m.CommonAttributeSet), additionalAttrSet)
-	m.TotalRequests.Add(ctx, 1, metric.WithAttributeSet(m.CommonAttributeSet), additionalAttrSet)
+	counter.Add(context.Background(), val, m.withAttributes(attrs...)...)
 }
 
-func (m *CommonMetrics) AddBytesTransferred(sent, received int64,
-	additionalAttrSets ...metric.MeasurementOption) {
+func (m *ServiceMetrics) Record(histogram *metrics.Histogram, val time.Duration, attrs ...attribute.KeyValue) {
+	if m == nil {
+		return
+	}
+
+	histogram.Record(context.Background(), val.Seconds(), m.withAttributes(attrs...)...)
+}
+
+func (m *ServiceMetrics) AddSentBytes(n int64) {
+	if m != nil && n > 0 {
+		m.sentBytes.Add(n)
+	}
+}
+
+func (m *ServiceMetrics) AddReceivedBytes(n int64) {
+	if m != nil && n > 0 {
+		m.receivedBytes.Add(n)
+	}
+}
+
+type BytesWriter func(n int64)
+
+func (w BytesWriter) Write(p []byte) (int, error) {
+	w(int64(len(p)))
+	return len(p), nil
+}
+
+func (m *ServiceMetrics) AddSentPacket(n int) {
+	if m == nil {
+		return
+	}
+
+	m.AddSentBytes(int64(n))
+	m.sentPackets.Add(1)
+}
+
+func (m *ServiceMetrics) AddReceivedPacket(n int) {
+	if m == nil {
+		return
+	}
+
+	m.AddReceivedBytes(int64(n))
+	m.receivedPackets.Add(1)
+}
+
+func (m *ServiceMetrics) AtRequestStart() {
+	metrics.AccessRequestActive.AddSet(context.Background(), 1, m.set)
+}
+
+func (m *ServiceMetrics) AtRequestEnd() {
+	metrics.AccessRequestActive.AddSet(context.Background(), -1, m.set)
+}
+
+func (m *ServiceMetrics) AtSessionStart() {
+	metrics.AccessSessionActive.AddSet(context.Background(), 1, m.set)
+}
+
+func (m *ServiceMetrics) AtSessionEnd(startedAt time.Time) {
 	ctx := context.Background()
+	metrics.AccessSessionActive.AddSet(ctx, -1, m.set)
+	metrics.AccessSessionDuration.RecordSet(ctx, time.Since(startedAt).Seconds(), m.set)
+}
 
-	opts := m.addOpts(additionalAttrSets...)
+func (m *ServiceMetrics) AddConnectionRejection(reason string) {
+	m.Add(metrics.AccessConnectionRejections, 1, metrics.AttrReason.String(reason))
+}
 
-	if sent > 0 {
-		m.BytesSent.Add(ctx, sent, opts...)
+func (m *ServiceMetrics) AddUpstreamFailover(config, reason string) {
+	m.Add(metrics.UpstreamFailovers, 1,
+		metrics.AttrServiceConfig.String(config), metrics.AttrReason.String(reason))
+}
+
+func (m *ServiceMetrics) AddPluginResult(pluginType, leg, result string) {
+	m.Add(metrics.PluginResults, 1,
+		metrics.AttrPluginType.String(pluginType),
+		metrics.AttrPluginLeg.String(leg),
+		metrics.AttrPluginResult.String(result))
+}
+
+func (m *ServiceMetrics) AddDecision(stage string,
+	resp *coctovigilv1.AuthenticateAndAuthorizeResponse, err error) {
+	switch {
+	case errors.Is(err, context.Canceled), grpcerr.IsCanceled(err):
+	case err != nil:
+		m.addDecision(stage, metrics.DecisionError, getErrorReason(err))
+	case resp.GetIsAuthorized():
+		m.addDecision(stage, metrics.DecisionAllowed, getReason(resp.AuthorizationDecisionReason, false))
+	case !resp.GetIsAuthenticated() && resp.GetRequestContext() == nil:
+		m.addDecision(stage, metrics.DecisionUnauthenticated, "")
+	default:
+		m.addDecision(stage, metrics.DecisionDenied, getReason(resp.AuthorizationDecisionReason, true))
+	}
+}
+
+func (m *ServiceMetrics) AddCommandDecision(isAuthorized bool,
+	reason *corev1.AccessLog_Entry_Common_Reason, err error) {
+	m.AddDecision(metrics.AccessStageCommand, &coctovigilv1.AuthenticateAndAuthorizeResponse{
+		IsAuthenticated:             true,
+		IsAuthorized:                isAuthorized,
+		AuthorizationDecisionReason: reason,
+	}, err)
+}
+
+func (m *ServiceMetrics) AddPostAuthorizeDecision(stage, reason string, err error) {
+	switch {
+	case err != nil:
+		m.addDecision(stage, metrics.DecisionError, getErrorReason(err))
+	case reason == "":
+		m.addDecision(stage, metrics.DecisionDenied, metrics.DecisionReasonPostAuthorize)
+	default:
+		m.addDecision(stage, metrics.DecisionDenied, reason)
+	}
+}
+
+func getErrorReason(err error) string {
+	if grpcerr.IsUnavailable(err) || grpcerr.IsDeadlineExceeded(err) || errors.Is(err, context.DeadlineExceeded) {
+		return metrics.DecisionReasonAuthorizationUnavailable
 	}
 
-	if received > 0 {
-		m.BytesReceived.Add(ctx, received, opts...)
-	}
+	return metrics.DecisionReasonAuthorizationError
 }
 
-func (m *CommonMetrics) AddPacketsTransferred(sent, received int64,
-	additionalAttrSets ...metric.MeasurementOption) {
-	ctx := context.Background()
-
-	opts := m.addOpts(additionalAttrSets...)
-
-	if sent > 0 {
-		m.PacketsSent.Add(ctx, sent, opts...)
+func (m *ServiceMetrics) addDecision(stage, decision, reason string) {
+	attrs := []attribute.KeyValue{
+		metrics.AttrAccessStage.String(stage),
+		metrics.AttrDecision.String(decision),
+	}
+	if reason != "" {
+		attrs = append(attrs, metrics.AttrReason.String(reason))
 	}
 
-	if received > 0 {
-		m.PacketsReceived.Add(ctx, received, opts...)
-	}
+	m.Add(metrics.AccessDecisions, 1, attrs...)
 }
 
-func (m *CommonMetrics) AtSessionStart() {
-	m.ActiveSessions.Add(context.Background(), 1,
-		metric.WithAttributeSet(m.CommonAttributeSet))
-}
+const (
+	riskAPIVersion         = "risk/v1"
+	riskKindResponseAction = "ResponseAction"
+)
 
-func (m *CommonMetrics) AtSessionEnd(startTime time.Time,
-	additionalAttrSets ...metric.MeasurementOption) {
-	ctx := context.Background()
+func getReason(reason *corev1.AccessLog_Entry_Common_Reason, isDenied bool) string {
+	switch reason.GetType() {
+	case corev1.AccessLog_Entry_Common_Reason_TYPE_UNKNOWN_REASON:
+		return ""
+	case corev1.AccessLog_Entry_Common_Reason_POLICY_MATCH:
+		policyMatch := reason.GetDetails().GetPolicyMatch()
+		ref := policyMatch.GetInlinePolicy().GetResourceRef()
 
-	m.ActiveSessions.Add(ctx, -1, metric.WithAttributeSet(m.CommonAttributeSet))
-
-	durationMs := float64(time.Since(startTime).Nanoseconds()) / 1000000
-	m.SessionDuration.Record(ctx, durationMs, m.recordOpts(additionalAttrSets...)...)
-}
-
-func (m *CommonMetrics) AddConnRejected(stage string,
-	additionalAttrSets ...metric.MeasurementOption) {
-	opts := m.addOpts(additionalAttrSets...)
-	opts = append(opts, metric.WithAttributes(attribute.String("stage", stage)))
-
-	m.ConnRejected.Add(context.Background(), 1, opts...)
-}
-
-func (m *CommonMetrics) AddUpstreamFailover(config, result string) {
-	m.UpstreamFailovers.Add(context.Background(), 1,
-		metric.WithAttributeSet(m.CommonAttributeSet),
-		metric.WithAttributes(
-			attribute.String("config", config),
-			attribute.String("result", result)))
-}
-
-type UpstreamHealthMetrics struct {
-	HealthChecks       metric.Int64Counter
-	UnhealthyEndpoints metric.Int64ObservableGauge
-	CommonAttributeSet attribute.Set
-
-	registration metric.Registration
-}
-
-func NewUpstreamHealthMetrics(ctx context.Context,
-	svc *corev1.Service, getUnhealthy func() int64) (*UpstreamHealthMetrics, error) {
-	ret := &UpstreamHealthMetrics{
-		CommonAttributeSet: GetServiceAttributes(svc),
-	}
-	var err error
-
-	meter := otelutils.GetMeter()
-
-	ret.HealthChecks, err = meter.Int64Counter("upstream.health_check",
-		metric.WithDescription("Total number of the active health checks of the upstream endpoints"))
-	if err != nil {
-		return nil, err
-	}
-
-	ret.UnhealthyEndpoints, err = meter.Int64ObservableGauge("upstream.unhealthy",
-		metric.WithDescription("Number of the actively health checked upstream endpoints that are unhealthy"))
-	if err != nil {
-		return nil, err
-	}
-
-	ret.registration, err = meter.RegisterCallback(func(ctx context.Context, o metric.Observer) error {
-		o.ObserveInt64(ret.UnhealthyEndpoints, getUnhealthy(),
-			metric.WithAttributeSet(ret.CommonAttributeSet))
-		return nil
-	}, ret.UnhealthyEndpoints)
-	if err != nil {
-		return nil, err
-	}
-
-	return ret, nil
-}
-
-func (m *UpstreamHealthMetrics) AddHealthCheck(config, result string) {
-	m.HealthChecks.Add(context.Background(), 1,
-		metric.WithAttributeSet(m.CommonAttributeSet),
-		metric.WithAttributes(
-			attribute.String("config", config),
-			attribute.String("result", result)))
-}
-
-func (m *UpstreamHealthMetrics) Close() error {
-	return m.registration.Unregister()
-}
-
-func (m *CommonMetrics) addOpts(
-	additionalAttrSets ...metric.MeasurementOption) []metric.AddOption {
-	ret := make([]metric.AddOption, 0, len(additionalAttrSets)+1)
-	ret = append(ret, metric.WithAttributeSet(m.CommonAttributeSet))
-
-	for _, attrSet := range additionalAttrSets {
-		if attrSet == nil {
-			continue
+		switch {
+		case !isDenied:
+		case policyMatch.GetStepUp() != nil:
+			return metrics.DecisionReasonPolicyMatchStepUp
+		case ref.GetApiVersion() == riskAPIVersion && ref.GetKind() == riskKindResponseAction:
+			return metrics.DecisionReasonPolicyMatchRiskResponse
 		}
-		ret = append(ret, attrSet)
 	}
 
-	return ret
-}
-
-func (m *CommonMetrics) recordOpts(
-	additionalAttrSets ...metric.MeasurementOption) []metric.RecordOption {
-	ret := make([]metric.RecordOption, 0, len(additionalAttrSets)+1)
-	ret = append(ret, metric.WithAttributeSet(m.CommonAttributeSet))
-
-	for _, attrSet := range additionalAttrSets {
-		if attrSet == nil {
-			continue
-		}
-		ret = append(ret, attrSet)
-	}
-
-	return ret
+	return reason.GetType().String()
 }

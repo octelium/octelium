@@ -32,6 +32,7 @@ import (
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/common/apivalidation"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/ocrypto"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/otelutils"
@@ -47,8 +48,6 @@ import (
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/octelium/octelium/pkg/grpcerr"
 	"github.com/pkg/errors"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/metric"
 	"go.uber.org/zap"
 )
 
@@ -83,11 +82,7 @@ type Server struct {
 		mu     sync.RWMutex
 	}
 
-	metricsStore *metricsStore
-}
-
-type metricsStore struct {
-	*metricutils.CommonMetrics
+	metricsStore *metricutils.ServiceMetrics
 }
 
 func New(ctx context.Context, opts *modes.Opts) (*Server, error) {
@@ -98,16 +93,10 @@ func New(ctx context.Context, opts *modes.Opts) (*Server, error) {
 		octeliumC:    opts.OcteliumC,
 		lbManager:    opts.LBManager,
 		secretMan:    opts.SecretMan,
-		metricsStore: &metricsStore{},
+		metricsStore: metricutils.NewServiceMetrics(opts.VCache.GetService()),
 	}
 
 	server.dctxMap.dctxMap = make(map[string]*dctx)
-
-	var err error
-	server.metricsStore.CommonMetrics, err = metricutils.NewCommonMetrics(ctx, opts.VCache.GetService())
-	if err != nil {
-		return nil, err
-	}
 
 	server.socksSrv = gosocks5.NewServer(
 		gosocks5.WithAuthMethods([]gosocks5.Authenticator{
@@ -123,7 +112,7 @@ func New(ctx context.Context, opts *modes.Opts) (*Server, error) {
 			EnableAssociate: false,
 		}),
 		gosocks5.WithLogger(zapLogger{}),
-		gosocks5.WithConnectHandle(server.handleConnect),
+		gosocks5.WithConnectHandle(server.serveConnect),
 		gosocks5.WithBindHandle(rejectUnsupportedCommand),
 		gosocks5.WithAssociateHandle(rejectUnsupportedCommand),
 	)
@@ -284,8 +273,24 @@ func (s *Server) handleConn(ctx context.Context, c net.Conn) {
 	}
 
 	if err := s.socksSrv.ServeConn(c); err != nil {
+		var connectErr *connectError
+		if !errors.As(err, &connectErr) {
+			s.metricsStore.AddConnectionRejection(metrics.ConnectionRejectionReasonHandshake)
+		}
 		zap.L().Debug("SOCKS5 connection ended", zap.Error(err))
 	}
+}
+
+type connectError struct {
+	error
+}
+
+func (s *Server) serveConnect(ctx context.Context, writer io.Writer, req *gosocks5.Request) error {
+	if err := s.handleConnect(ctx, writer, req); err != nil {
+		return &connectError{err}
+	}
+
+	return nil
 }
 
 func (s *Server) handleConnect(ctx context.Context, writer io.Writer, req *gosocks5.Request) error {
@@ -314,6 +319,7 @@ func (s *Server) handleConnect(ctx context.Context, writer io.Writer, req *gosoc
 
 	target, err := newTarget(req)
 	if err != nil {
+		s.metricsStore.AddConnectionRejection(metrics.ConnectionRejectionReasonHandshake)
 		gosocks5.SendReply(writer, statute.RepAddrTypeNotSupported, nil)
 		return err
 	}
@@ -324,28 +330,20 @@ func (s *Server) handleConnect(ctx context.Context, writer io.Writer, req *gosoc
 		Request: request,
 		Service: svc,
 	})
+	s.metricsStore.AddDecision(metrics.AccessStageConnection, authResp, err)
 	if err != nil {
 		zap.L().Debug("Could not authenticate/authorize SOCKS5 request", zap.Error(err))
-		s.metricsStore.AtRequestStart()
-		s.metricsStore.AtRequestEnd(startTime, metric.WithAttributes(attribute.String("state", "DENIED")))
 		gosocks5.SendReply(writer, statute.RepServerFailure, nil)
 		return err
 	}
 
 	if !authResp.IsAuthenticated {
-		s.metricsStore.AtRequestStart()
-		s.metricsStore.AtRequestEnd(startTime, metric.WithAttributes(attribute.String("state", "DENIED")))
 		gosocks5.SendReply(writer, statute.RepRuleFailure, nil)
 		return errors.Errorf("SOCKS5 request is not authenticated")
 	}
 
 	if !authResp.IsAuthorized {
 		s.emitConnectLog(startTime, "", authResp, target, false, logentry.GetNetwork(clientConn.RemoteAddr()))
-		s.metricsStore.AtRequestStart()
-		s.metricsStore.AtRequestEnd(startTime, metric.WithAttributeSet(attribute.NewSet(
-			attribute.String("state", "DENIED"),
-			attribute.String("reason", authResp.AuthorizationDecisionReason.GetType().String()),
-		)))
 		gosocks5.SendReply(writer, statute.RepRuleFailure, nil)
 		return errors.Errorf("SOCKS5 request is not authorized")
 	}
@@ -354,15 +352,17 @@ func (s *Server) handleConnect(ctx context.Context, writer io.Writer, req *gosoc
 
 	var upstreamSession *corev1.Session
 	if isEmbeddedMode(svcConfig) {
+		lookupStartedAt := time.Now()
 		upstreamSession, err = s.getEmbeddedUpstreamSession(ctx, req)
 		if err != nil {
+			s.metricsStore.AddUpstreamResult(lookupStartedAt, err)
 			zap.L().Debug("Could not get embedded SOCKS5 upstream Session", zap.Error(err))
 			gosocks5.SendReply(writer, statute.RepRuleFailure, nil)
 			return err
 		}
 	}
 
-	dctx := newDctx(ctx, clientConn, req.Reader, target, authResp, svcConfig, upstreamSession)
+	dctx := newDctx(ctx, clientConn, req.Reader, target, authResp, svcConfig, upstreamSession, s.metricsStore)
 
 	s.dctxMap.mu.Lock()
 	s.dctxMap.dctxMap[dctx.id] = dctx
@@ -378,25 +378,9 @@ func (s *Server) handleConnect(ctx context.Context, writer io.Writer, req *gosoc
 
 	s.emitConnectLog(startTime, dctx.id, authResp, target, true, dctx.network)
 
-	socks5Attrs := metric.WithAttributes(
-		attribute.String("state", "ALLOWED"),
-		attribute.String("socks5.target_type", target.metricAddressType()),
-	)
-
-	s.metricsStore.AtRequestStart()
-	s.metricsStore.AtSessionStart()
-
 	func() {
-		defer func() {
-			s.metricsStore.AtRequestEnd(dctx.createdAt, socks5Attrs)
-			s.metricsStore.AtSessionEnd(dctx.createdAt, socks5Attrs)
-			s.metricsStore.AddBytesTransferred(
-				dctx.proxy.bytesToDownstream, dctx.proxy.bytesFromDownstream, socks5Attrs)
-
-			if dctx.proxy.upstreamErr != nil {
-				s.metricsStore.AddConnRejected("UPSTREAM_DIAL")
-			}
-		}()
+		s.metricsStore.AtSessionStart()
+		defer s.metricsStore.AtSessionEnd(dctx.createdAt)
 
 		err = dctx.serve(ctx, s.lbManager, svc, s.secretMan)
 	}()
@@ -409,22 +393,27 @@ func (s *Server) handleConnect(ctx context.Context, writer io.Writer, req *gosoc
 func (s *Server) getEmbeddedUpstreamSession(ctx context.Context, req *gosocks5.Request) (*corev1.Session, error) {
 	sessionName := getAuthUsername(req)
 	if sessionName == "" {
-		return nil, errors.Errorf("SOCKS5 embedded mode requires username/password auth with username set to the upstream Session name")
+		return nil, errors.Wrap(loadbalancer.ErrSessionNotConnected,
+			"SOCKS5 embedded mode requires username/password auth with username set to the upstream Session name")
 	}
 
 	if err := apivalidation.ValidateName(sessionName, 0, 0); err != nil {
-		return nil, err
+		return nil, errors.Wrap(loadbalancer.ErrSessionNotConnected, err.Error())
 	}
 
 	sess, err := s.octeliumC.CoreC().GetSession(ctx, &rmetav1.GetOptions{
 		Name: sessionName,
 	})
 	if err != nil {
+		if grpcerr.IsNotFound(err) {
+			return nil, errors.Wrap(loadbalancer.ErrSessionNotConnected, err.Error())
+		}
 		return nil, err
 	}
 
 	if !ucorev1.ToSession(sess).IsClientConnectedSOCKS5() {
-		return nil, errors.Errorf("upstream Session is not connected or not SOCKS5 embedded")
+		return nil, errors.Wrap(loadbalancer.ErrSessionNotConnected,
+			"upstream Session is not connected or not SOCKS5 embedded")
 	}
 
 	return sess, nil

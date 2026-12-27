@@ -31,6 +31,8 @@ import (
 	"github.com/go-mysql-org/go-mysql/server"
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
+	"github.com/octelium/octelium/cluster/common/metrics"
+	"github.com/octelium/octelium/cluster/common/metrics/metricstest"
 	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/metricutils"
 	"github.com/octelium/octelium/pkg/utils/utilrand"
@@ -223,10 +225,7 @@ func TestDownstreamLoopMultiPacket(t *testing.T) {
 		},
 	}
 
-	commonMetrics, err := metricutils.NewCommonMetrics(ctx, svc)
-	assert.Nil(t, err, "%+v", err)
-	dbMetrics, err := metricutils.NewDBMetrics(ctx, svc)
-	assert.Nil(t, err, "%+v", err)
+	metricsReader := metricstest.New(t)
 
 	downstreamConn, downstreamClient := net.Pipe()
 	upstreamConn, upstreamServer := net.Pipe()
@@ -238,8 +237,7 @@ func TestDownstreamLoopMultiPacket(t *testing.T) {
 		downstreamConnSQL: &server.Conn{Conn: packet.NewConn(downstreamConn)},
 		upstreamConnSQL:   packet.NewConn(upstreamConn),
 		downstreamCh:      make(chan error, 1),
-		commonMetrics:     commonMetrics,
-		dbMetrics:         dbMetrics,
+		metrics:           metricutils.NewServiceMetrics(svc),
 	}
 
 	go c.startDownstreamLoop(ctx)
@@ -281,6 +279,49 @@ func TestDownstreamLoopMultiPacket(t *testing.T) {
 	case <-time.After(30 * time.Second):
 		t.Fatal("the forwarded packets were never read")
 	}
+
+	assert.Equal(t, 2.0, metricsReader.GetValue(metrics.DBCommands.Definition))
+	for _, command := range []string{"QUERY", "QUIT"} {
+		assert.Equal(t, 1.0, metricsReader.GetValue(metrics.DBCommands.Definition,
+			metrics.AttrDBCommand.String(command),
+			metrics.AttrDecision.String(metrics.DecisionAllowed)), command)
+	}
+	assert.Empty(t, metricsReader.ListPoints(metrics.AccessDecisions.Definition))
+}
+
+func TestAuthorizeCommandNotEvaluated(t *testing.T) {
+	metricsReader := metricstest.New(t)
+	svc := &corev1.Service{
+		Metadata: &metav1.Metadata{Name: "mysql.default"},
+		Spec:     &corev1.Service_Spec{Mode: corev1.Service_Spec_MYSQL},
+		Status: &corev1.Service_Status{
+			NamespaceRef: &metav1.ObjectReference{Name: "default"},
+		},
+	}
+
+	c := &dctx{
+		svcConfig: &corev1.Service_Spec_Config{
+			Type: &corev1.Service_Spec_Config_Mysql{
+				Mysql: &corev1.Service_Spec_Config_MySQL{
+					Authorization: &corev1.Service_Spec_Config_MySQL_Authorization{
+						Mode: corev1.Service_Spec_Config_MySQL_Authorization_ALL,
+					},
+				},
+			},
+		},
+		metrics: metricutils.NewServiceMetrics(svc),
+	}
+	assert.True(t, c.isAuthorizingCommands())
+
+	for _, command := range []byte{mysql.COM_PING, mysql.COM_STATISTICS, mysql.COM_CHANGE_USER} {
+		pkt, err := decodePacket(newPacket(0, []byte{command}))
+		assert.Nil(t, err)
+		isAuthorized, _, err := c.authorizeCommand(t.Context(), pkt)
+		assert.Nil(t, err)
+		assert.True(t, isAuthorized)
+	}
+
+	assert.Empty(t, metricsReader.ListPoints(metrics.AccessDecisions.Definition))
 }
 
 func TestNewErrPacket(t *testing.T) {

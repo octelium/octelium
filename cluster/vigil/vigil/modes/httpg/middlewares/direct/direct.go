@@ -22,6 +22,7 @@ import (
 
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/cluster/common/celengine"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares/commonplugin"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
@@ -79,6 +80,7 @@ func (m *middleware) ServeHTTP(rw http.ResponseWriter, req *http.Request) {
 			}
 			rw.Header().Set("Server", "octelium")
 
+			commonplugin.AddResponseResult(reqCtx, plugin, metrics.PluginLegRequest, int(direct.StatusCode))
 			if direct.StatusCode >= 200 && direct.StatusCode < 600 {
 				rw.WriteHeader(int(direct.StatusCode))
 			}

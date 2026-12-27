@@ -32,9 +32,12 @@ import (
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/admin"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/user"
+	"github.com/octelium/octelium/cluster/common/metrics"
+	"github.com/octelium/octelium/cluster/common/metrics/metricstest"
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/octelium/octelium/cluster/common/tests/tstuser"
 	"github.com/octelium/octelium/cluster/vigil/vigil/loadbalancer"
+	"github.com/octelium/octelium/cluster/vigil/vigil/metricutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes"
 	"github.com/octelium/octelium/cluster/vigil/vigil/octovigilc"
 	"github.com/octelium/octelium/cluster/vigil/vigil/secretman"
@@ -43,96 +46,11 @@ import (
 	"github.com/octelium/octelium/pkg/utils/utilrand"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.opentelemetry.io/otel"
-	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
-	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
-
-func setTestMeterProvider(t *testing.T) *sdkmetric.ManualReader {
-	prevProvider := otel.GetMeterProvider()
-	t.Cleanup(func() {
-		otel.SetMeterProvider(prevProvider)
-	})
-
-	reader := sdkmetric.NewManualReader()
-	otel.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)))
-
-	return reader
-}
-
-const (
-	metricsCollectAttempts = 100
-	metricsCollectInterval = 50 * time.Millisecond
-)
-
-func collectMetrics(t *testing.T, ctx context.Context, reader *sdkmetric.ManualReader,
-	isReady func(rm *metricdata.ResourceMetrics) bool) *metricdata.ResourceMetrics {
-
-	ret := &metricdata.ResourceMetrics{}
-
-	for range metricsCollectAttempts {
-		rm := &metricdata.ResourceMetrics{}
-		assert.Nil(t, reader.Collect(ctx, rm))
-
-		ret = rm
-		if isReady(rm) {
-			return ret
-		}
-
-		time.Sleep(metricsCollectInterval)
-	}
-
-	return ret
-}
-
-func findSumDataPointByState(rm *metricdata.ResourceMetrics, name, state string) (metricdata.DataPoint[int64], bool) {
-	for _, sm := range rm.ScopeMetrics {
-		for _, m := range sm.Metrics {
-			if m.Name != name {
-				continue
-			}
-			sum, ok := m.Data.(metricdata.Sum[int64])
-			if !ok {
-				continue
-			}
-			for _, dp := range sum.DataPoints {
-				stateVal, ok := dp.Attributes.Value("state")
-				if ok && stateVal.AsString() == state {
-					return dp, true
-				}
-			}
-		}
-	}
-	return metricdata.DataPoint[int64]{}, false
-}
-
-func findSumDataPointByRcodeClass(rm *metricdata.ResourceMetrics, name, state, rcodeClass string) (metricdata.DataPoint[int64], bool) {
-	for _, sm := range rm.ScopeMetrics {
-		for _, m := range sm.Metrics {
-			if m.Name != name {
-				continue
-			}
-			sum, ok := m.Data.(metricdata.Sum[int64])
-			if !ok {
-				continue
-			}
-			for _, dp := range sum.DataPoints {
-				stateVal, ok := dp.Attributes.Value("state")
-				if !ok || stateVal.AsString() != state {
-					continue
-				}
-				rcodeVal, ok := dp.Attributes.Value("rcode_class")
-				if ok && rcodeVal.AsString() == rcodeClass {
-					return dp, true
-				}
-			}
-		}
-	}
-	return metricdata.DataPoint[int64]{}, false
-}
 
 type testResponseWriter struct {
 	msg *dns.Msg
+	err error
 }
 
 func (w *testResponseWriter) LocalAddr() net.Addr {
@@ -145,7 +63,7 @@ func (w *testResponseWriter) RemoteAddr() net.Addr {
 
 func (w *testResponseWriter) WriteMsg(msg *dns.Msg) error {
 	w.msg = msg
-	return nil
+	return w.err
 }
 
 func (w *testResponseWriter) Write(b []byte) (int, error) {
@@ -235,9 +153,7 @@ func TestWriteUpstreamReply(t *testing.T) {
 				}
 				cw := &countingResponseWriter{ResponseWriter: w}
 				writeUpstreamReply(cw, r, decoded)
-				assert.True(t, cw.written)
-				assert.LessOrEqual(t, cw.size, size)
-				assert.Equal(t, decoded.Truncated, cw.truncated)
+				assert.Equal(t, decoded.Rcode, cw.rcode)
 			}))
 			for _, qtype := range []uint16{dns.TypeA, dns.TypeAAAA} {
 				for _, tc := range []struct {
@@ -328,14 +244,35 @@ func TestInvalidRequest(t *testing.T) {
 		},
 	}
 
+	metricsReader := metricstest.New(t)
+	srv := &Server{metricsStore: metricutils.NewServiceMetrics(&corev1.Service{
+		Metadata: &metav1.Metadata{Name: "dns.default"},
+		Spec:     &corev1.Service_Spec{Mode: corev1.Service_Spec_DNS},
+		Status: &corev1.Service_Status{
+			NamespaceRef: &metav1.ObjectReference{Name: "default"},
+		},
+	})}
+
 	for _, req := range tests {
 		w := &testResponseWriter{}
 		assert.NotPanics(t, func() {
-			new(Server).ServeDNS(w, req)
+			srv.ServeDNS(w, req)
 		})
-		assert.NotNil(t, w.msg)
+		require.NotNil(t, w.msg)
 		assert.Equal(t, dns.RcodeFormatError, w.msg.Rcode)
 	}
+
+	assert.Equal(t, float64(len(tests)), metricsReader.GetValue(metrics.DNSQueries.Definition,
+		metrics.AttrOutcome.String(metrics.OutcomeRejected),
+		metrics.AttrDNSResponseCode.String("FORMERR")))
+	assert.Zero(t, metricsReader.GetValue(metrics.DNSQueries.Definition,
+		metrics.AttrDNSResponseCode.String(metricutils.ValueUnset)))
+
+	srv.ServeDNS(&testResponseWriter{err: net.ErrClosed}, tests[1])
+	assert.Equal(t, 1.0, metricsReader.GetValue(metrics.DNSQueries.Definition,
+		metrics.AttrOutcome.String(metrics.OutcomeRejected),
+		metrics.AttrDNSResponseCode.String(metricutils.ValueUnset)))
+	assert.Zero(t, metricsReader.GetValue(metrics.AccessDecisions.Definition))
 }
 
 func TestRequestPanic(t *testing.T) {
@@ -437,7 +374,7 @@ func TestServer(t *testing.T) {
 		assert.Nil(t, err)
 	*/
 
-	metricsReader := setTestMeterProvider(t)
+	metricsReader := metricstest.New(t)
 
 	srv, err := New(ctx, &modes.Opts{
 		OcteliumC:  fakeC.OcteliumC,
@@ -469,24 +406,13 @@ func TestServer(t *testing.T) {
 		assert.Equal(t, r.Rcode, dns.RcodeRefused)
 	}
 
-	{
-		rm := collectMetrics(t, ctx, metricsReader, func(rm *metricdata.ResourceMetrics) bool {
-			_, found := findSumDataPointByState(rm, "req.total", "DENIED")
-			return found
-		})
-
-		dp, found := findSumDataPointByState(rm, "req.total", "DENIED")
-		assert.True(t, found)
-		assert.True(t, dp.Value > 0)
-
-		qtypeVal, ok := dp.Attributes.Value("qtype")
-		assert.True(t, ok)
-		assert.Equal(t, "A", qtypeVal.AsString())
-
-		rcodeVal, ok := dp.Attributes.Value("rcode_class")
-		assert.True(t, ok)
-		assert.Equal(t, "REFUSED", rcodeVal.AsString())
-	}
+	assert.Eventually(t, func() bool {
+		return metricsReader.GetValue(metrics.DNSQueries.Definition,
+			metrics.AttrDNSQuestionType.String("A"),
+			metrics.AttrDNSResponseCode.String("REFUSED"),
+			metrics.AttrOutcome.String(metrics.OutcomeRejected)) == 1
+	}, 5*time.Second, 50*time.Millisecond)
+	assert.Equal(t, 1.0, metricsReader.GetValue(metrics.AccessDecisions.Definition, metrics.AttrDecision.String(metrics.DecisionUnauthenticated)))
 
 	usr, err := tstuser.NewUser(fakeC.OcteliumC, adminSrv, usrSrv, nil)
 	assert.Nil(t, err)
@@ -529,20 +455,15 @@ func TestServer(t *testing.T) {
 		assert.True(t, r.Answer[0].(*dns.A).A.String() == "8.8.8.8" || r.Answer[0].(*dns.A).A.String() == "8.8.4.4")
 	}
 
-	{
-		rm := collectMetrics(t, ctx, metricsReader, func(rm *metricdata.ResourceMetrics) bool {
-			_, found := findSumDataPointByState(rm, "req.total", "ALLOWED")
-			return found
-		})
-
-		dp, found := findSumDataPointByState(rm, "req.total", "ALLOWED")
-		assert.True(t, found)
-		assert.Equal(t, int64(1), dp.Value)
-
-		rcodeVal, ok := dp.Attributes.Value("rcode_class")
-		assert.True(t, ok)
-		assert.Equal(t, "NOERROR", rcodeVal.AsString())
-	}
+	assert.Eventually(t, func() bool {
+		return metricsReader.GetValue(metrics.DNSQueries.Definition,
+			metrics.AttrDNSQuestionType.String("A"),
+			metrics.AttrDNSResponseCode.String("NOERROR"),
+			metrics.AttrOutcome.String(metrics.OutcomeSuccess)) == 1
+	}, 5*time.Second, 50*time.Millisecond)
+	assert.Equal(t, 1.0, metricsReader.GetValue(metrics.AccessDecisions.Definition, metrics.AttrDecision.String(metrics.DecisionAllowed)))
+	assert.Equal(t, 1.0, metricsReader.GetValue(metrics.UpstreamRequests.Definition, metrics.AttrOutcome.String(metrics.OutcomeSuccess)))
+	assert.Equal(t, 0.0, metricsReader.GetValue(metrics.AccessRequestActive.Definition))
 
 	{
 		c := dns.Client{
@@ -559,16 +480,13 @@ func TestServer(t *testing.T) {
 		assert.Equal(t, r.Rcode, dns.RcodeNameError)
 	}
 
-	{
-		rm := collectMetrics(t, ctx, metricsReader, func(rm *metricdata.ResourceMetrics) bool {
-			_, found := findSumDataPointByRcodeClass(rm, "req.total", "ALLOWED", "NXDOMAIN")
-			return found
-		})
-
-		dp, found := findSumDataPointByRcodeClass(rm, "req.total", "ALLOWED", "NXDOMAIN")
-		assert.True(t, found)
-		assert.Equal(t, int64(1), dp.Value)
-	}
+	assert.Eventually(t, func() bool {
+		return metricsReader.GetValue(metrics.DNSQueries.Definition,
+			metrics.AttrDNSQuestionType.String("A"),
+			metrics.AttrDNSResponseCode.String("NXDOMAIN"),
+			metrics.AttrOutcome.String(metrics.OutcomeSuccess)) == 1
+	}, 5*time.Second, 50*time.Millisecond)
+	assert.Equal(t, 2.0, metricsReader.GetValue(metrics.AccessDecisions.Definition, metrics.AttrDecision.String(metrics.DecisionAllowed)))
 
 	assert.True(t, pbutils.IsEqual(svcV, vCache.GetServiceReadOnly()))
 

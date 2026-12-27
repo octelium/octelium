@@ -27,5 +27,7 @@ func init() {
 }
 
 func main() {
-	components.RunComponent(vigil.Run, nil)
+	components.RunComponent(vigil.Run, &components.RunComponentOpts{
+		CancelOnSIGTERM: true,
+	})
 }

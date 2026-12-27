@@ -40,6 +40,8 @@ import (
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/admin"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/user"
+	"github.com/octelium/octelium/cluster/common/metrics"
+	"github.com/octelium/octelium/cluster/common/metrics/metricstest"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/sshutils"
 	"github.com/octelium/octelium/cluster/common/tests"
@@ -57,99 +59,11 @@ import (
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.opentelemetry.io/otel"
-	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
-	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.uber.org/zap"
 	"golang.org/x/crypto/ssh"
 )
 
-func setTestMeterProvider(t *testing.T) *sdkmetric.ManualReader {
-	prevProvider := otel.GetMeterProvider()
-	t.Cleanup(func() {
-		otel.SetMeterProvider(prevProvider)
-	})
-
-	reader := sdkmetric.NewManualReader()
-	otel.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)))
-
-	return reader
-}
-
-const (
-	metricsCollectAttempts = 100
-	metricsCollectInterval = 50 * time.Millisecond
-
-	sshCommandTimeout = 20 * time.Second
-)
-
-func collectMetrics(t *testing.T, ctx context.Context, reader *sdkmetric.ManualReader,
-	isReady func(rm *metricdata.ResourceMetrics) bool) *metricdata.ResourceMetrics {
-
-	ret := &metricdata.ResourceMetrics{}
-
-	for range metricsCollectAttempts {
-		rm := &metricdata.ResourceMetrics{}
-		assert.Nil(t, reader.Collect(ctx, rm))
-
-		ret = rm
-		if isReady(rm) {
-			return ret
-		}
-
-		time.Sleep(metricsCollectInterval)
-	}
-
-	return ret
-}
-
-func hasSumDataPoint(rm *metricdata.ResourceMetrics, name string) bool {
-	for _, sm := range rm.ScopeMetrics {
-		for _, m := range sm.Metrics {
-			if m.Name == name {
-				return true
-			}
-		}
-	}
-	return false
-}
-
-func findSumDataPointByState(rm *metricdata.ResourceMetrics, name, state string) (metricdata.DataPoint[int64], bool) {
-	for _, sm := range rm.ScopeMetrics {
-		for _, m := range sm.Metrics {
-			if m.Name != name {
-				continue
-			}
-			sum, ok := m.Data.(metricdata.Sum[int64])
-			if !ok {
-				continue
-			}
-			for _, dp := range sum.DataPoints {
-				stateVal, ok := dp.Attributes.Value("state")
-				if ok && stateVal.AsString() == state {
-					return dp, true
-				}
-			}
-		}
-	}
-	return metricdata.DataPoint[int64]{}, false
-}
-
-func findSumDataPoint(t *testing.T, rm *metricdata.ResourceMetrics, name string) metricdata.DataPoint[int64] {
-	for _, sm := range rm.ScopeMetrics {
-		for _, m := range sm.Metrics {
-			if m.Name != name {
-				continue
-			}
-			sum, ok := m.Data.(metricdata.Sum[int64])
-			assert.True(t, ok, name)
-			assert.Len(t, sum.DataPoints, 1)
-			return sum.DataPoints[0]
-		}
-	}
-	t.Fatalf("metric %s not found", name)
-	return metricdata.DataPoint[int64]{}
-}
+const sshCommandTimeout = 20 * time.Second
 
 type tstSrv struct {
 	sshConfig *ssh.ServerConfig
@@ -637,7 +551,7 @@ func TestServer(t *testing.T) {
 
 	secretMan.ApplyService(ctx)
 
-	metricsReader := setTestMeterProvider(t)
+	metricsReader := metricstest.New(t)
 
 	srv, err := New(ctx, &modes.Opts{
 		OcteliumC:  fakeC.OcteliumC,
@@ -684,16 +598,8 @@ func TestServer(t *testing.T) {
 		c.Close()
 	}
 
-	{
-		rm := collectMetrics(t, ctx, metricsReader, func(rm *metricdata.ResourceMetrics) bool {
-			_, found := findSumDataPointByState(rm, "req.total", "DENIED")
-			return found
-		})
-
-		dp, found := findSumDataPointByState(rm, "req.total", "DENIED")
-		assert.True(t, found)
-		assert.True(t, dp.Value > 0)
-	}
+	assert.Equal(t, 1.0, metricsReader.GetValue(metrics.AccessDecisions.Definition, metrics.AttrDecision.String(metrics.DecisionUnauthenticated)))
+	assert.Equal(t, float64(len(ssh.InsecureAlgorithms().KeyExchanges)), metricsReader.GetValue(metrics.AccessConnectionRejections.Definition, metrics.AttrReason.String(metrics.ConnectionRejectionReasonHandshake)))
 
 	usr, err := tstuser.NewUser(fakeC.OcteliumC, adminSrv, usrSrv, nil)
 	assert.Nil(t, err)
@@ -786,25 +692,22 @@ func TestServer(t *testing.T) {
 
 	time.Sleep(1 * time.Second)
 
-	{
-		rm := collectMetrics(t, ctx, metricsReader, func(rm *metricdata.ResourceMetrics) bool {
-			if _, found := findSumDataPointByState(rm, "req.total", "ALLOWED"); !found {
-				return false
-			}
-			return hasSumDataPoint(rm, "req.bytes_sent") &&
-				hasSumDataPoint(rm, "req.bytes_received")
-		})
-
-		dp, found := findSumDataPointByState(rm, "req.total", "ALLOWED")
-		assert.True(t, found)
-		assert.Equal(t, int64(1), dp.Value)
-
-		sentDP := findSumDataPoint(t, rm, "req.bytes_sent")
-		assert.True(t, sentDP.Value > 0)
-
-		receivedDP := findSumDataPoint(t, rm, "req.bytes_received")
-		assert.True(t, receivedDP.Value > 0)
+	assert.Eventually(t, func() bool {
+		return metricsReader.GetCount(metrics.AccessSessionDuration.Definition) == 1
+	}, 5*time.Second, 50*time.Millisecond)
+	assert.Equal(t, 0.0, metricsReader.GetValue(metrics.AccessSessionActive.Definition))
+	assert.Equal(t, 1.0, metricsReader.GetValue(metrics.AccessDecisions.Definition, metrics.AttrDecision.String(metrics.DecisionAllowed)))
+	assert.Equal(t, 1.0, metricsReader.GetValue(metrics.UpstreamRequests.Definition, metrics.AttrOutcome.String(metrics.OutcomeSuccess)))
+	assert.Equal(t, 1.0, metricsReader.GetValue(metrics.SSHChannels.Definition,
+		metrics.AttrSSHChannelType.String("session"),
+		metrics.AttrOutcome.String(metrics.OutcomeSuccess)))
+	for _, typ := range []string{"pty-req", "shell"} {
+		assert.Equal(t, 1.0, metricsReader.GetValue(metrics.SSHChannelRequests.Definition,
+			metrics.AttrSSHRequestType.String(typ),
+			metrics.AttrOutcome.String(metrics.OutcomeSuccess)), typ)
 	}
+	assert.True(t, metricsReader.GetValue(metrics.AccessIO.Definition, metrics.AttrNetworkIODirection.String(metrics.NetworkIODirectionTransmit)) > 0)
+	assert.True(t, metricsReader.GetValue(metrics.AccessIO.Definition, metrics.AttrNetworkIODirection.String(metrics.NetworkIODirectionReceive)) > 0)
 
 	{
 		// change upstream host key to invalid

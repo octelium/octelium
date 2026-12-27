@@ -27,6 +27,7 @@ import (
 	"github.com/octelium/octelium/apis/cluster/coctovigilv1"
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/otelutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/controllers"
@@ -40,8 +41,6 @@ import (
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	"github.com/pkg/errors"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/metric"
 	"go.uber.org/zap"
 )
 
@@ -62,8 +61,12 @@ func qtypeString(qtype uint16) string {
 	}
 }
 
-func rcodeClassOf(rcode int) string {
+const rcodeUnset = -1
+
+func rcodeString(rcode int) string {
 	switch rcode {
+	case rcodeUnset:
+		return metricutils.ValueUnset
 	case dns.RcodeSuccess:
 		return "NOERROR"
 	case dns.RcodeNameError:
@@ -83,25 +86,11 @@ func rcodeClassOf(rcode int) string {
 	}
 }
 
-func malformedReason(r *dns.Msg) string {
-	switch {
-	case r.Response:
-		return "RESPONSE"
-	case r.Opcode != dns.OpcodeQuery:
-		return "OPCODE"
-	case len(r.Question) == 0:
-		return "NO_QUESTION"
-	default:
-		return "MULTI_QUESTION"
-	}
-}
-
 type countingResponseWriter struct {
 	dns.ResponseWriter
 
-	size      int
-	truncated bool
-	written   bool
+	metrics *metricutils.ServiceMetrics
+	rcode   int
 }
 
 func (w *countingResponseWriter) WriteMsg(m *dns.Msg) error {
@@ -110,9 +99,8 @@ func (w *countingResponseWriter) WriteMsg(m *dns.Msg) error {
 		return err
 	}
 
-	w.size = m.Len()
-	w.truncated = m.Truncated
-	w.written = true
+	w.rcode = m.Rcode
+	w.metrics.AddSentBytes(int64(m.Len()))
 
 	return nil
 }
@@ -138,12 +126,7 @@ type Server struct {
 
 	svcRef *metav1.ObjectReference
 
-	metricsStore *metricsStore
-}
-
-type metricsStore struct {
-	*metricutils.CommonMetrics
-	dnsMetrics *metricutils.DNSMetrics
+	metricsStore *metricutils.ServiceMetrics
 }
 
 func New(ctx context.Context, opts *modes.Opts) (*Server, error) {
@@ -155,18 +138,7 @@ func New(ctx context.Context, opts *modes.Opts) (*Server, error) {
 		svcCtl:       &controllers.ServiceController{},
 		sessionCtl:   &controllers.SessionController{},
 		secretMan:    opts.SecretMan,
-		metricsStore: &metricsStore{},
-	}
-
-	var err error
-	ret.metricsStore.CommonMetrics, err = metricutils.NewCommonMetrics(ctx, opts.VCache.GetService())
-	if err != nil {
-		return nil, err
-	}
-
-	ret.metricsStore.dnsMetrics, err = metricutils.NewDNSMetrics(ctx, opts.VCache.GetService())
-	if err != nil {
-		return nil, err
+		metricsStore: metricutils.NewServiceMetrics(opts.VCache.GetService()),
 	}
 
 	return ret, nil
@@ -251,6 +223,7 @@ func (s *Server) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 	startedAt := time.Now()
 	defer func() {
 		if err := recover(); err != nil {
+			metrics.PanicRecoveries.Add(context.Background(), 1)
 			zap.L().Error("Recovered from DNS request panic", zap.Any("error", err))
 		}
 	}()
@@ -259,44 +232,32 @@ func (s *Server) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 		return
 	}
 
+	cw := &countingResponseWriter{
+		ResponseWriter: w,
+		metrics:        s.metricsStore,
+		rcode:          rcodeUnset,
+	}
+	w = cw
+
+	outcome := metrics.OutcomeRejected
+	questionType := metricutils.ValueUnset
+
+	s.metricsStore.AddReceivedBytes(int64(r.Len()))
+	s.metricsStore.AtRequestStart()
+	defer func() {
+		s.metricsStore.AtRequestEnd()
+		s.metricsStore.Add(metrics.DNSQueries, 1,
+			metrics.AttrDNSQuestionType.String(questionType),
+			metrics.AttrDNSResponseCode.String(rcodeString(cw.rcode)),
+			metrics.AttrOutcome.String(outcome))
+	}()
+
 	if r.Response || r.Opcode != dns.OpcodeQuery || len(r.Question) != 1 {
 		msg := new(dns.Msg)
 		msg.SetRcode(r, dns.RcodeFormatError)
 		_ = w.WriteMsg(msg)
-		s.metricsStore.dnsMetrics.AddMalformed(malformedReason(r))
 		return
 	}
-
-	cw := &countingResponseWriter{ResponseWriter: w}
-	w = cw
-
-	var (
-		state      = "DENIED"
-		reason     string
-		qtype      string
-		rcodeClass string
-	)
-
-	s.metricsStore.AtRequestStart()
-	defer func() {
-		attrs := []attribute.KeyValue{
-			attribute.String("state", state),
-		}
-		if reason != "" {
-			attrs = append(attrs, attribute.String("reason", reason))
-		}
-		if qtype != "" {
-			attrs = append(attrs, attribute.String("qtype", qtype))
-		}
-		if rcodeClass != "" {
-			attrs = append(attrs, attribute.String("rcode_class", rcodeClass))
-		}
-		s.metricsStore.AtRequestEnd(startedAt, metric.WithAttributeSet(attribute.NewSet(attrs...)))
-
-		if cw.written {
-			s.metricsStore.dnsMetrics.RecordResponseBytes(cw.size, cw.truncated)
-		}
-	}()
 
 	svc := s.vCache.GetServiceReadOnly()
 	if svc == nil || svc.Spec.IsDisabled {
@@ -327,7 +288,7 @@ func (s *Server) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 	}
 
 	q := r.Question[0]
-	qtype = qtypeString(q.Qtype)
+	questionType = qtypeString(q.Qtype)
 
 	canonicalName := strings.ToLower(dns.Fqdn(q.Name))
 
@@ -350,9 +311,10 @@ func (s *Server) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 		Request: req,
 		Service: svc,
 	})
+	s.metricsStore.AddDecision(metrics.AccessStageRequest, authResp, err)
 	if err != nil {
+		outcome = metrics.OutcomeFailure
 		zap.L().Warn("Could not get AuthenticateAndAuthorize", zap.Error(err))
-		rcodeClass = rcodeClassOf(dns.RcodeServerFailure)
 		msg := new(dns.Msg)
 		msg.SetRcode(r, dns.RcodeServerFailure)
 		_ = w.WriteMsg(msg)
@@ -360,7 +322,6 @@ func (s *Server) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 	}
 
 	if !authResp.IsAuthenticated {
-		rcodeClass = rcodeClassOf(dns.RcodeRefused)
 		msg := new(dns.Msg)
 		msg.SetRcode(r, dns.RcodeRefused)
 		_ = w.WriteMsg(msg)
@@ -400,8 +361,6 @@ func (s *Server) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 	}
 
 	if !authResp.IsAuthorized {
-		rcodeClass = rcodeClassOf(dns.RcodeRefused)
-		reason = authResp.AuthorizationDecisionReason.GetType().String()
 		logE.Entry.Info.GetDns().Rcode = int64(dns.RcodeRefused)
 		otelutils.EmitAccessLog(logE)
 		msg := new(dns.Msg)
@@ -410,12 +369,13 @@ func (s *Server) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 		return
 	}
 
-	state = "ALLOWED"
+	outcome = metrics.OutcomeFailure
+	upstreamStartedAt := time.Now()
 
 	upstream, err := s.lbManager.GetUpstream(ctx, authResp)
 	if err != nil {
+		s.metricsStore.AddUpstreamResult(upstreamStartedAt, err)
 		zap.L().Warn("Could not get lb upstream", zap.Error(err))
-		rcodeClass = rcodeClassOf(dns.RcodeServerFailure)
 		logE.Entry.Info.GetDns().Rcode = int64(dns.RcodeServerFailure)
 		otelutils.EmitAccessLog(logE)
 
@@ -451,9 +411,9 @@ func (s *Server) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 		logE.Entry.Common.Network = logentry.WithUpstream(logE.Entry.Common.Network, upstreamConn)
 		proxiedMsg, _, err = client.ExchangeWithConn(clientReq, upstreamConn)
 	}
+	s.metricsStore.AddUpstreamResult(upstreamStartedAt, err)
 	if err != nil || proxiedMsg == nil {
 		zap.L().Warn("Could not do exchange", zap.Error(err), zap.String("upstream", upstream.HostPort))
-		rcodeClass = rcodeClassOf(dns.RcodeServerFailure)
 		logE.Entry.Info.GetDns().Rcode = int64(dns.RcodeServerFailure)
 		otelutils.EmitAccessLog(logE)
 
@@ -465,8 +425,10 @@ func (s *Server) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 
 	resp := proxiedMsg
 	writeUpstreamReply(w, r, resp)
+	if cw.rcode != rcodeUnset {
+		outcome = metrics.OutcomeSuccess
+	}
 
-	rcodeClass = rcodeClassOf(resp.Rcode)
 	logE.Entry.Info.GetDns().Rcode = int64(resp.Rcode)
 	if len(resp.Answer) > 0 {
 		answer := resp.Answer[0]

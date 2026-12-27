@@ -34,11 +34,14 @@ import (
 	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/admin"
+	cmetrics "github.com/octelium/octelium/cluster/common/metrics"
+	"github.com/octelium/octelium/cluster/common/metrics/metricstest"
 	"github.com/octelium/octelium/cluster/common/ocrypto"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/loadbalancer"
+	"github.com/octelium/octelium/cluster/vigil/vigil/metricutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/rdp"
 	"github.com/octelium/octelium/cluster/vigil/vigil/secretman"
@@ -219,10 +222,11 @@ func newServer(ctx context.Context, octeliumC octeliumc.ClientInterface, svc *co
 	}
 
 	return &Server{
-		octeliumC: octeliumC,
-		vCache:    vCache,
-		lbManager: loadbalancer.NewLbManager(octeliumC, vCache, nil),
-		secretMan: secretMan,
+		octeliumC:    octeliumC,
+		vCache:       vCache,
+		lbManager:    loadbalancer.NewLbManager(octeliumC, vCache, nil),
+		secretMan:    secretMan,
+		metricsStore: metricutils.NewServiceMetrics(svc),
 	}, nil
 }
 
@@ -334,7 +338,7 @@ func TestRelay(t *testing.T) {
 
 	resCh := make(chan [2]uint64, 1)
 	go func() {
-		recv, sent := rdp.Relay(ctx, downstream, upstreamConn, nil)
+		recv, sent := rdp.Relay(ctx, downstream, upstreamConn, nil, nil)
 		resCh <- [2]uint64{recv, sent}
 	}()
 
@@ -739,6 +743,7 @@ func TestWebSocketUsesSelectedConfig(t *testing.T) {
 	})
 	assert.Nil(t, err, "%+v", err)
 
+	metricsReader := metricstest.New(t)
 	srv, err := newServer(ctx, fakeC.OcteliumC, svc)
 	assert.Nil(t, err)
 
@@ -796,6 +801,12 @@ func TestWebSocketUsesSelectedConfig(t *testing.T) {
 		t.Fatal("The default Config upstream must not be used")
 	default:
 	}
+
+	assert.Equal(t, 1.0, metricsReader.GetValue(cmetrics.UpstreamRequests.Definition))
+	assert.Equal(t, 1.0, metricsReader.GetValue(cmetrics.UpstreamRequests.Definition,
+		cmetrics.AttrOutcome.String(cmetrics.OutcomeFailure),
+		cmetrics.AttrReason.String(cmetrics.UpstreamReasonReset)))
+	assert.Equal(t, 1, metricsReader.GetCount(cmetrics.UpstreamDuration.Definition))
 }
 
 func TestWebSocketRequiresUpstreamTLSTrust(t *testing.T) {
@@ -850,6 +861,7 @@ func TestWebSocketRequiresUpstreamTLSTrust(t *testing.T) {
 	})
 	assert.Nil(t, err, "%+v", err)
 
+	metricsReader := metricstest.New(t)
 	srv, err := newServer(ctx, fakeC.OcteliumC, svc)
 	assert.Nil(t, err)
 
@@ -899,6 +911,10 @@ func TestWebSocketRequiresUpstreamTLSTrust(t *testing.T) {
 		t.Fatal("The upstream must not be dialed without an upstream TLS trust")
 	default:
 	}
+
+	assert.Equal(t, 1.0, metricsReader.GetValue(cmetrics.UpstreamRequests.Definition,
+		cmetrics.AttrOutcome.String(cmetrics.OutcomeFailure),
+		cmetrics.AttrReason.String(cmetrics.UpstreamReasonTLS)))
 }
 
 func TestTLSCertificate(t *testing.T) {

@@ -33,7 +33,10 @@ import (
 	"github.com/octelium/octelium/apis/cluster/coctovigilv1"
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
+	"github.com/octelium/octelium/cluster/common/metrics"
+	"github.com/octelium/octelium/cluster/common/metrics/metricstest"
 	"github.com/octelium/octelium/cluster/vigil/vigil/loadbalancer"
+	"github.com/octelium/octelium/cluster/vigil/vigil/metricutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/httputils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares/llm"
@@ -75,7 +78,7 @@ func tstMiddleware(t *testing.T, svc *corev1.Service, next http.Handler) *middle
 	require.Nil(t, err)
 	vCache.SetService(svc)
 
-	ret, err := New(t.Context(), next, vCache, loadbalancer.NewLbManager(nil, vCache, nil), nil)
+	ret, err := New(t.Context(), next, vCache, loadbalancer.NewLbManager(nil, vCache, nil))
 	require.Nil(t, err)
 	return ret.(*middleware)
 }
@@ -927,7 +930,15 @@ func TestServeHTTPAvailability(t *testing.T) {
 		)
 		h := &tstTerminal{}
 		m := tstMiddleware(t, svc, h)
+		metricsReader := metricstest.New(t)
 		req, reqCtx := tstRequest(svc, svc.Spec.Config, http.MethodGet, nil)
+		reqCtx.Metrics = metricutils.NewServiceMetrics(&corev1.Service{
+			Metadata: &metav1.Metadata{Name: "svc.default"},
+			Spec:     &corev1.Service_Spec{Mode: corev1.Service_Spec_HTTP},
+			Status: &corev1.Service_Status{
+				NamespaceRef: &metav1.ObjectReference{Name: "default"},
+			},
+		})
 		rec := httptest.NewRecorder()
 		m.ServeHTTP(rec, req)
 
@@ -936,6 +947,9 @@ func TestServeHTTPAvailability(t *testing.T) {
 		assert.Empty(t, h.attempts)
 		assert.Equal(t, "", reqCtx.Upstream.ConfigName)
 		assert.Len(t, reqCtx.Upstream.FailedAttempts, 2)
+		assert.Equal(t, 1.0, metricsReader.GetValue(metrics.UpstreamFailovers.Definition))
+		assert.Equal(t, 1.0, metricsReader.GetValue(metrics.UpstreamFailovers.Definition,
+			metrics.AttrServiceConfig.String("default"), metrics.AttrReason.String("UNAVAILABLE")))
 	})
 
 	t.Run("none available LLM OpenAI", func(t *testing.T) {
@@ -1039,7 +1053,7 @@ func BenchmarkServeHTTP(b *testing.B) {
 				reqCtx := middlewares.GetCtxRequestContext(r.Context())
 				reqCtx.SetUpstreamOutcome(middlewares.UpstreamOutcomeResponse, http.StatusOK)
 				w.WriteHeader(http.StatusOK)
-			}), vCache, loadbalancer.NewLbManager(nil, vCache, nil), nil)
+			}), vCache, loadbalancer.NewLbManager(nil, vCache, nil))
 
 			b.ReportAllocs()
 			for b.Loop() {

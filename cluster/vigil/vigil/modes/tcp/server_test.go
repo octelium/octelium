@@ -36,6 +36,8 @@ import (
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/admin"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/user"
+	"github.com/octelium/octelium/cluster/common/metrics"
+	"github.com/octelium/octelium/cluster/common/metrics/metricstest"
 	"github.com/octelium/octelium/cluster/common/ocrypto"
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/octelium/octelium/cluster/common/tests/tstuser"
@@ -52,23 +54,8 @@ import (
 	"github.com/octelium/octelium/pkg/utils/utilrand"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.opentelemetry.io/otel"
-	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
-	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"google.golang.org/protobuf/proto"
 )
-
-func setTestMeterProvider(t *testing.T) *sdkmetric.ManualReader {
-	prevProvider := otel.GetMeterProvider()
-	t.Cleanup(func() {
-		otel.SetMeterProvider(prevProvider)
-	})
-
-	reader := sdkmetric.NewManualReader()
-	otel.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)))
-
-	return reader
-}
 
 func TestTCPHalfCloseAllowsDelayedResponse(t *testing.T) {
 	newPair := func() (*net.TCPConn, *net.TCPConn) {
@@ -120,41 +107,6 @@ func TestTCPHalfCloseAllowsDelayedResponse(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Error("The TCP backend did not stop")
 	}
-}
-
-func findSumDataPointByState(t *testing.T, rm *metricdata.ResourceMetrics, name, state string) (metricdata.DataPoint[int64], bool) {
-	for _, sm := range rm.ScopeMetrics {
-		for _, m := range sm.Metrics {
-			if m.Name != name {
-				continue
-			}
-			sum, ok := m.Data.(metricdata.Sum[int64])
-			assert.True(t, ok, name)
-			for _, dp := range sum.DataPoints {
-				stateVal, ok := dp.Attributes.Value("state")
-				if ok && stateVal.AsString() == state {
-					return dp, true
-				}
-			}
-		}
-	}
-	return metricdata.DataPoint[int64]{}, false
-}
-
-func findSumDataPoint(t *testing.T, rm *metricdata.ResourceMetrics, name string) metricdata.DataPoint[int64] {
-	for _, sm := range rm.ScopeMetrics {
-		for _, m := range sm.Metrics {
-			if m.Name != name {
-				continue
-			}
-			sum, ok := m.Data.(metricdata.Sum[int64])
-			assert.True(t, ok, name)
-			assert.Len(t, sum.DataPoints, 1)
-			return sum.DataPoints[0]
-		}
-	}
-	t.Fatalf("metric %s not found", name)
-	return metricdata.DataPoint[int64]{}
 }
 
 type tstSrv struct {
@@ -313,7 +265,7 @@ func TestServer(t *testing.T) {
 		assert.Nil(t, err)
 	*/
 
-	metricsReader := setTestMeterProvider(t)
+	metricsReader := metricstest.New(t)
 
 	srv, err := New(ctx, &modes.Opts{
 		OcteliumC:  fakeC.OcteliumC,
@@ -342,12 +294,8 @@ func TestServer(t *testing.T) {
 	}
 
 	{
-		var rm metricdata.ResourceMetrics
-		assert.Nil(t, metricsReader.Collect(ctx, &rm))
-
-		dp, found := findSumDataPointByState(t, &rm, "req.total", "DENIED")
-		assert.True(t, found)
-		assert.Equal(t, int64(1), dp.Value)
+		assert.Equal(t, 1.0, metricsReader.GetValue(metrics.AccessDecisions.Definition, metrics.AttrDecision.String(metrics.DecisionUnauthenticated)))
+		assert.Equal(t, 0.0, metricsReader.GetValue(metrics.UpstreamRequests.Definition))
 	}
 
 	usr, err := tstuser.NewUser(fakeC.OcteliumC, adminSrv, usrSrv, nil)
@@ -393,18 +341,11 @@ func TestServer(t *testing.T) {
 	time.Sleep(1 * time.Second)
 
 	{
-		var rm metricdata.ResourceMetrics
-		assert.Nil(t, metricsReader.Collect(ctx, &rm))
-
-		dp, found := findSumDataPointByState(t, &rm, "req.total", "ALLOWED")
-		assert.True(t, found)
-		assert.Equal(t, int64(1), dp.Value)
-
-		sentDP := findSumDataPoint(t, &rm, "req.bytes_sent")
-		assert.Equal(t, int64(len(msg)), sentDP.Value)
-
-		receivedDP := findSumDataPoint(t, &rm, "req.bytes_received")
-		assert.Equal(t, int64(len(msg)), receivedDP.Value)
+		assert.Equal(t, 1.0, metricsReader.GetValue(metrics.AccessDecisions.Definition, metrics.AttrDecision.String(metrics.DecisionAllowed)))
+		assert.Equal(t, 1.0, metricsReader.GetValue(metrics.UpstreamRequests.Definition, metrics.AttrOutcome.String(metrics.OutcomeSuccess)))
+		assert.Equal(t, 1, metricsReader.GetCount(metrics.AccessSessionDuration.Definition))
+		assert.Equal(t, float64(len(msg)), metricsReader.GetValue(metrics.AccessIO.Definition, metrics.AttrNetworkIODirection.String(metrics.NetworkIODirectionTransmit)))
+		assert.Equal(t, float64(len(msg)), metricsReader.GetValue(metrics.AccessIO.Definition, metrics.AttrNetworkIODirection.String(metrics.NetworkIODirectionReceive)))
 	}
 
 	assert.True(t, pbutils.IsEqual(svcV, vCache.GetServiceReadOnly()))
@@ -1180,7 +1121,7 @@ func TestServerHalfCloseSessionMetrics(t *testing.T) {
 	require.Nil(t, err)
 	usr.Resync()
 	octovigilC.GetCache().SetSession(usr.Session)
-	metricsReader := setTestMeterProvider(t)
+	metricsReader := metricstest.New(t)
 	srv, err := New(ctx, &modes.Opts{
 		OcteliumC: fakeC.OcteliumC, VCache: vCache, OctovigilC: octovigilC,
 		SecretMan: secretMan, LBManager: loadbalancer.NewLbManager(fakeC.OcteliumC, vCache, nil),
@@ -1218,29 +1159,9 @@ func TestServerHalfCloseSessionMetrics(t *testing.T) {
 	assert.True(t, proto.Equal(logentry.GetEndpoint(client.LocalAddr()), connected.Entry.Common.Network.Downstream))
 	assert.True(t, proto.Equal(logentry.GetEndpoint(backend.RemoteAddr()), connected.Entry.Common.Network.UpstreamLocal))
 	assert.True(t, proto.Equal(logentry.GetEndpoint(backend.LocalAddr()), connected.Entry.Common.Network.UpstreamRemote))
-	var rm metricdata.ResourceMetrics
-	findActive := func(name string) int64 {
-		for _, sm := range rm.ScopeMetrics {
-			for _, m := range sm.Metrics {
-				if m.Name != name {
-					continue
-				}
-				sum, ok := m.Data.(metricdata.Sum[int64])
-				require.True(t, ok)
-				for _, dp := range sum.DataPoints {
-					serviceName, ok := dp.Attributes.Value("octelium.vigil.svc.name")
-					if ok && serviceName.AsString() == svc.Metadata.Name {
-						return dp.Value
-					}
-				}
-			}
-		}
-		t.Fatalf("metric %s for service %s not found", name, svc.Metadata.Name)
-		return 0
-	}
-	require.Nil(t, metricsReader.Collect(ctx, &rm))
-	assert.Equal(t, int64(1), findActive("req.active"))
-	assert.Equal(t, int64(1), findActive("session.active"))
+	assert.Equal(t, 1.0, metricsReader.GetValue(metrics.AccessSessionActive.Definition))
+	assert.Equal(t, 1.0, metricsReader.GetValue(metrics.AccessDecisions.Definition, metrics.AttrDecision.String(metrics.DecisionAllowed)))
+	assert.Equal(t, float64(len(request)), metricsReader.GetValue(metrics.AccessIO.Definition, metrics.AttrNetworkIODirection.String(metrics.NetworkIODirectionReceive)))
 	timer := time.NewTimer(750 * time.Millisecond)
 	defer timer.Stop()
 	<-timer.C
@@ -1264,15 +1185,30 @@ func TestServerHalfCloseSessionMetrics(t *testing.T) {
 	assert.Equal(t, uint64(len(response)), end.Entry.Info.GetTcp().SentBytes)
 	assert.NotEqual(t, start.Metadata.Id, connected.Metadata.Id)
 	assert.NotEqual(t, connected.Metadata.Id, end.Metadata.Id)
-	rm = metricdata.ResourceMetrics{}
-	require.Nil(t, metricsReader.Collect(ctx, &rm))
-	dp, found := findSumDataPointByState(t, &rm, "req.total", "ALLOWED")
-	assert.True(t, found)
-	assert.Equal(t, int64(1), dp.Value)
-	assert.Equal(t, int64(0), findActive("req.active"))
-	assert.Equal(t, int64(0), findActive("session.active"))
-	assert.Equal(t, int64(len(response)), findSumDataPoint(t, &rm, "req.bytes_sent").Value)
-	assert.Equal(t, int64(len(request)), findSumDataPoint(t, &rm, "req.bytes_received").Value)
+	assert.Equal(t, 1.0, metricsReader.GetValue(metrics.AccessDecisions.Definition, metrics.AttrDecision.String(metrics.DecisionAllowed)))
+	assert.Equal(t, 0.0, metricsReader.GetValue(metrics.AccessSessionActive.Definition))
+	assert.Equal(t, 1, metricsReader.GetCount(metrics.AccessSessionDuration.Definition))
+	assert.Equal(t, float64(len(response)), metricsReader.GetValue(metrics.AccessIO.Definition, metrics.AttrNetworkIODirection.String(metrics.NetworkIODirectionTransmit)))
+	assert.Equal(t, float64(len(request)), metricsReader.GetValue(metrics.AccessIO.Definition, metrics.AttrNetworkIODirection.String(metrics.NetworkIODirectionReceive)))
+
+	{
+		client, err := net.DialTCP("tcp4", nil, &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(svc.Spec.Port)})
+		require.Nil(t, err)
+		defer client.Close()
+		require.Nil(t, lis.SetDeadline(time.Now().Add(5*time.Second)))
+		backend, err := lis.AcceptTCP()
+		require.Nil(t, err)
+		defer backend.Close()
+		require.Eventually(t, func() bool {
+			return metricsReader.GetValue(metrics.AccessSessionActive.Definition) == 1
+		}, 3*time.Second, 10*time.Millisecond)
+
+		require.Nil(t, srv.Close())
+		require.Eventually(t, func() bool {
+			return metricsReader.GetCount(metrics.AccessSessionDuration.Definition) == 2
+		}, 500*time.Millisecond, 10*time.Millisecond)
+		assert.Equal(t, 0.0, metricsReader.GetValue(metrics.AccessSessionActive.Definition))
+	}
 }
 
 func TestTLSCertificate(t *testing.T) {

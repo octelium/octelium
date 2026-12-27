@@ -24,8 +24,10 @@ import (
 
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/cluster/common/celengine"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares"
+	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares/commonplugin"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/pkg/errors"
@@ -97,10 +99,24 @@ func (m *semanticRouter) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		}
 
 		m.route(ctx, reqCtx, plugin, cfg)
+		addSemanticRouterResult(ctx, reqCtx, plugin)
 		break
 	}
 
 	m.next.ServeHTTP(w, req)
+}
+
+func addSemanticRouterResult(ctx context.Context, reqCtx *middlewares.RequestContext,
+	plugin *corev1.Service_Spec_Config_LLM_Plugin) {
+	result := metrics.PluginResultPassed
+	switch {
+	case reqCtx.LLMSemanticRouter.Result == middlewares.LLMSemanticRouterError && ctx.Err() == nil:
+		result = metrics.PluginResultErrorAllowed
+	case reqCtx.LLMSemanticRouter.GetModel() != "":
+		result = metrics.PluginResultModified
+	}
+
+	commonplugin.AddResult(reqCtx, plugin, metrics.PluginLegRequest, result)
 }
 
 func (m *semanticRouter) route(ctx context.Context,
