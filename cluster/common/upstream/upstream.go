@@ -18,7 +18,6 @@ package upstream
 
 import (
 	"context"
-	"fmt"
 	"net/url"
 	"slices"
 	"time"
@@ -29,11 +28,9 @@ import (
 	"github.com/octelium/octelium/apis/rsc/rlockv1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
-	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	"github.com/octelium/octelium/pkg/common/pbutils"
-	"github.com/octelium/octelium/pkg/utils/utilrand"
 	"github.com/pkg/errors"
 	"go.uber.org/zap"
 )
@@ -133,131 +130,7 @@ func AddAddressToConnectionWithClusterConfig(ctx context.Context,
 	octeliumC octeliumc.ClientInterface,
 	sess *corev1.Session, cc *corev1.ClusterConfig) error {
 
-	conn := sess.Status.Connection
-	if conn == nil {
-		return errors.Errorf("Connection is not set in the Session")
-	}
-
-	switch conn.Type {
-	case corev1.Session_Status_Connection_QUICV0, corev1.Session_Status_Connection_WIREGUARD:
-	default:
-		return errors.Errorf("Cannot adding addresses without knowing Connection type")
-	}
-
-	leaseID, err := doLock(ctx, octeliumC)
-	if err != nil {
-		return err
-	}
-
-	defer doUnlock(ctx, octeliumC, leaseID)
-
-	ctx, cancel := context.WithTimeout(ctx, lockSectionTimeout)
-	defer cancel()
-
-	cfg, err := octeliumC.CoreC().GetConfig(ctx, &rmetav1.GetOptions{Name: "sys:conn-info"})
-	if err != nil {
-		return err
-	}
-
-	networkInfo := &cclusterv1.ClusterConnInfo{}
-	if err := pbutils.StructToMessage(cfg.Data.GetAttrs(), networkInfo); err != nil {
-		return err
-	}
-
-	hasIndex := func(arg uint32) bool {
-		switch conn.Type {
-		case corev1.Session_Status_Connection_WIREGUARD:
-			if slices.Contains(networkInfo.ActiveIndexesWG, arg) {
-				return true
-			}
-		case corev1.Session_Status_Connection_QUICV0:
-			if slices.Contains(networkInfo.ActiveIndexesQUIC, arg) {
-				return true
-			}
-		}
-
-		return false
-	}
-
-	idx, err := func() (uint32, error) {
-		for range 1000000 {
-			curIdx, err := utilrand.GetRandomIPIndex()
-			if err != nil {
-				return 0, err
-			}
-			if !hasIndex(uint32(curIdx)) {
-				return curIdx, nil
-			}
-		}
-		return 0, errors.Errorf("Could not find conn idx")
-	}()
-	if err != nil {
-		return err
-	}
-
-	if idx == 0 {
-		return errors.Errorf("Could not find a valid IP")
-	}
-
-	switch conn.Type {
-	case corev1.Session_Status_Connection_WIREGUARD:
-		networkInfo.ActiveIndexesWG = append(networkInfo.ActiveIndexesWG, idx)
-	case corev1.Session_Status_Connection_QUICV0:
-		networkInfo.ActiveIndexesQUIC = append(networkInfo.ActiveIndexesQUIC, idx)
-	}
-
-	attrs, err := pbutils.MessageToStruct(networkInfo)
-	if err != nil {
-		return err
-	}
-
-	cfg.Data.Type = &corev1.Config_Data_Attrs{
-		Attrs: attrs,
-	}
-
-	var connSubnet *metav1.DualStackNetwork
-
-	switch conn.Type {
-	case corev1.Session_Status_Connection_QUICV0:
-		connSubnet = &metav1.DualStackNetwork{
-			V4: cc.Status.Network.QuicConnSubnet.V4,
-			V6: cc.Status.Network.QuicConnSubnet.V6,
-		}
-	case corev1.Session_Status_Connection_WIREGUARD:
-		connSubnet = &metav1.DualStackNetwork{
-			V4: cc.Status.Network.WgConnSubnet.V4,
-			V6: cc.Status.Network.WgConnSubnet.V6,
-		}
-	}
-
-	connIP, err := vutils.GetDualStackIPByIndex(connSubnet, int(idx))
-	if err != nil {
-		return err
-	}
-
-	_, err = octeliumC.CoreC().UpdateConfig(ctx, cfg)
-	if err != nil {
-		return err
-	}
-
-	conn.Addresses = append(conn.Addresses, &metav1.DualStackNetwork{
-		V4: func() string {
-			if connIP.Ipv4 != "" {
-				return fmt.Sprintf("%s/32", connIP.Ipv4)
-			} else {
-				return ""
-			}
-		}(),
-		V6: func() string {
-			if connIP.Ipv6 != "" {
-				return fmt.Sprintf("%s/128", connIP.Ipv6)
-			} else {
-				return ""
-			}
-		}(),
-	})
-
-	return nil
+	return NewAddressManager(octeliumC).AddAddress(ctx, sess, cc)
 }
 
 const (
@@ -309,11 +182,8 @@ func doUnlock(ctx context.Context, octeliumC octeliumc.ClientInterface, leaseID 
 
 }
 
-func removeAddressFromConnection(ctx context.Context, octeliumC octeliumc.ClientInterface,
-	sess *corev1.Session, idx int) error {
-	if sess.Status.Connection == nil || len(sess.Status.Connection.Addresses) == 0 {
-		return nil
-	}
+func updateConnInfo(ctx context.Context, octeliumC octeliumc.ClientInterface,
+	updateFn func(connInfo *cclusterv1.ClusterConnInfo) bool) error {
 
 	leaseID, err := doLock(ctx, octeliumC)
 	if err != nil {
@@ -325,62 +195,38 @@ func removeAddressFromConnection(ctx context.Context, octeliumC octeliumc.Client
 	ctx, cancel := context.WithTimeout(ctx, lockSectionTimeout)
 	defer cancel()
 
-	/*
-		zap.L().Debug("Removing an address from Session",
-			zap.Any("addr", sess.Status.Connection.Addresses[idx]), zap.Any("sess", sess))
-	*/
 	cfg, err := octeliumC.CoreC().GetConfig(ctx, &rmetav1.GetOptions{Name: "sys:conn-info"})
 	if err != nil {
 		return err
 	}
 
-	networkInfo := &cclusterv1.ClusterConnInfo{}
-	if err := pbutils.StructToMessage(cfg.Data.GetAttrs(), networkInfo); err != nil {
+	connInfo := &cclusterv1.ClusterConnInfo{}
+	if err := pbutils.StructToMessage(cfg.Data.GetAttrs(), connInfo); err != nil {
 		return err
 	}
 
-	removeConnIndex(networkInfo,
-		uint32(umetav1.ToDualStackIP(
-			umetav1.ToDualStackNetwork(sess.Status.Connection.Addresses[idx]).ToIP()).GetIndex()),
-		sess.Status.Connection.Type)
+	if !updateFn(connInfo) {
+		return nil
+	}
 
-	attrs, err := pbutils.MessageToStruct(networkInfo)
+	attrs, err := pbutils.MessageToStruct(connInfo)
 	if err != nil {
 		return err
 	}
 
-	cfg.Data.Type = &corev1.Config_Data_Attrs{
-		Attrs: attrs,
+	cfg.Data = &corev1.Config_Data{
+		Type: &corev1.Config_Data_Attrs{
+			Attrs: attrs,
+		},
 	}
 
 	_, err = octeliumC.CoreC().UpdateConfig(ctx, cfg)
-	if err != nil {
-		return err
-	}
-
-	return nil
+	return err
 }
 
 func RemoveAllAddressFromConnection(ctx context.Context, octeliumC octeliumc.ClientInterface,
 	sess *corev1.Session) error {
-	if sess.Status.Connection == nil || len(sess.Status.Connection.Addresses) == 0 {
-		return nil
-	}
-
-	/*
-		zap.L().Debug("Removing all addresses from the Session",
-			zap.String("sessName", sess.Metadata.Name), zap.Any("connection", sess.Status.Connection))
-	*/
-	for len(sess.Status.Connection.Addresses) > 0 {
-		if err := removeAddressFromConnection(ctx, octeliumC, sess, 0); err != nil {
-			return err
-		}
-		sess.Status.Connection.Addresses = sess.Status.Connection.Addresses[1:]
-	}
-
-	sess.Status.Connection.Addresses = nil
-
-	return nil
+	return NewAddressManager(octeliumC).RemoveAllAddresses(ctx, sess)
 }
 
 type ConnIndex struct {
@@ -404,62 +250,36 @@ func GetConnectionIndexes(sess *corev1.Session) []ConnIndex {
 	return ret
 }
 
-func ReleaseConnIndexes(ctx context.Context, octeliumC octeliumc.ClientInterface,
-	selectFn func(active []ConnIndex) []ConnIndex) ([]ConnIndex, error) {
-
-	leaseID, err := doLock(ctx, octeliumC)
-	if err != nil {
-		return nil, err
-	}
-
-	defer doUnlock(ctx, octeliumC, leaseID)
-
-	ctx, cancel := context.WithTimeout(ctx, lockSectionTimeout)
-	defer cancel()
-
-	cfg, err := octeliumC.CoreC().GetConfig(ctx, &rmetav1.GetOptions{Name: "sys:conn-info"})
-	if err != nil {
-		return nil, err
-	}
-
-	networkInfo := &cclusterv1.ClusterConnInfo{}
-	if err := pbutils.StructToMessage(cfg.Data.GetAttrs(), networkInfo); err != nil {
-		return nil, err
-	}
-
-	var active []ConnIndex
-	for _, idx := range networkInfo.ActiveIndexesWG {
-		active = append(active, ConnIndex{
+func getActiveConnIndexes(connInfo *cclusterv1.ClusterConnInfo) []ConnIndex {
+	var ret []ConnIndex
+	for _, idx := range connInfo.ActiveIndexesWG {
+		ret = append(ret, ConnIndex{
 			Type:  corev1.Session_Status_Connection_WIREGUARD,
 			Index: idx,
 		})
 	}
-	for _, idx := range networkInfo.ActiveIndexesQUIC {
-		active = append(active, ConnIndex{
+	for _, idx := range connInfo.ActiveIndexesQUIC {
+		ret = append(ret, ConnIndex{
 			Type:  corev1.Session_Status_Connection_QUICV0,
 			Index: idx,
 		})
 	}
 
-	released := selectFn(active)
-	if len(released) == 0 {
-		return nil, nil
-	}
+	return ret
+}
 
-	for _, itm := range released {
-		removeConnIndex(networkInfo, itm.Index, itm.Type)
-	}
+func ReleaseConnIndexes(ctx context.Context, octeliumC octeliumc.ClientInterface,
+	selectFn func(active []ConnIndex) []ConnIndex) ([]ConnIndex, error) {
 
-	attrs, err := pbutils.MessageToStruct(networkInfo)
-	if err != nil {
-		return nil, err
-	}
+	var released []ConnIndex
+	if err := updateConnInfo(ctx, octeliumC, func(connInfo *cclusterv1.ClusterConnInfo) bool {
+		released = selectFn(getActiveConnIndexes(connInfo))
+		for _, itm := range released {
+			removeConnIndex(connInfo, itm.Index, itm.Type)
+		}
 
-	cfg.Data.Type = &corev1.Config_Data_Attrs{
-		Attrs: attrs,
-	}
-
-	if _, err := octeliumC.CoreC().UpdateConfig(ctx, cfg); err != nil {
+		return len(released) > 0
+	}); err != nil {
 		return nil, err
 	}
 

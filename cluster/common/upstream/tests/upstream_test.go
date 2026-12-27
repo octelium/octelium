@@ -326,3 +326,95 @@ func TestAddAddressToConnectionWithClusterConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestAddressManagerConcurrent(t *testing.T) {
+
+	ctx := context.Background()
+
+	tst, err := tests.Initialize(nil)
+	assert.Nil(t, err)
+	t.Cleanup(func() {
+		tst.Destroy()
+	})
+
+	fakeC := tst.C
+
+	cc, err := fakeC.OcteliumC.CoreV1Utils().GetClusterConfig(ctx)
+	assert.Nil(t, err)
+
+	getActiveIndexes := func() []upstream.ConnIndex {
+		var ret []upstream.ConnIndex
+		_, err := upstream.ReleaseConnIndexes(ctx, fakeC.OcteliumC,
+			func(active []upstream.ConnIndex) []upstream.ConnIndex {
+				ret = active
+				return nil
+			})
+		assert.Nil(t, err, "%+v", err)
+		return ret
+	}
+
+	managers := []*upstream.AddressManager{
+		upstream.NewAddressManager(fakeC.OcteliumC),
+		upstream.NewAddressManager(fakeC.OcteliumC),
+	}
+
+	var wg sync.WaitGroup
+	sessList := make([]*corev1.Session, 1000)
+	for i := range sessList {
+		sessList[i] = &corev1.Session{
+			Metadata: &metav1.Metadata{
+				Name: utilrand.GetRandomStringCanonical(8),
+			},
+			Status: &corev1.Session_Status{
+				Connection: &corev1.Session_Status_Connection{
+					Type: corev1.Session_Status_Connection_WIREGUARD,
+				},
+			},
+		}
+		if i%2 == 0 {
+			sessList[i].Status.Connection.Type = corev1.Session_Status_Connection_QUICV0
+		}
+
+		wg.Go(func() {
+			var err error
+			if i%100 == 0 {
+				err = upstream.AddAddressToConnection(ctx, fakeC.OcteliumC, sessList[i])
+			} else {
+				err = managers[i%len(managers)].AddAddress(ctx, sessList[i], cc)
+			}
+			assert.Nil(t, err, "%+v", err)
+		})
+	}
+	wg.Wait()
+
+	getExpected := func() []upstream.ConnIndex {
+		var ret []upstream.ConnIndex
+		for _, sess := range sessList {
+			ret = append(ret, upstream.GetConnectionIndexes(sess)...)
+		}
+		return ret
+	}
+
+	unique := make(map[upstream.ConnIndex]bool)
+	for _, itm := range getExpected() {
+		unique[itm] = true
+	}
+	assert.Equal(t, len(sessList), len(unique))
+	assert.ElementsMatch(t, getExpected(), getActiveIndexes())
+
+	for i, sess := range sessList[:len(sessList)/2] {
+		wg.Go(func() {
+			var err error
+			if i%100 == 0 {
+				err = upstream.RemoveAllAddressFromConnection(ctx, fakeC.OcteliumC, sess)
+			} else {
+				err = managers[i%len(managers)].RemoveAllAddresses(ctx, sess)
+			}
+			assert.Nil(t, err, "%+v", err)
+		})
+	}
+	wg.Wait()
+
+	assert.Equal(t, len(sessList)/2, len(getExpected()))
+	assert.ElementsMatch(t, getExpected(), getActiveIndexes())
+}

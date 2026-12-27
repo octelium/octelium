@@ -516,7 +516,7 @@ func (s *Server) doInitConnect(ctx context.Context,
 
 	sess.Status.TotalConnections = sess.Status.TotalConnections + 1
 
-	if err := upstream.AddAddressToConnectionWithClusterConfig(ctx, s.octeliumC, sess, cc); err != nil {
+	if err := s.addrManager.AddAddress(ctx, sess, cc); err != nil {
 		return nil, nil, serr.InternalWithErr(err)
 	}
 
@@ -600,7 +600,7 @@ func (s *Server) getWireGuardPresharedKeyRoot(ctx context.Context,
 }
 
 func (s *Server) releaseConnectionAddresses(ctx context.Context, sess *corev1.Session) {
-	if err := upstream.RemoveAllAddressFromConnection(ctx, s.octeliumC, sess); err != nil {
+	if err := s.addrManager.RemoveAllAddresses(ctx, sess); err != nil {
 		zap.L().Warn("Could not release the addresses of the Connection",
 			zap.String("sess", sess.Metadata.Name), zap.Error(err))
 	}

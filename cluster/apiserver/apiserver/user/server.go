@@ -24,6 +24,7 @@ import (
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/userv1"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
+	"github.com/octelium/octelium/cluster/common/upstream"
 	"github.com/octelium/octelium/pkg/common/pbutils"
 	"go.uber.org/zap"
 )
@@ -38,7 +39,8 @@ type Server struct {
 	octeliumC octeliumc.ClientInterface
 
 	userv1.UnimplementedMainServiceServer
-	connServer *connServer
+	connServer  *connServer
+	addrManager *upstream.AddressManager
 }
 
 func NewServer(octeliumC octeliumc.ClientInterface) *Server {
@@ -47,6 +49,7 @@ func NewServer(octeliumC octeliumc.ClientInterface) *Server {
 		connServer: &connServer{
 			connectedSessMap: make(map[string]*connectedSession),
 		},
+		addrManager: upstream.NewAddressManager(octeliumC),
 	}
 }
 

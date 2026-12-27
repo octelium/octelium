@@ -1243,6 +1243,22 @@ type failingCoreC struct {
 	updateSessionErr error
 	updateSessionFn  func(in *corev1.Session)
 	getServiceFn     func() error
+	updateConfigs    int
+}
+
+func (c *failingCoreC) getUpdateConfigs() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.updateConfigs
+}
+
+func (c *failingCoreC) UpdateConfig(ctx context.Context,
+	in *corev1.Config, opts ...grpc.CallOption) (*corev1.Config, error) {
+	c.mu.Lock()
+	c.updateConfigs++
+	c.mu.Unlock()
+
+	return c.ResourceServiceClient.UpdateConfig(ctx, in, opts...)
 }
 
 func (c *failingCoreC) setUpdateSessionFn(fn func(in *corev1.Session)) {
