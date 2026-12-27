@@ -68,10 +68,11 @@ func TestAuthenticateWithAuthenticationToken(t *testing.T) {
 	srv, err := initServer(ctx, fakeC.OcteliumC, cc)
 	assert.Nil(t, err)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	{
 		_, err = srv.doAuthenticateWithAuthenticationToken(ctx, &authv1.AuthenticateWithAuthenticationTokenRequest{})
@@ -230,7 +231,8 @@ func TestAuthenticateWithAuthenticationTokenFailedRedemption(t *testing.T) {
 	require.Nil(t, err)
 	srv, err := initServer(ctx, tst.C.OcteliumC, cc)
 	require.Nil(t, err)
-	adminSrv := admin.NewServer(&admin.Opts{OcteliumC: tst.C.OcteliumC, IsEmbedded: true})
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{OcteliumC: tst.C.OcteliumC, IsEmbedded: true})
+	assert.Nil(t, err)
 	usrT, err := tstuser.NewUser(srv.octeliumC, adminSrv, nil, nil)
 	require.Nil(t, err)
 	verifier, err := opkce.NewVerifier()
@@ -318,7 +320,8 @@ func TestAuthenticateWithAuthenticationTokenUsageAccounting(t *testing.T) {
 	require.Nil(t, err)
 	srv, err := initServer(ctx, tst.C.OcteliumC, cc)
 	require.Nil(t, err)
-	adminSrv := admin.NewServer(&admin.Opts{OcteliumC: tst.C.OcteliumC, IsEmbedded: true})
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{OcteliumC: tst.C.OcteliumC, IsEmbedded: true})
+	assert.Nil(t, err)
 	usrT, err := tstuser.NewUser(srv.octeliumC, adminSrv, nil, nil)
 	require.Nil(t, err)
 
@@ -383,10 +386,11 @@ func TestAuthenticateWithAssertion(t *testing.T) {
 	srv, err := initServer(ctx, fakeC.OcteliumC, cc)
 	assert.Nil(t, err)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	{
 		_, err = srv.doAuthenticateWithAssertion(ctx, &authv1.AuthenticateWithAssertionRequest{})
@@ -634,10 +638,11 @@ func TestAuthenticateWithRefreshToken(t *testing.T) {
 	srv, err := initServer(ctx, fakeC.OcteliumC, cc)
 	assert.Nil(t, err)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	{
 		usrT, err := tstuser.NewUser(srv.octeliumC, adminSrv, nil, nil)
@@ -698,10 +703,11 @@ func TestGetSessionFromGRPCCtx(t *testing.T) {
 	srv, err := initServer(ctx, fakeC.OcteliumC, cc)
 	assert.Nil(t, err)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	{
 		_, err := srv.getSessionFromGRPCCtx(ctx)
@@ -857,10 +863,11 @@ func TestAuthenticateWithAuthenticator(t *testing.T) {
 	srv, err := initServer(ctx, fakeC.OcteliumC, cc)
 	assert.Nil(t, err)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	{
 		usrT, err := tstuser.NewUserWithType(srv.octeliumC, adminSrv, nil, nil,
@@ -1058,10 +1065,11 @@ func TestAuthenticateWithAuthenticationTokenPKCE(t *testing.T) {
 	srv, err := initServer(ctx, fakeC.OcteliumC, cc)
 	assert.Nil(t, err)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	newAuthToken := func(codeChallenge []byte) string {
 		usrT, err := tstuser.NewUser(srv.octeliumC, adminSrv, nil, nil)

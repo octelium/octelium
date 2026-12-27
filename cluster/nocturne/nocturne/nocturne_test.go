@@ -164,10 +164,11 @@ func TestRunSessionControllerDefaultRegionOnly(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 	usrSrv := user.NewServer(fakeC.OcteliumC)
 
 	getActiveIndexes := func() []uint32 {
@@ -276,10 +277,11 @@ func TestRunSessionControllerMissedDelete(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 	usrSrv := user.NewServer(fakeC.OcteliumC)
 
 	getActiveIndexes := func() []uint32 {

@@ -236,10 +236,11 @@ func TestRenderIndex(t *testing.T) {
 		tst.Destroy()
 	})
 	fakeC := tst.C
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	upstreamPort := tests.GetPort()
 	echo := newEchoSrv(t, upstreamPort)
@@ -364,10 +365,11 @@ func TestWebSocketRejectsInvalidRDCleanPath(t *testing.T) {
 		tst.Destroy()
 	})
 	fakeC := tst.C
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	upstreamPort := tests.GetPort()
 	echo := newEchoSrv(t, upstreamPort)
@@ -473,10 +475,11 @@ func TestWebSocketRejectsForeignOrigin(t *testing.T) {
 		tst.Destroy()
 	})
 	fakeC := tst.C
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	upstreamPort := tests.GetPort()
 	echo := newEchoSrv(t, upstreamPort)
@@ -570,10 +573,11 @@ func TestBuildTemplateGlobals(t *testing.T) {
 		tst.Destroy()
 	})
 	fakeC := tst.C
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	sec, err := adminSrv.CreateSecret(ctx, &corev1.Secret{
 		Metadata: &metav1.Metadata{
@@ -665,10 +669,11 @@ func TestWebSocketUsesSelectedConfig(t *testing.T) {
 		tst.Destroy()
 	})
 	fakeC := tst.C
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	newUpstream := func() (int, chan []byte) {
 		port := tests.GetPort()
@@ -803,10 +808,11 @@ func TestWebSocketRequiresUpstreamTLSTrust(t *testing.T) {
 		tst.Destroy()
 	})
 	fakeC := tst.C
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	upstreamPort := tests.GetPort()
 	lis, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", upstreamPort))

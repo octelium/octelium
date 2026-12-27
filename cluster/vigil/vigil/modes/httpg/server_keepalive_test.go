@@ -54,7 +54,8 @@ func newTestGRPCServer(t *testing.T, upstreamAddr string) string {
 	tst, err := tests.Initialize(nil)
 	require.Nil(t, err)
 	t.Cleanup(func() { tst.Destroy() })
-	adminSrv := admin.NewServer(&admin.Opts{OcteliumC: tst.C.OcteliumC, IsEmbedded: true})
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{OcteliumC: tst.C.OcteliumC, IsEmbedded: true})
+	assert.Nil(t, err)
 	svc, err := adminSrv.CreateService(ctx, &corev1.Service{
 		Metadata: &metav1.Metadata{Name: utilrand.GetRandomStringCanonical(8)},
 		Spec: &corev1.Service_Spec{

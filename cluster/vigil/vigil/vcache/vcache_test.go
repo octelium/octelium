@@ -45,10 +45,11 @@ func TestServer(t *testing.T) {
 	c, err := NewCache(ctx)
 	assert.Nil(t, err)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 	svc, err := adminSrv.CreateService(ctx, &corev1.Service{
 		Metadata: &metav1.Metadata{
 			Name: utilrand.GetRandomStringCanonical(8),

@@ -55,6 +55,14 @@ func New(ctx context.Context, next http.Handler, octeliumC octeliumc.ClientInter
 		return nil, err
 	}
 
+	coreSrv, err := admin.NewServer(ctx, &admin.Opts{
+		OcteliumC:  octeliumC,
+		IsEmbedded: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+
 	return &middleware{
 		next:       next,
 		octeliumC:  octeliumC,
@@ -62,11 +70,7 @@ func New(ctx context.Context, next http.Handler, octeliumC octeliumc.ClientInter
 		vCache:     vCache,
 		domain:     domain,
 		celEngine:  celEngine,
-
-		coreSrv: admin.NewServer(&admin.Opts{
-			OcteliumC:  octeliumC,
-			IsEmbedded: true,
-		}),
+		coreSrv:    coreSrv,
 	}, nil
 }
 

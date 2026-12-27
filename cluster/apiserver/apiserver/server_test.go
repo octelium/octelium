@@ -106,10 +106,11 @@ func testStopDisconnectsConnections(t *testing.T, delay time.Duration) {
 	})
 
 	usrSrv := user.NewServer(tst.C.OcteliumC)
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  tst.C.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	getActiveIndexes := func() []uint32 {
 		cfg, err := tst.C.OcteliumC.CoreC().GetConfig(ctx, &rmetav1.GetOptions{Name: "sys:conn-info"})
@@ -428,10 +429,11 @@ func TestWatchersPanic(t *testing.T) {
 	coreC := tst.C.OcteliumC.CoreC()
 
 	usrSrv := user.NewServer(tst.C.OcteliumC)
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  tst.C.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	connServer := &panicConnServer{ConnServerI: usrSrv.ConnServer()}
 	assert.Nil(t, runWatchers(ctx, tst.C.OcteliumC, connServer))

@@ -126,7 +126,8 @@ func newTestUDPServer(t *testing.T, upstream string) *Server {
 	cc.Status.Network.ClusterNetwork = &metav1.DualStackNetwork{V4: "127.0.0.0/8"}
 	_, err = tst.C.OcteliumC.CoreC().UpdateClusterConfig(ctx, cc)
 	require.Nil(t, err)
-	adminSrv := admin.NewServer(&admin.Opts{OcteliumC: tst.C.OcteliumC, IsEmbedded: true})
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{OcteliumC: tst.C.OcteliumC, IsEmbedded: true})
+	assert.Nil(t, err)
 	svc, err := adminSrv.CreateService(ctx, &corev1.Service{
 		Metadata: &metav1.Metadata{Name: utilrand.GetRandomStringCanonical(8)},
 		Spec: &corev1.Service_Spec{
@@ -328,10 +329,11 @@ func TestServer(t *testing.T) {
 		assert.Nil(t, err)
 	}
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 	usrSrv := user.NewServer(fakeC.OcteliumC)
 
 	upstreamPort := tests.GetPort()

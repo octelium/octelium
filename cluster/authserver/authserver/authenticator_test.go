@@ -61,10 +61,11 @@ func TestAuthenticator(t *testing.T) {
 	srv, err := initServer(ctx, fakeC.OcteliumC, cc)
 	assert.Nil(t, err)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	{
 		_, err = srv.doCreateAuthenticator(ctx, &authv1.CreateAuthenticatorRequest{})
@@ -211,10 +212,11 @@ func TestGetAvailableAuthenticators(t *testing.T) {
 	srv, err := initServer(ctx, fakeC.OcteliumC, cc)
 	assert.Nil(t, err)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	{
 		_, err = srv.doGetAvailableAuthenticator(ctx, &authv1.GetAvailableAuthenticatorRequest{})
@@ -404,10 +406,11 @@ func TestCreateAuthenticatorUnknownType(t *testing.T) {
 	srv, err := initServer(ctx, fakeC.OcteliumC, cc)
 	assert.Nil(t, err)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	usrT, err := tstuser.NewUserWithType(srv.octeliumC, adminSrv, nil, nil,
 		corev1.User_Spec_HUMAN, corev1.Session_Status_CLIENT)

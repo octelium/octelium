@@ -731,7 +731,7 @@ func TestPolicyLifecycle(t *testing.T) {
 }
 
 func TestPolicyOwnerBoundaries(t *testing.T) {
-	s := &Server{}
+	s := newTstServer(nil)
 	for _, owner := range []*corev1.User_Spec_Authorization{
 		{Policies: make([]string, maxPolicyRefs+1)},
 		{InlinePolicies: make([]*corev1.InlinePolicy, maxPolicyRefs+1)},

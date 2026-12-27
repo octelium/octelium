@@ -64,10 +64,11 @@ func TestAddressToConnection(t *testing.T) {
 		return ret
 	}
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	usrSrv := user.NewServer(fakeC.OcteliumC)
 

@@ -37,10 +37,15 @@ import (
 
 func newFakeServers(fakeC *tests.FakeClient) (*Server, *admin.Server) {
 
-	return NewServer(fakeC.OcteliumC), admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(context.Background(), &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	if err != nil {
+		panic(err)
+	}
+
+	return NewServer(fakeC.OcteliumC), adminSrv
 }
 
 type fakeConnectStream struct {

@@ -1140,10 +1140,13 @@ func (g *Genesis) createInitAuthenticationToken(ctx context.Context) error {
 		return err
 	}
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  g.octeliumC,
 		IsEmbedded: true,
 	})
+	if err != nil {
+		return err
+	}
 
 	cred, err := createInitResource(ctx, &corev1.Credential{
 		Metadata: &metav1.Metadata{

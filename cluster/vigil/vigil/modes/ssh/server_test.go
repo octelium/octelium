@@ -569,10 +569,11 @@ func TestServer(t *testing.T) {
 	upstreamAddr := net.JoinHostPort("localhost", fmt.Sprintf("%d", upstreamPort))
 	upstreamSrv.run(upstreamAddr)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 	usrSrv := user.NewServer(fakeC.OcteliumC)
 
 	svc, err := adminSrv.CreateService(ctx, &corev1.Service{

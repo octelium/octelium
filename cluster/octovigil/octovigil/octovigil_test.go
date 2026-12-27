@@ -129,10 +129,11 @@ func TestIsAuthorized(t *testing.T) {
 		return ret
 	}
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 	usrSrv := user.NewServer(tst.C.OcteliumC)
 
 	network, err := adminSrv.CreateNamespace(ctx, tests.GenNamespace())
@@ -1183,10 +1184,11 @@ func TestAuthenticateFailure(t *testing.T) {
 	})
 	fakeC := tst.C
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 	// usrSrv := user.NewServer(tst.C.OcteliumC)
 
 	{
@@ -1321,10 +1323,11 @@ func TestAuthenticate(t *testing.T) {
 	})
 	fakeC := tst.C
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 	usrSrv := user.NewServer(tst.C.OcteliumC)
 
 	{
@@ -1577,10 +1580,11 @@ func TestAuthenticateCacheMiss(t *testing.T) {
 	})
 	fakeC := tst.C
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 	usrSrv := user.NewServer(tst.C.OcteliumC)
 
 	svc, err := adminSrv.CreateService(ctx, tests.GenService(""))
@@ -2162,10 +2166,11 @@ func TestIsAuthorizedAnonymous(t *testing.T) {
 	})
 	fakeC := tst.C
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	network, err := adminSrv.CreateNamespace(ctx, tests.GenNamespace())
 	assert.Nil(t, err)

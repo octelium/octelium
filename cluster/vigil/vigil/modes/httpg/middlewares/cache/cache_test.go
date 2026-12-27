@@ -73,10 +73,11 @@ func TestMiddleware(t *testing.T) {
 		vutils.UUIDv4(), corev1.Service_Spec_Config_HTTP_Plugin_POST_AUTH)
 	assert.Nil(t, err)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  tst.C.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	{
 		req := httptest.NewRequest(http.MethodGet, "http://localhost/prefix/v1", nil)
@@ -605,10 +606,11 @@ func TestAcceptEncodingIsInTheKey(t *testing.T) {
 		tst.Destroy()
 	})
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  tst.C.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	celEngine, err := celengine.New(ctx, &celengine.Opts{})
 	assert.Nil(t, err)
@@ -683,10 +685,11 @@ func TestCustomKeyIsScopedPerPrincipal(t *testing.T) {
 		tst.Destroy()
 	})
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  tst.C.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	celEngine, err := celengine.New(ctx, &celengine.Opts{})
 	assert.Nil(t, err)

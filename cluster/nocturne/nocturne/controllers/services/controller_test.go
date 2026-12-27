@@ -95,10 +95,11 @@ func TestController(t *testing.T) {
 	})
 	fakeC := tst.C
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 	netw, err := adminSrv.CreateNamespace(ctx, tests.GenNamespace())
 	assert.Nil(t, err)
 

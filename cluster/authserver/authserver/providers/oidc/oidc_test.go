@@ -54,10 +54,11 @@ func TestProvider(t *testing.T) {
 	cc, err := tst.C.OcteliumC.CoreV1Utils().GetClusterConfig(ctx)
 	assert.Nil(t, err)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	oidcSrv, err := mockoidc.Run()
 	assert.Nil(t, err)

@@ -61,10 +61,11 @@ func TestMiddleware(t *testing.T) {
 	mdlwr, err := New(ctx, next, celEngine, corev1.Service_Spec_Config_HTTP_Plugin_POST_AUTH)
 	assert.Nil(t, err)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  tst.C.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	{
 		usrT, err := tstuser.NewUser(tst.C.OcteliumC, adminSrv, nil, nil)
@@ -257,10 +258,11 @@ func TestWithExit(t *testing.T) {
 	mdlwr, err := New(ctx, next, celEngine, corev1.Service_Spec_Config_HTTP_Plugin_POST_AUTH)
 	assert.Nil(t, err)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  tst.C.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	{
 		usrT, err := tstuser.NewUser(tst.C.OcteliumC, adminSrv, nil, nil)

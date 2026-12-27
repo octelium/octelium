@@ -385,7 +385,8 @@ func TestUpgradeTargetMismatchPreservesClusterE2E(t *testing.T) {
 func TestClusterConfigRoundTripPreservesInitializationE2E(t *testing.T) {
 	f := newInitializationFixture(t)
 	require.NoError(t, f.genesis.RunInit(t.Context(), nil))
-	srv := admin.NewServer(&admin.Opts{OcteliumC: f.genesis.octeliumC, IsEmbedded: true})
+	srv, err := admin.NewServer(t.Context(), &admin.Opts{OcteliumC: f.genesis.octeliumC, IsEmbedded: true})
+	assert.Nil(t, err)
 	cc, err := srv.GetClusterConfig(t.Context(), &corev1.GetClusterConfigRequest{})
 	require.NoError(t, err)
 	id := cc.Metadata.Annotations[initializationIDKey]
@@ -448,7 +449,8 @@ func TestClusterConfigRoundTripPreservesInitializationE2E(t *testing.T) {
 func TestUpgradeRejectsChangedInitializationAnnotationE2E(t *testing.T) {
 	f := newInitializationFixture(t)
 	require.NoError(t, f.genesis.RunInit(t.Context(), nil))
-	srv := admin.NewServer(&admin.Opts{OcteliumC: f.genesis.octeliumC, IsEmbedded: true})
+	srv, err := admin.NewServer(t.Context(), &admin.Opts{OcteliumC: f.genesis.octeliumC, IsEmbedded: true})
+	assert.Nil(t, err)
 	cc, err := srv.GetClusterConfig(t.Context(), &corev1.GetClusterConfigRequest{})
 	require.NoError(t, err)
 	cc.Metadata.Annotations[initializationIDKey] = vutils.UUIDv4()
@@ -470,7 +472,9 @@ func TestUpgradeAfterClusterConfigAppliedWithoutAnnotationsE2E(t *testing.T) {
 	cc, err := f.genesis.octeliumC.CoreV1Utils().GetClusterConfig(t.Context())
 	require.NoError(t, err)
 	require.NotEmpty(t, cc.Metadata.Annotations[initializationIDKey])
-	_, err = admin.NewServer(&admin.Opts{OcteliumC: f.genesis.octeliumC, IsEmbedded: true}).UpdateClusterConfig(t.Context(), &corev1.ClusterConfig{
+	adminSrv, err := admin.NewServer(t.Context(), &admin.Opts{OcteliumC: f.genesis.octeliumC, IsEmbedded: true})
+	require.NoError(t, err)
+	_, err = adminSrv.UpdateClusterConfig(t.Context(), &corev1.ClusterConfig{
 		Kind:       cc.Kind,
 		ApiVersion: cc.ApiVersion,
 		Metadata:   &metav1.Metadata{Name: "default"},

@@ -163,10 +163,11 @@ func TestHandleLogin(t *testing.T) {
 	srv, err := initServer(ctx, fakeC.OcteliumC, clusterCfg)
 	assert.Nil(t, err)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	{
 		reqHTTP := httptest.NewRequest("GET", "http://localhost/login", nil)
@@ -350,7 +351,8 @@ func TestHandleLoginPreservesEscapedRedirectTargets(t *testing.T) {
 	require.Nil(t, err)
 	srv, err := initServer(t.Context(), tst.C.OcteliumC, clusterCfg)
 	require.Nil(t, err)
-	adminSrv := admin.NewServer(&admin.Opts{OcteliumC: tst.C.OcteliumC, IsEmbedded: true})
+	adminSrv, err := admin.NewServer(t.Context(), &admin.Opts{OcteliumC: tst.C.OcteliumC, IsEmbedded: true})
+	assert.Nil(t, err)
 	usrT, err := tstuser.NewUserWithType(tst.C.OcteliumC, adminSrv, nil, nil, corev1.User_Spec_HUMAN, corev1.Session_Status_CLIENTLESS)
 	require.Nil(t, err)
 	usrT.Session.Status.IsBrowser = true
@@ -409,10 +411,11 @@ func TestHandleLoginClientRequest(t *testing.T) {
 	srv, err := initServer(ctx, fakeC.OcteliumC, clusterCfg)
 	assert.Nil(t, err)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	doLogin := func(usrT *tstuser.User, loginReq *authv1.ClientLoginRequest) *http.Response {
 		murl := fmt.Sprintf("http://localhost/login?octelium_req=%s",
@@ -603,10 +606,11 @@ func TestHandleLoginClientRequestAuthenticatorReauth(t *testing.T) {
 	srv, err := initServer(ctx, fakeC.OcteliumC, clusterCfg)
 	assert.Nil(t, err)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	usrT, err := tstuser.NewUserWeb(srv.octeliumC, adminSrv, nil, nil)
 	assert.Nil(t, err)

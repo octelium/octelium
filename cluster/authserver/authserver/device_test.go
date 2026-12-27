@@ -64,10 +64,11 @@ func TestCanCreateDevice(t *testing.T) {
 	srv, err := initServer(ctx, fakeC.OcteliumC, cc)
 	assert.Nil(t, err)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	var firstReq *authv1.RegisterDeviceBeginRequest
 
@@ -234,10 +235,11 @@ func TestDeviceRegister(t *testing.T) {
 	srv, err := initServer(ctx, fakeC.OcteliumC, cc)
 	assert.Nil(t, err)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	usrT, err := tstuser.NewUserWithType(srv.octeliumC, adminSrv, nil, nil,
 		corev1.User_Spec_HUMAN, corev1.Session_Status_CLIENT)
@@ -446,10 +448,11 @@ func TestRegisterDevice(t *testing.T) {
 	srv, err := initServer(ctx, fakeC.OcteliumC, cc)
 	assert.Nil(t, err)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	usrT, err := tstuser.NewUserWithType(srv.octeliumC, adminSrv, nil, nil,
 		corev1.User_Spec_HUMAN, corev1.Session_Status_CLIENT)
@@ -1076,10 +1079,11 @@ func TestRunDeviceProbe(t *testing.T) {
 	srv, err := initServer(ctx, fakeC.OcteliumC, cc)
 	assert.Nil(t, err)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	usrT, err := tstuser.NewUserWithType(srv.octeliumC, adminSrv, nil, nil,
 		corev1.User_Spec_HUMAN, corev1.Session_Status_CLIENT)

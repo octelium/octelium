@@ -17,7 +17,10 @@
 package admin
 
 import (
+	"context"
+
 	"github.com/octelium/octelium/apis/main/corev1"
+	"github.com/octelium/octelium/cluster/common/celengine"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 )
 
@@ -25,6 +28,7 @@ type Server struct {
 	octeliumC octeliumc.ClientInterface
 	corev1.UnimplementedMainServiceServer
 	isEmbedded bool
+	celEngine  *celengine.CELEngine
 }
 
 type Opts struct {
@@ -32,9 +36,15 @@ type Opts struct {
 	IsEmbedded bool
 }
 
-func NewServer(opts *Opts) *Server {
+func NewServer(ctx context.Context, opts *Opts) (*Server, error) {
+	celEngine, err := celengine.New(ctx, &celengine.Opts{})
+	if err != nil {
+		return nil, err
+	}
+
 	return &Server{
 		octeliumC:  opts.OcteliumC,
 		isEmbedded: opts.IsEmbedded,
-	}
+		celEngine:  celEngine,
+	}, nil
 }

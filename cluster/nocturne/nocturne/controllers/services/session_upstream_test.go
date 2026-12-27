@@ -70,10 +70,11 @@ func TestHandleSessionUpstreamLifecycle(t *testing.T) {
 	os.Setenv("OCTELIUM_REGION_NAME", "default")
 	defer os.Unsetenv("OCTELIUM_REGION_NAME")
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	netw, err := adminSrv.CreateNamespace(ctx, tests.GenNamespace())
 	assert.Nil(t, err, "%+v", err)

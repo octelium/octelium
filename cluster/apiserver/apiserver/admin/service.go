@@ -399,11 +399,11 @@ func (s *Server) validateService(ctx context.Context,
 					return serr.InvalidArg("Config name: %s does not exist", rule.GetConfigName())
 				}
 			case *corev1.Service_Spec_DynamicConfig_Rule_Eval:
-				if err := checkCELExpressionMap(ctx, rule.GetEval()); err != nil {
+				if err := s.checkCELExpressionMap(ctx, rule.GetEval()); err != nil {
 					return grpcutils.InvalidArg("Invalid eval: %s", rule.GetEval())
 				}
 			case *corev1.Service_Spec_DynamicConfig_Rule_Opa:
-				if err := checkOPAMapAny(ctx, rule.GetOpa()); err != nil {
+				if err := s.checkOPAMapAny(ctx, rule.GetOpa()); err != nil {
 					return grpcutils.InvalidArg("Invalid OPA script: %s", rule.GetOpa())
 				}
 			default:
@@ -1745,7 +1745,7 @@ func (s *Server) validateHTTPHeader(ctx context.Context, hdrSpec *corev1.Service
 				return grpcutils.InvalidArg("invalid header value")
 			}
 		case *corev1.Service_Spec_Config_HTTP_Header_KeyValue_Eval:
-			if err := checkCELExpressionString(ctx, hdr.GetEval()); err != nil {
+			if err := s.checkCELExpressionString(ctx, hdr.GetEval()); err != nil {
 				return grpcutils.InvalidArg("Invalid eval: %s", hdr.GetEval())
 			}
 		default:
@@ -1768,7 +1768,7 @@ func (s *Server) validateHTTPHeader(ctx context.Context, hdrSpec *corev1.Service
 				return grpcutils.InvalidArg("invalid header value")
 			}
 		case *corev1.Service_Spec_Config_HTTP_Header_KeyValue_Eval:
-			if err := checkCELExpressionString(ctx, hdr.GetEval()); err != nil {
+			if err := s.checkCELExpressionString(ctx, hdr.GetEval()); err != nil {
 				return grpcutils.InvalidArg("Invalid eval: %s", hdr.GetEval())
 			}
 		default:
@@ -2007,11 +2007,11 @@ func (s *Server) validateHTTPIdentityAssertion(ctx context.Context,
 			}
 			valuesLen += len(claim.Name) + len(valueJSON)
 		case *corev1.Service_Spec_Config_HTTP_IdentityAssertion_Claim_Eval:
-			if err := checkCELExpressionMap(ctx, claim.GetEval()); err != nil {
+			if err := s.checkCELExpressionMap(ctx, claim.GetEval()); err != nil {
 				return err
 			}
 		case *corev1.Service_Spec_Config_HTTP_IdentityAssertion_Claim_Opa:
-			if err := checkOPAMapAny(ctx, claim.GetOpa()); err != nil {
+			if err := s.checkOPAMapAny(ctx, claim.GetOpa()); err != nil {
 				return err
 			}
 		default:
@@ -2214,7 +2214,7 @@ func (s *Server) validatePluginCache(ctx context.Context,
 	if conf.Key != nil {
 		switch conf.Key.Type.(type) {
 		case *corev1.Service_Spec_Config_HTTP_Plugin_Cache_Key_Eval:
-			if err := checkCELExpressionString(ctx, conf.Key.GetEval()); err != nil {
+			if err := s.checkCELExpressionString(ctx, conf.Key.GetEval()); err != nil {
 				return err
 			}
 		default:
@@ -2716,11 +2716,11 @@ func (s *Server) validatePluginPrompt(ctx context.Context,
 				return grpcutils.InvalidArg("The Prompt content value is too large")
 			}
 		case *corev1.Service_Spec_Config_LLM_Plugin_Prompt_Content_Eval:
-			if err := checkCELExpressionString(ctx, content.GetEval()); err != nil {
+			if err := s.checkCELExpressionString(ctx, content.GetEval()); err != nil {
 				return err
 			}
 		case *corev1.Service_Spec_Config_LLM_Plugin_Prompt_Content_Opa:
-			if err := checkOPAString(ctx, content.GetOpa()); err != nil {
+			if err := s.checkOPAString(ctx, content.GetOpa()); err != nil {
 				return err
 			}
 		default:
@@ -2835,7 +2835,7 @@ func (s *Server) validatePluginTools(ctx context.Context,
 					"The Tools Filter replace can only be set for the REPLACE Decision")
 			}
 		case corev1.Service_Spec_Config_LLM_Plugin_Tools_Filter_REPLACE:
-			if err := validateToolDefinition(ctx, filter.GetReplace()); err != nil {
+			if err := s.validateToolDefinition(ctx, filter.GetReplace()); err != nil {
 				return err
 			}
 		default:
@@ -2844,7 +2844,7 @@ func (s *Server) validatePluginTools(ctx context.Context,
 	}
 
 	for _, tool := range cfg.GetTools() {
-		if err := validateToolDefinition(ctx, tool); err != nil {
+		if err := s.validateToolDefinition(ctx, tool); err != nil {
 			return err
 		}
 
@@ -2879,7 +2879,7 @@ type toolDefinition interface {
 	GetOpa() string
 }
 
-func validateToolDefinition(ctx context.Context, cfg toolDefinition) error {
+func (s *Server) validateToolDefinition(ctx context.Context, cfg toolDefinition) error {
 	if cfg == nil || (cfg.GetValue() == "" && cfg.GetEval() == "" && cfg.GetOpa() == "") {
 		return grpcutils.InvalidArg("The tool definition is not set")
 	}
@@ -2894,11 +2894,11 @@ func validateToolDefinition(ctx context.Context, cfg toolDefinition) error {
 			return grpcutils.InvalidArg("The tool definition is not a JSON object")
 		}
 	case cfg.GetEval() != "":
-		if err := checkCELExpressionString(ctx, cfg.GetEval()); err != nil {
+		if err := s.checkCELExpressionString(ctx, cfg.GetEval()); err != nil {
 			return err
 		}
 	case cfg.GetOpa() != "":
-		if err := checkOPAString(ctx, cfg.GetOpa()); err != nil {
+		if err := s.checkOPAString(ctx, cfg.GetOpa()); err != nil {
 			return err
 		}
 	}
@@ -3046,11 +3046,11 @@ func (s *Server) validateGuardrailReplace(ctx context.Context,
 			return err
 		}
 	case *corev1.Service_Spec_Config_LLM_Plugin_Guardrail_Pattern_Replace_Eval:
-		if err := checkCELExpressionString(ctx, cfg.GetEval()); err != nil {
+		if err := s.checkCELExpressionString(ctx, cfg.GetEval()); err != nil {
 			return err
 		}
 	case *corev1.Service_Spec_Config_LLM_Plugin_Guardrail_Pattern_Replace_Opa:
-		if err := checkOPAString(ctx, cfg.GetOpa()); err != nil {
+		if err := s.checkOPAString(ctx, cfg.GetOpa()); err != nil {
 			return err
 		}
 	default:
@@ -3153,11 +3153,11 @@ func (s *Server) validateLLMModel(ctx context.Context,
 			}
 		}
 	case *corev1.Service_Spec_Config_LLM_Model_Eval:
-		if err := checkCELExpressionString(ctx, model.GetEval()); err != nil {
+		if err := s.checkCELExpressionString(ctx, model.GetEval()); err != nil {
 			return grpcutils.InvalidArg("Invalid eval: %s", model.GetEval())
 		}
 	case *corev1.Service_Spec_Config_LLM_Model_Opa:
-		if err := checkOPAString(ctx, model.GetOpa()); err != nil {
+		if err := s.checkOPAString(ctx, model.GetOpa()); err != nil {
 			return err
 		}
 	}
@@ -3203,11 +3203,11 @@ func (s *Server) validateLLMReasoning(ctx context.Context,
 			}
 		}
 	case *corev1.Service_Spec_Config_LLM_Reasoning_Eval:
-		if err := checkCELExpressionString(ctx, reasoning.GetEval()); err != nil {
+		if err := s.checkCELExpressionString(ctx, reasoning.GetEval()); err != nil {
 			return grpcutils.InvalidArg("Invalid eval: %s", reasoning.GetEval())
 		}
 	case *corev1.Service_Spec_Config_LLM_Reasoning_Opa:
-		if err := checkOPAString(ctx, reasoning.GetOpa()); err != nil {
+		if err := s.checkOPAString(ctx, reasoning.GetOpa()); err != nil {
 			return err
 		}
 	default:
@@ -3250,7 +3250,7 @@ func (s *Server) validateLLMTokenRateLimit(ctx context.Context,
 	if key := cfg.GetKey(); key != nil {
 		switch key.Type.(type) {
 		case *corev1.Service_Spec_Config_HTTP_Plugin_RateLimit_Key_Eval:
-			if err := checkCELExpressionString(ctx, key.GetEval()); err != nil {
+			if err := s.checkCELExpressionString(ctx, key.GetEval()); err != nil {
 				return grpcutils.InvalidArg("Invalid eval: %s", key.GetEval())
 			}
 		}
@@ -3401,7 +3401,7 @@ func (s *Server) validateLLMSemanticCache(ctx context.Context,
 
 	switch cfg.GetScope().GetType().(type) {
 	case *corev1.Service_Spec_Config_LLM_Plugin_SemanticCache_Scope_Eval:
-		if err := checkCELExpressionString(ctx, cfg.GetScope().GetEval()); err != nil {
+		if err := s.checkCELExpressionString(ctx, cfg.GetScope().GetEval()); err != nil {
 			return grpcutils.InvalidArg("Invalid eval: %s", cfg.GetScope().GetEval())
 		}
 	}

@@ -290,7 +290,8 @@ func (c *tstSessionWatchCoreClient) resume() {
 func TestSessionWatchReconnect(t *testing.T) {
 	ctl, deviceClient, tst := newTstWireGuardController(t)
 	client := tst.C.OcteliumC
-	adminSrv := admin.NewServer(&admin.Opts{OcteliumC: client, IsEmbedded: true})
+	adminSrv, err := admin.NewServer(t.Context(), &admin.Opts{OcteliumC: client, IsEmbedded: true})
+	assert.Nil(t, err)
 	usrSrv := user.NewServer(client)
 
 	for _, tc := range []struct {

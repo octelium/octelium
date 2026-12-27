@@ -370,10 +370,11 @@ func TestServer(t *testing.T) {
 		assert.Nil(t, err)
 	}
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 	usrSrv := user.NewServer(fakeC.OcteliumC)
 
 	svc, err := adminSrv.CreateService(ctx, &v1.Service{
@@ -599,10 +600,11 @@ func TestServerTLS(t *testing.T) {
 		assert.Nil(t, err)
 	}
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 	usrSrv := user.NewServer(fakeC.OcteliumC)
 
 	svc, err := adminSrv.CreateService(ctx, &v1.Service{

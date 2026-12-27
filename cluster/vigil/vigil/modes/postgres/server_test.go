@@ -319,10 +319,11 @@ func TestServer(t *testing.T) {
 		assert.Nil(t, err)
 	}
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 	usrSrv := user.NewServer(fakeC.OcteliumC)
 
 	upstreamPort := 5432
@@ -765,10 +766,11 @@ func TestStartupDeadline(t *testing.T) {
 	})
 	fakeC := tst.C
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	port := tests.GetPort()
 
@@ -859,10 +861,11 @@ func newTestPostgresServer(t *testing.T, ctx context.Context, tst *tests.T,
 		assert.Nil(t, err)
 	}
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 	usrSrv := user.NewServer(fakeC.OcteliumC)
 
 	sec, err := adminSrv.CreateSecret(ctx, &corev1.Secret{

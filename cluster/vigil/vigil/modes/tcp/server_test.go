@@ -242,10 +242,11 @@ func TestServer(t *testing.T) {
 		assert.Nil(t, err)
 	}
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 	usrSrv := user.NewServer(fakeC.OcteliumC)
 
 	upstreamPort := tests.GetPort()
@@ -574,10 +575,11 @@ func TestTLSHandshakeDeadline(t *testing.T) {
 		assert.Nil(t, err)
 	}
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 	usrSrv := user.NewServer(fakeC.OcteliumC)
 
 	upstreamPort := tests.GetPort()
@@ -709,10 +711,11 @@ func TestUpstreamTLSFromConfigTLS(t *testing.T) {
 		assert.Nil(t, err)
 	}
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 	usrSrv := user.NewServer(fakeC.OcteliumC)
 
 	root, err := utils_cert.GenerateCARoot()
@@ -1134,7 +1137,8 @@ func TestServerHalfCloseSessionMetrics(t *testing.T) {
 	cc.Status.Network.ClusterNetwork = &metav1.DualStackNetwork{V4: "127.0.0.0/8", V6: "::1/128"}
 	_, err = fakeC.OcteliumC.CoreC().UpdateClusterConfig(ctx, cc)
 	require.Nil(t, err)
-	adminSrv := admin.NewServer(&admin.Opts{OcteliumC: fakeC.OcteliumC, IsEmbedded: true})
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{OcteliumC: fakeC.OcteliumC, IsEmbedded: true})
+	assert.Nil(t, err)
 	usrSrv := user.NewServer(fakeC.OcteliumC)
 	lis, err := net.ListenTCP("tcp4", &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	require.Nil(t, err)

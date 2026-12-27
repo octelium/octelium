@@ -18,7 +18,9 @@ package admin
 
 import (
 	"context"
+	"fmt"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/octelium/octelium/apis/main/corev1"
@@ -28,23 +30,25 @@ import (
 )
 
 func TestCheckCELExpression(t *testing.T) {
-	assert.NotNil(t, checkCELExpression(context.Background(), ""))
-	assert.Nil(t, checkCELExpression(context.Background(), `ctx.user.metadata.name == "usr1"`))
+	s := newTstServer(nil)
+	assert.NotNil(t, s.checkCELExpression(context.Background(), ""))
+	assert.Nil(t, s.checkCELExpression(context.Background(), `ctx.user.metadata.name == "usr1"`))
 }
 
 func TestExpressionValidation(t *testing.T) {
+	s := newTstServer(nil)
 	for _, tc := range []struct {
 		name  string
 		check func(context.Context, string) error
 		valid string
 		max   int
 	}{
-		{"CELCondition", checkCELExpression, "true", maxCELExpressionLen},
-		{"CELString", checkCELExpressionString, `"value"`, maxCELExpressionLen},
-		{"CELMap", checkCELExpressionMap, `{"value": true}`, maxCELExpressionLen},
-		{"OPACondition", checkOPACondition, "package octelium.condition\nmatch := true", maxOPAScriptLen},
-		{"OPAString", checkOPAString, "package octelium.eval\nresult := \"value\"", maxOPAScriptLen},
-		{"OPAMap", checkOPAMapAny, "package octelium.eval\nresult := {\"value\": true}", maxOPAScriptLen},
+		{"CELCondition", s.checkCELExpression, "true", maxCELExpressionLen},
+		{"CELString", s.checkCELExpressionString, `"value"`, maxCELExpressionLen},
+		{"CELMap", s.checkCELExpressionMap, `{"value": true}`, maxCELExpressionLen},
+		{"OPACondition", s.checkOPACondition, "package octelium.condition\nmatch := true", maxOPAScriptLen},
+		{"OPAString", s.checkOPAString, "package octelium.eval\nresult := \"value\"", maxOPAScriptLen},
+		{"OPAMap", s.checkOPAMapAny, "package octelium.eval\nresult := {\"value\": true}", maxOPAScriptLen},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			assert.Nil(t, tc.check(t.Context(), tc.valid))
@@ -54,12 +58,41 @@ func TestExpressionValidation(t *testing.T) {
 			assert.Nil(t, tc.check(t.Context(), tc.valid+strings.Repeat(" ", min(tc.max, 20000)-len(tc.valid))))
 		})
 	}
-	assert.NotNil(t, checkCELExpression(t.Context(), `"value"`))
-	assert.NotNil(t, checkCELExpressionString(t.Context(), "true"))
+	assert.NotNil(t, s.checkCELExpression(t.Context(), `"value"`))
+	assert.NotNil(t, s.checkCELExpressionString(t.Context(), "true"))
+}
+
+func TestExpressionValidationConcurrent(t *testing.T) {
+	s := newTstServer(nil)
+	ctx := t.Context()
+
+	var wg sync.WaitGroup
+	for range 8 {
+		wg.Go(func() {
+			for i := range 8 {
+				exp := fmt.Sprintf("ctx.value == %d", i)
+				assert.Nil(t, s.checkCELExpression(ctx, exp))
+				assert.Equal(t, codes.InvalidArgument, status.Code(s.checkCELExpressionString(ctx, exp)))
+				assert.Nil(t, s.checkCELExpressionMap(ctx, exp))
+
+				exp = fmt.Sprintf(`"value-%d"`, i)
+				assert.Equal(t, codes.InvalidArgument, status.Code(s.checkCELExpression(ctx, exp)))
+				assert.Nil(t, s.checkCELExpressionString(ctx, exp))
+				assert.Nil(t, s.checkCELExpressionMap(ctx, exp))
+
+				script := fmt.Sprintf("package octelium.condition\nmatch if input.ctx.value == %d", i)
+				assert.Nil(t, s.checkOPACondition(ctx, script))
+				assert.Nil(t, s.checkOPAString(ctx, script))
+				assert.Nil(t, s.checkOPAMapAny(ctx, script))
+				assert.Equal(t, codes.InvalidArgument, status.Code(s.checkOPACondition(ctx, script+"\nmatch if unknown")))
+			}
+		})
+	}
+	wg.Wait()
 }
 
 func TestAdminStringHelpers(t *testing.T) {
-	s := &Server{}
+	s := newTstServer(nil)
 	for _, tc := range []struct {
 		arg      string
 		required bool
@@ -88,7 +121,7 @@ func TestAdminStringHelpers(t *testing.T) {
 }
 
 func TestSecretOwnerErrors(t *testing.T) {
-	s := &Server{}
+	s := newTstServer(nil)
 	assert.Equal(t, codes.InvalidArgument, status.Code(s.validateSecretOwner(t.Context(), nil)))
 	assert.Equal(t, codes.InvalidArgument, status.Code(s.validateSecretOwner(t.Context(), &corev1.Service_Spec_Config_HTTP_Auth_Bearer{})))
 	for _, code := range []codes.Code{codes.NotFound, codes.InvalidArgument, codes.Unavailable} {

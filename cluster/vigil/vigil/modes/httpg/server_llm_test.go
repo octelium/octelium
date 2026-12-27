@@ -361,12 +361,15 @@ func newLLMEnv(t *testing.T, ctx context.Context) *tstLLMEnv {
 		assert.Nil(t, err)
 	}
 
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
+		OcteliumC:  fakeC.OcteliumC,
+		IsEmbedded: true,
+	})
+	assert.Nil(t, err)
+
 	return &tstLLMEnv{
-		fakeC: fakeC,
-		adminSrv: admin.NewServer(&admin.Opts{
-			OcteliumC:  fakeC.OcteliumC,
-			IsEmbedded: true,
-		}),
+		fakeC:    fakeC,
+		adminSrv: adminSrv,
 		usrSrv:   user.NewServer(fakeC.OcteliumC),
 		upstream: upstreamSrv,
 	}

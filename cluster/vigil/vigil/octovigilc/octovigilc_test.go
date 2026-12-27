@@ -558,10 +558,11 @@ func TestEmbeddedRequestContext(t *testing.T) {
 		tst.Destroy()
 	})
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  tst.C.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 	usrSrv := user.NewServer(tst.C.OcteliumC)
 
 	svc, err := adminSrv.CreateService(ctx, &corev1.Service{

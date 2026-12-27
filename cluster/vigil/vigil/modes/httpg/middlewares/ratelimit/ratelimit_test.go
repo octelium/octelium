@@ -57,10 +57,11 @@ func TestMiddleware(t *testing.T) {
 	mdlwr, err := New(ctx, next, celEngine, tst.C.OcteliumC, corev1.Service_Spec_Config_HTTP_Plugin_POST_AUTH)
 	assert.Nil(t, err)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  tst.C.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	{
 		req := httptest.NewRequest(http.MethodGet, "http://localhost/prefix/v1", nil)

@@ -68,10 +68,11 @@ func TestGetListeners(t *testing.T) {
 	})
 	fakeC := tst.C
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 	usr := tests.GenUser(nil)
 
 	doCreateSvc := func() *corev1.Service {

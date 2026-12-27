@@ -514,10 +514,11 @@ func TestCheckMaxSessionsPerUser(t *testing.T) {
 	srv, err := initServer(ctx, fakeC.OcteliumC, clusterCfg)
 	assert.Nil(t, err)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	{
 		usrT, err := tstuser.NewUserWithType(srv.octeliumC, adminSrv, nil, nil,
@@ -589,10 +590,11 @@ func TestGetAuthenticatorAction(t *testing.T) {
 	srv, err := initServer(ctx, fakeC.OcteliumC, clusterCfg)
 	assert.Nil(t, err)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	idp := newTestIdentityProvider(t, ctx, srv, corev1.IdentityProvider_Status_GITHUB)
 

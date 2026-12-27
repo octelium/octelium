@@ -59,10 +59,11 @@ func TestGetDecision(t *testing.T) {
 	})
 	fakeC := tst.C
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 	usrSrv := user.NewServer(tst.C.OcteliumC)
 
 	genSvcWithNS := func(ns string, auth *corev1.Service_Spec_Authorization) *corev1.Service {
@@ -1931,10 +1932,11 @@ func TestGetDecisionRule(t *testing.T) {
 	})
 	fakeC := tst.C
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 	usrSrv := user.NewServer(tst.C.OcteliumC)
 
 	genSvc := func(auth *corev1.Service_Spec_Authorization) *corev1.Service {

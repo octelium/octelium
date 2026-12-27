@@ -54,10 +54,11 @@ func TestMiddleware(t *testing.T) {
 	})
 	fakeC := tst.C
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  tst.C.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	svc, err := adminSrv.CreateService(ctx, &corev1.Service{
 		Metadata: &metav1.Metadata{
@@ -200,10 +201,11 @@ func TestAnonymous(t *testing.T) {
 	})
 	fakeC := tst.C
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  tst.C.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	svc, err := adminSrv.CreateService(ctx, &corev1.Service{
 		Metadata: &metav1.Metadata{
@@ -430,10 +432,11 @@ func TestAnonymousDynamicConfig(t *testing.T) {
 	})
 	fakeC := tst.C
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  tst.C.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	svc, err := adminSrv.CreateService(ctx, &corev1.Service{
 		Metadata: &metav1.Metadata{
@@ -756,10 +759,11 @@ func TestMiddlewareRequestContext(t *testing.T) {
 		tst.Destroy()
 	})
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  tst.C.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 	usrSrv := user.NewServer(tst.C.OcteliumC)
 
 	svc, err := adminSrv.CreateService(ctx, &corev1.Service{

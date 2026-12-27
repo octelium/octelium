@@ -417,10 +417,13 @@ func (s *server) generateClientCallbackURL(ctx context.Context,
 		return nil, errors.Errorf("The Session has a pending Authenticator action")
 	}
 
-	srv := admin.NewServer(&admin.Opts{
+	srv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  s.octeliumC,
 		IsEmbedded: true,
 	})
+	if err != nil {
+		return nil, err
+	}
 
 	cred, err := srv.CreateCredential(ctx, &corev1.Credential{
 		Metadata: &metav1.Metadata{

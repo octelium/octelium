@@ -68,10 +68,11 @@ func TestSetK8sUpstream(t *testing.T) {
 	})
 	fakeC := tst.C
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	os.Setenv("OCTELIUM_REGION_NAME", "default")
 	defer os.Unsetenv("OCTELIUM_REGION_NAME")
@@ -137,10 +138,11 @@ func TestSetK8sUpstreamEnvFromSecret(t *testing.T) {
 	})
 	fakeC := tst.C
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	os.Setenv("OCTELIUM_REGION_NAME", "default")
 	defer os.Unsetenv("OCTELIUM_REGION_NAME")
@@ -1959,7 +1961,8 @@ func TestK8sUpstreamCredentialPersistence(t *testing.T) {
 	}
 	t.Cleanup(func() { tst.Destroy() })
 	t.Setenv("OCTELIUM_REGION_NAME", "default")
-	adminSrv := admin.NewServer(&admin.Opts{OcteliumC: tst.C.OcteliumC, IsEmbedded: true})
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{OcteliumC: tst.C.OcteliumC, IsEmbedded: true})
+	assert.Nil(t, err)
 	c, _, _, k8sC := newTstUpstreamController(t)
 	c.octeliumC = tst.C.OcteliumC
 	password := "initial-password"

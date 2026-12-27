@@ -1759,7 +1759,7 @@ func TestRDPServices(t *testing.T) {
 }
 
 func TestValidateMCPVisibility(t *testing.T) {
-	s := &Server{}
+	s := newTstServer(nil)
 
 	assert.Nil(t, s.validateMCPVisibility(nil))
 	assert.Nil(t, s.validateMCPVisibility(&corev1.Service_Spec_Config_MCP_Visibility{
@@ -1787,7 +1787,7 @@ func TestValidateMCPVisibility(t *testing.T) {
 
 func TestValidateLLMModel(t *testing.T) {
 	ctx := context.Background()
-	s := &Server{}
+	s := newTstServer(nil)
 
 	assert.Nil(t, s.validateLLMModel(ctx, nil))
 	assert.Nil(t, s.validateLLMModel(ctx, &corev1.Service_Spec_Config_LLM_Model{}))
@@ -1838,7 +1838,7 @@ func TestValidateLLMModel(t *testing.T) {
 
 func TestValidateLLMReasoning(t *testing.T) {
 	ctx := context.Background()
-	s := &Server{}
+	s := newTstServer(nil)
 
 	assert.Nil(t, s.validateLLMReasoning(ctx, nil))
 
@@ -1936,7 +1936,7 @@ func newTokenRateLimit() *corev1.Service_Spec_Config_LLM_Plugin_TokenRateLimit {
 
 func TestValidateLLMTokenRateLimit(t *testing.T) {
 	ctx := context.Background()
-	s := &Server{}
+	s := newTstServer(nil)
 
 	assert.Nil(t, s.validateLLMTokenRateLimit(ctx, newTokenRateLimit()))
 
@@ -2038,7 +2038,7 @@ func newMCPGuardrailPattern(
 
 func TestValidateMCPGuardrail(t *testing.T) {
 	ctx := context.Background()
-	s := &Server{}
+	s := newTstServer(nil)
 
 	assert.Nil(t, s.validateMCPGuardrail(ctx,
 		&corev1.Service_Spec_Config_MCP_Plugin_Guardrail{
@@ -2106,7 +2106,7 @@ func TestValidateMCPGuardrail(t *testing.T) {
 
 func TestValidateMCPPlugins(t *testing.T) {
 	ctx := context.Background()
-	s := &Server{}
+	s := newTstServer(nil)
 
 	newPlugin := func(name string) *corev1.Service_Spec_Config_MCP_Plugin {
 		return &corev1.Service_Spec_Config_MCP_Plugin{
@@ -2157,7 +2157,7 @@ func TestValidateMCPPlugins(t *testing.T) {
 }
 
 func TestValidateLLMLimits(t *testing.T) {
-	s := &Server{}
+	s := newTstServer(nil)
 
 	assert.Nil(t, s.validateLLMLimits(nil))
 	assert.Nil(t, s.validateLLMLimits(&corev1.Service_Spec_Config_LLM_Limits{
@@ -2178,7 +2178,7 @@ func TestValidateLLMLimits(t *testing.T) {
 }
 
 func TestValidateLLMTranslation(t *testing.T) {
-	s := &Server{}
+	s := newTstServer(nil)
 
 	newLLM := func(protocol, upstreamProtocol corev1.Service_Spec_Config_LLM_Protocol,
 		defaultMaxOutputTokens uint64) *corev1.Service_Spec_Config_LLM {
@@ -2262,7 +2262,7 @@ func newLLMEmbeddingUpstream() *corev1.Service_Spec_Config_LLM_Embedding {
 
 func TestValidateLLMEmbedding(t *testing.T) {
 	ctx := context.Background()
-	s := &Server{}
+	s := newTstServer(nil)
 
 	assert.Nil(t, s.validateLLMEmbedding(ctx, nil))
 	assert.Nil(t, s.validateLLMEmbedding(ctx, newLLMEmbedding()))
@@ -2350,7 +2350,7 @@ func newLLMSemanticCache() *corev1.Service_Spec_Config_LLM_Plugin_SemanticCache 
 
 func TestValidateLLMSemanticCache(t *testing.T) {
 	ctx := context.Background()
-	s := &Server{}
+	s := newTstServer(nil)
 
 	assert.Nil(t, s.validateLLMSemanticCache(ctx,
 		&corev1.Service_Spec_Config_LLM_Plugin_SemanticCache{}))
@@ -2422,7 +2422,7 @@ func newLLMSemanticRouter() *corev1.Service_Spec_Config_LLM_Plugin_SemanticRoute
 
 func TestValidateLLMSemanticRouter(t *testing.T) {
 	ctx := context.Background()
-	s := &Server{}
+	s := newTstServer(nil)
 
 	assert.Nil(t, s.validateLLMSemanticRouter(ctx, newLLMSemanticRouter()))
 
@@ -2490,7 +2490,7 @@ func TestValidateLLMSemanticRouter(t *testing.T) {
 
 func TestValidateLLMSemanticPlugins(t *testing.T) {
 	ctx := context.Background()
-	s := &Server{}
+	s := newTstServer(nil)
 
 	newPlugin := func(name string, typ any) *corev1.Service_Spec_Config_LLM_Plugin {
 		ret := &corev1.Service_Spec_Config_LLM_Plugin{
@@ -2618,7 +2618,7 @@ func TestServiceContainerValidation(t *testing.T) {
 }
 
 func TestServiceHTTPHeaders(t *testing.T) {
-	s := &Server{}
+	s := newTstServer(nil)
 	for _, tc := range []struct {
 		value string
 		valid bool
@@ -2686,7 +2686,7 @@ func TestServiceHTTPAuth(t *testing.T) {
 }
 
 func TestServiceSharedPlugins(t *testing.T) {
-	s := &Server{}
+	s := newTstServer(nil)
 	for _, mode := range []corev1.Service_Spec_Mode{corev1.Service_Spec_HTTP, corev1.Service_Spec_MCP, corev1.Service_Spec_LLM} {
 		for _, tc := range []struct {
 			name  string
@@ -2741,7 +2741,7 @@ func TestServiceSharedPlugins(t *testing.T) {
 }
 
 func TestServiceHTTPPluginLists(t *testing.T) {
-	s := &Server{}
+	s := newTstServer(nil)
 	for _, value := range []string{
 		`{"plugins":[{"name":"plugin","condition":{"matchAny":true}}]}`,
 		`{"plugins":[{"name":"invalid/name","condition":{"matchAny":true},"lua":{"inline":"return true"}}]}`,
@@ -2762,7 +2762,7 @@ func TestServiceHTTPPluginLists(t *testing.T) {
 }
 
 func TestServiceHTTPPaths(t *testing.T) {
-	s := &Server{}
+	s := newTstServer(nil)
 	assert.Nil(t, s.validateHTTPPath(nil))
 	for _, tc := range []struct {
 		path  string
@@ -2776,7 +2776,7 @@ func TestServiceHTTPPaths(t *testing.T) {
 }
 
 func TestServiceProtocolValidation(t *testing.T) {
-	s := &Server{}
+	s := newTstServer(nil)
 	for _, tc := range []struct {
 		path  string
 		valid bool
@@ -2801,7 +2801,7 @@ func TestServiceProtocolValidation(t *testing.T) {
 }
 
 func TestServiceCORSValidation(t *testing.T) {
-	s := &Server{}
+	s := newTstServer(nil)
 	assert.Nil(t, s.validateHTTPCors(nil))
 	for _, tc := range []struct {
 		origins []string
@@ -2819,7 +2819,7 @@ func TestServiceCORSValidation(t *testing.T) {
 }
 
 func TestServiceLLMPrompt(t *testing.T) {
-	s := &Server{}
+	s := newTstServer(nil)
 	for _, tc := range []struct {
 		name  string
 		value string
@@ -2858,7 +2858,7 @@ func TestServiceLLMPrompt(t *testing.T) {
 }
 
 func TestServiceLLMTools(t *testing.T) {
-	s := &Server{}
+	s := newTstServer(nil)
 	for _, tc := range []struct {
 		name  string
 		value string
@@ -2894,11 +2894,11 @@ func TestServiceLLMTools(t *testing.T) {
 	}
 	assert.NotNil(t, s.validatePluginTools(t.Context(), &corev1.Service_Spec_Config_LLM_Plugin_Tools{Filters: make([]*corev1.Service_Spec_Config_LLM_Plugin_Tools_Filter, maxToolFilters+1)}))
 	assert.NotNil(t, s.validatePluginTools(t.Context(), &corev1.Service_Spec_Config_LLM_Plugin_Tools{Tools: make([]*corev1.Service_Spec_Config_LLM_Plugin_Tools_Tool, maxToolFilters+1)}))
-	assert.NotNil(t, validateToolDefinition(t.Context(), &corev1.Service_Spec_Config_LLM_Plugin_Tools_Tool{Type: &corev1.Service_Spec_Config_LLM_Plugin_Tools_Tool_Value{Value: strings.Repeat("a", maxToolDefinitionLen+1)}}))
+	assert.NotNil(t, s.validateToolDefinition(t.Context(), &corev1.Service_Spec_Config_LLM_Plugin_Tools_Tool{Type: &corev1.Service_Spec_Config_LLM_Plugin_Tools_Tool_Value{Value: strings.Repeat("a", maxToolDefinitionLen+1)}}))
 }
 
 func TestServiceLLMGuardrails(t *testing.T) {
-	s := &Server{}
+	s := newTstServer(nil)
 	for _, tc := range []struct {
 		name  string
 		value string
@@ -2942,7 +2942,7 @@ func TestServiceLLMGuardrails(t *testing.T) {
 }
 
 func TestServiceMCPAndLLMConfigs(t *testing.T) {
-	s := &Server{}
+	s := newTstServer(nil)
 	for _, tc := range []struct {
 		name  string
 		mode  corev1.Service_Spec_Mode
@@ -3007,7 +3007,7 @@ func TestServiceConfigModes(t *testing.T) {
 }
 
 func TestServiceVisibilityLimits(t *testing.T) {
-	s := &Server{}
+	s := newTstServer(nil)
 	for _, kind := range []string{"http", "mcp", "llm"} {
 		for _, field := range []string{"includeRequestHeaders", "includeResponseHeaders", "excludeRequestHeaders", "excludeResponseHeaders"} {
 			if kind == "http" && strings.HasPrefix(field, "exclude") {
@@ -3060,7 +3060,7 @@ func TestServiceTLSValidation(t *testing.T) {
 }
 
 func TestServiceSpecBoundaries(t *testing.T) {
-	s := &Server{}
+	s := newTstServer(nil)
 	for _, tc := range []struct {
 		name   string
 		mutate func(*corev1.Service)
@@ -3228,7 +3228,7 @@ func TestServiceContainerLimits(t *testing.T) {
 }
 
 func TestServicePluginByteLimits(t *testing.T) {
-	s := &Server{}
+	s := newTstServer(nil)
 	for _, name := range []string{"direct", "jsonSchema", "rateLimit"} {
 		for _, size := range []int{35000, 35001} {
 			fields := ""
@@ -3247,7 +3247,7 @@ func TestServicePluginByteLimits(t *testing.T) {
 }
 
 func TestServiceHTTPConfigBoundaries(t *testing.T) {
-	s := &Server{}
+	s := newTstServer(nil)
 	for _, value := range []string{
 		`{"body":{"validation":{}}}`,
 		`{"body":{"validation":{"jsonSchema":{}}}}`,
@@ -3408,7 +3408,7 @@ current-context: context
 }
 
 func TestServiceLLMPluginDispatch(t *testing.T) {
-	s := &Server{}
+	s := newTstServer(nil)
 	for _, tc := range []struct {
 		value string
 		valid bool
@@ -3433,7 +3433,7 @@ func TestServiceLLMPluginDispatch(t *testing.T) {
 }
 
 func TestServiceEmptyDirValidation(t *testing.T) {
-	s := &Server{}
+	s := newTstServer(nil)
 	for _, tc := range []struct {
 		name  string
 		value string
@@ -3527,7 +3527,7 @@ func TestServiceEmptyDirLifecycle(t *testing.T) {
 }
 
 func TestServiceCriticalityValidation(t *testing.T) {
-	s := &Server{}
+	s := newTstServer(nil)
 	for _, criticality := range []corev1.Service_Spec_Criticality{
 		corev1.Service_Spec_CRITICALITY_UNSET,
 		corev1.Service_Spec_LOW,
@@ -3557,7 +3557,7 @@ func TestServiceCriticalityValidation(t *testing.T) {
 }
 
 func TestServiceModeValidation(t *testing.T) {
-	s := &Server{}
+	s := newTstServer(nil)
 	for _, mode := range []corev1.Service_Spec_Mode{
 		corev1.Service_Spec_TCP,
 		corev1.Service_Spec_UDP,
@@ -3736,7 +3736,7 @@ func TestServiceHTTPResponseHeaderValueSyntax(t *testing.T) {
 			valid bool
 		}{fmt.Sprintf("Control%02x", i), "before" + string(i) + "after", false})
 	}
-	s := &Server{}
+	s := newTstServer(nil)
 	for _, appendValue := range []bool{false, true} {
 		t.Run(fmt.Sprintf("Append%t", appendValue), func(t *testing.T) {
 			for _, tc := range cases {
@@ -3901,7 +3901,7 @@ func TestServiceDynamicConfigRuleTargets(t *testing.T) {
 				Status: &corev1.Service_Status{},
 			}
 			tc.mutate(svc)
-			s := &Server{}
+			s := newTstServer(nil)
 			err := s.validateService(t.Context(), svc)
 			if tc.valid {
 				assert.Nil(t, err)
@@ -4033,7 +4033,7 @@ func TestServiceContainerVolumeConstraints(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := tstServiceConfig(t, `{"upstream":{"container":{"image":"example/image","port":8080,"volumes":[{"name":"data","emptyDir":{}},{"name":"cache","persistentVolumeClaim":{"name":"claim"}}],"volumeMounts":[{"name":"data","mountPath":"/data"}]}}}`)
 			tc.mutate(cfg.Upstream.GetContainer())
-			s := &Server{}
+			s := newTstServer(nil)
 			err := s.ValidateServiceConfig(t.Context(), cfg, &corev1.Service{Spec: &corev1.Service_Spec{Mode: corev1.Service_Spec_HTTP}}, false)
 			assert.Equal(t, tc.valid, err == nil, "%+v", err)
 		})
@@ -4045,7 +4045,7 @@ func TestServiceContainerVolumeConstraints(t *testing.T) {
 				cfg.Upstream.GetContainer().VolumeMounts = append(cfg.Upstream.GetContainer().VolumeMounts,
 					&corev1.Service_Spec_Config_Upstream_Container_VolumeMount{Name: "data", MountPath: fmt.Sprintf("/data/%d", i)})
 			}
-			s := &Server{}
+			s := newTstServer(nil)
 			err := s.ValidateServiceConfig(t.Context(), cfg, &corev1.Service{Spec: &corev1.Service_Spec{Mode: corev1.Service_Spec_HTTP}}, false)
 			assert.Equal(t, count == 32, err == nil, "%+v", err)
 		})
@@ -4081,7 +4081,7 @@ func TestServiceContainerSubPaths(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := tstServiceConfig(t, `{"upstream":{"container":{"image":"example/image","port":8080,"volumes":[{"name":"data","emptyDir":{}}],"volumeMounts":[{"name":"data","mountPath":"/data"}]}}}`)
 			cfg.Upstream.GetContainer().VolumeMounts[0].SubPath = tc.value
-			s := &Server{}
+			s := newTstServer(nil)
 			err := s.ValidateServiceConfig(t.Context(), cfg, &corev1.Service{Spec: &corev1.Service_Spec{Mode: corev1.Service_Spec_HTTP}}, false)
 			assert.Equal(t, tc.valid, err == nil, "%+v", err)
 		})
@@ -4103,7 +4103,7 @@ func TestServiceContainerProbeValues(t *testing.T) {
 					t.Run(fmt.Sprintf("%s/%s/%s/%d", typ.name, probe, field, value), func(t *testing.T) {
 						cfg := tstServiceConfig(t, fmt.Sprintf(`{"upstream":{"container":{"image":"example/image","port":8080,%q:{%s,%q:%d}}}}`, probe, typ.value, field, value))
 						want := pbutils.MarshalMust(cfg)
-						s := &Server{}
+						s := newTstServer(nil)
 						err := s.ValidateServiceConfig(t.Context(), cfg, &corev1.Service{Spec: &corev1.Service_Spec{Mode: corev1.Service_Spec_HTTP}}, false)
 						valid := value >= 0 && !(probe == "livenessProbe" && field == "successThreshold" && value > 1)
 						assert.Equal(t, valid, err == nil, "%+v", err)
@@ -4128,7 +4128,7 @@ func TestServiceContainerVolumeInheritance(t *testing.T) {
 		},
 	}
 	cfg := svc.Spec.DynamicConfig.Configs[0]
-	s := &Server{}
+	s := newTstServer(nil)
 	assert.Nil(t, s.ValidateServiceConfig(t.Context(), cfg, svc, false))
 	cfg.Upstream.GetContainer().VolumeMounts[0].Name = "missing"
 	assert.Equal(t, codes.InvalidArgument, status.Code(s.ValidateServiceConfig(t.Context(), cfg, svc, false)))
@@ -4214,6 +4214,7 @@ func TestServiceContainerConstraintPersistence(t *testing.T) {
 }
 
 func TestServiceLLMToolDefinitionObjects(t *testing.T) {
+	s := newTstServer(nil)
 	for _, tc := range []struct {
 		name  string
 		value string
@@ -4242,7 +4243,7 @@ func TestServiceLLMToolDefinitionObjects(t *testing.T) {
 			{"Replacement", &corev1.Service_Spec_Config_LLM_Plugin_Tools_Filter_Replace{Type: &corev1.Service_Spec_Config_LLM_Plugin_Tools_Filter_Replace_Value{Value: tc.value}}},
 		} {
 			t.Run(tc.name+"/"+cfg.name, func(t *testing.T) {
-				err := validateToolDefinition(t.Context(), cfg.value)
+				err := s.validateToolDefinition(t.Context(), cfg.value)
 				if tc.valid {
 					assert.Nil(t, err)
 				} else {
@@ -4478,7 +4479,7 @@ func TestServiceHTTPIdentityAssertion(t *testing.T) {
 }
 
 func TestServiceFailoverValidation(t *testing.T) {
-	s := &Server{}
+	s := newTstServer(nil)
 
 	newSvc := func(mode corev1.Service_Spec_Mode, defaultCfg string, named ...string) *corev1.Service {
 		ret := &corev1.Service{Spec: &corev1.Service_Spec{Mode: mode}}
@@ -4636,7 +4637,7 @@ func TestGetBoundedDuration(t *testing.T) {
 }
 
 func TestServiceHealthCheckValidation(t *testing.T) {
-	s := &Server{}
+	s := newTstServer(nil)
 
 	newSvc := func(mode corev1.Service_Spec_Mode, defaultCfg string, named ...string) *corev1.Service {
 		ret := &corev1.Service{Spec: &corev1.Service_Spec{Mode: mode}}

@@ -225,8 +225,11 @@ func (g *Genesis) ensureService(ctx context.Context, desired *corev1.Service) er
 	if desired.Status == nil {
 		desired.Status = &corev1.Service_Status{}
 	}
-	srv := admin.NewServer(&admin.Opts{OcteliumC: g.octeliumC, IsEmbedded: true})
-	err := retry.OnError(retry.DefaultRetry, grpcerr.IsResourceChanged, func() error {
+	srv, err := admin.NewServer(ctx, &admin.Opts{OcteliumC: g.octeliumC, IsEmbedded: true})
+	if err != nil {
+		return err
+	}
+	err = retry.OnError(retry.DefaultRetry, grpcerr.IsResourceChanged, func() error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}

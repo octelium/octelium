@@ -76,10 +76,11 @@ func TestServer(t *testing.T) {
 		assert.Nil(t, err)
 	}
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 	usrSrv := user.NewServer(fakeC.OcteliumC)
 
 	upstreamPort := 3306
@@ -383,10 +384,11 @@ func TestHandshakeDeadline(t *testing.T) {
 		assert.Nil(t, err)
 	}
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 	usrSrv := user.NewServer(fakeC.OcteliumC)
 
 	port := tests.GetPort()
@@ -514,10 +516,11 @@ func newTestMySQLServer(t *testing.T, ctx context.Context, tst *tests.T,
 		assert.Nil(t, err)
 	}
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 	usrSrv := user.NewServer(fakeC.OcteliumC)
 
 	sec, err := adminSrv.CreateSecret(ctx, &corev1.Secret{

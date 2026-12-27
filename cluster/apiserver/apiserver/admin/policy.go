@@ -331,7 +331,7 @@ func (s *Server) validateConditionAtDepth(ctx context.Context, c *corev1.Conditi
 		if err := validatePolicyExpression(c.GetMatch(), "match"); err != nil {
 			return err
 		}
-		if err := checkCELExpression(ctx, c.GetMatch()); err != nil {
+		if err := s.checkCELExpression(ctx, c.GetMatch()); err != nil {
 			return err
 		}
 	case *corev1.Condition_MatchAny:
@@ -352,7 +352,7 @@ func (s *Server) validateConditionAtDepth(ctx context.Context, c *corev1.Conditi
 		if err := validatePolicyExpression(c.GetNot(), "not"); err != nil {
 			return err
 		}
-		if err := checkCELExpression(ctx, c.GetNot()); err != nil {
+		if err := s.checkCELExpression(ctx, c.GetNot()); err != nil {
 			return err
 		}
 	case *corev1.Condition_Opa:
@@ -363,7 +363,7 @@ func (s *Server) validateConditionAtDepth(ctx context.Context, c *corev1.Conditi
 		if len(inline) > maxOPAScriptLen {
 			return grpcutils.InvalidArg("OPA script is too large")
 		}
-		if err := checkOPACondition(ctx, inline); err != nil {
+		if err := s.checkOPACondition(ctx, inline); err != nil {
 			return err
 		}
 	default:

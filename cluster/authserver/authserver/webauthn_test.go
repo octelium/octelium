@@ -147,10 +147,13 @@ func newWebAuthnTestEnv(t *testing.T) (*server, *tests.T, *admin.Server) {
 		tst.Destroy()
 	})
 
-	return newWebAuthnServer(t, tst), tst, admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(t.Context(), &admin.Opts{
 		OcteliumC:  tst.C.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
+
+	return newWebAuthnServer(t, tst), tst, adminSrv
 }
 
 func setClusterAuthenticator(t *testing.T, tst *tests.T,
@@ -882,10 +885,11 @@ func newPasskeyEnv(t *testing.T,
 
 	srv := newWebAuthnServer(t, tst)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(t.Context(), &admin.Opts{
 		OcteliumC:  tst.C.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	usrT, err := tstuser.NewUserWeb(tst.C.OcteliumC, adminSrv, nil, nil)
 	assert.Nil(t, err, "%+v", err)
@@ -1726,7 +1730,8 @@ func TestPasskeyLoginCurrentAuthenticator(t *testing.T) {
 		for _, counter := range []uint32{0, 3} {
 			t.Run(fmt.Sprintf("%s/Counter%d", tt.name, counter), func(t *testing.T) {
 				srv, _, _, dev := newPasskeyEnv(t, nil)
-				adminSrv := admin.NewServer(&admin.Opts{OcteliumC: srv.octeliumC, IsEmbedded: true})
+				adminSrv, err := admin.NewServer(ctx, &admin.Opts{OcteliumC: srv.octeliumC, IsEmbedded: true})
+				assert.Nil(t, err)
 				items, err := srv.octeliumC.CoreC().ListAuthenticator(ctx, &rmetav1.ListOptions{})
 				assert.Nil(t, err)
 				authn := items.Items[0]
@@ -1781,7 +1786,8 @@ func TestPasskeyLoginCurrentAuthenticatorPolicy(t *testing.T) {
 					Effect: corev1.ClusterConfig_Spec_Authenticator_Rule_DENY,
 				},
 			})
-			adminSrv := admin.NewServer(&admin.Opts{OcteliumC: srv.octeliumC, IsEmbedded: true})
+			adminSrv, err := admin.NewServer(ctx, &admin.Opts{OcteliumC: srv.octeliumC, IsEmbedded: true})
+			assert.Nil(t, err)
 			items, err := srv.octeliumC.CoreC().ListAuthenticator(ctx, &rmetav1.ListOptions{})
 			assert.Nil(t, err)
 			authn := items.Items[0]

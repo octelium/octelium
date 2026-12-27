@@ -62,9 +62,12 @@ func Run(ctx context.Context) error {
 		return err
 	}
 
-	srv := admin.NewServer(&admin.Opts{
+	srv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC: octeliumC,
 	})
+	if err != nil {
+		return err
+	}
 	usrSrv := user.NewServer(octeliumC)
 
 	if err := runWatchers(ctx, octeliumC, usrSrv.ConnServer()); err != nil {

@@ -66,10 +66,11 @@ func TestHandleOAuth2(t *testing.T) {
 	srv, err := initServer(ctx, fakeC.OcteliumC, clusterCfg)
 	assert.Nil(t, err)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	usrT, err := tstuser.NewUserWithType(srv.octeliumC,
 		adminSrv, nil, nil, corev1.User_Spec_WORKLOAD, corev1.Session_Status_CLIENTLESS)
@@ -314,10 +315,11 @@ func TestHandleOAuth2Assertion(t *testing.T) {
 	srv, err := initServer(ctx, fakeC.OcteliumC, clusterCfg)
 	assert.Nil(t, err)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	type tknClaims struct {
 		jwt.RegisteredClaims
@@ -683,10 +685,11 @@ func TestHandleOAuth2TokenRejections(t *testing.T) {
 	srv, err := initServer(ctx, fakeC.OcteliumC, clusterCfg)
 	assert.Nil(t, err)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	newWorkloadUser := func() *tstuser.User {
 		usrT, err := tstuser.NewUserWithType(srv.octeliumC, adminSrv, nil, nil,
@@ -845,10 +848,11 @@ func TestHandleOAuth2TokenSessionState(t *testing.T) {
 	srv, err := initServer(ctx, fakeC.OcteliumC, clusterCfg)
 	assert.Nil(t, err)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	getCredSession := func(cred *corev1.Credential) *corev1.Session {
 		sessList, err := srv.octeliumC.CoreC().ListSession(ctx, &rmetav1.ListOptions{
@@ -1039,10 +1043,11 @@ func TestOAuth2TokenResponseHeaders(t *testing.T) {
 	srv, err := initServer(ctx, fakeC.OcteliumC, clusterCfg)
 	assert.Nil(t, err)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	usrT, err := tstuser.NewUserWithType(srv.octeliumC, adminSrv, nil, nil,
 		corev1.User_Spec_WORKLOAD, corev1.Session_Status_CLIENTLESS)
@@ -1122,10 +1127,11 @@ func TestOAuth2CredentialSessionReuse(t *testing.T) {
 	srv, err := initServer(ctx, fakeC.OcteliumC, clusterCfg)
 	assert.Nil(t, err)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	usrT, err := tstuser.NewUserWithType(srv.octeliumC, adminSrv, nil, nil,
 		corev1.User_Spec_WORKLOAD, corev1.Session_Status_CLIENTLESS)

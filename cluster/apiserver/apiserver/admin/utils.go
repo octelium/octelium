@@ -24,7 +24,6 @@ import (
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/serr"
 	"github.com/octelium/octelium/cluster/common/apivalidation"
-	"github.com/octelium/octelium/cluster/common/celengine"
 	"github.com/octelium/octelium/cluster/common/grpcutils"
 	"github.com/octelium/octelium/pkg/grpcerr"
 )
@@ -33,7 +32,7 @@ const (
 	maxGenStrLen = 256
 )
 
-func checkCELExpression(ctx context.Context, arg string) error {
+func (s *Server) checkCELExpression(ctx context.Context, arg string) error {
 	if strings.TrimSpace(arg) == "" {
 		return grpcutils.InvalidArg("Empty CEL expression")
 	}
@@ -42,18 +41,14 @@ func checkCELExpression(ctx context.Context, arg string) error {
 		return grpcutils.InvalidArg("CEL expression is too long")
 	}
 
-	engine, err := celengine.New(ctx, &celengine.Opts{})
-	if err != nil {
-		return grpcutils.InternalWithErr(err)
-	}
-	if err := engine.AddPolicy(ctx, arg); err != nil {
+	if err := s.celEngine.AddPolicy(ctx, arg); err != nil {
 		return grpcutils.InvalidArgWithErr(err)
 	}
 
 	return nil
 }
 
-func checkCELExpressionString(ctx context.Context, arg string) error {
+func (s *Server) checkCELExpressionString(ctx context.Context, arg string) error {
 	if strings.TrimSpace(arg) == "" {
 		return grpcutils.InvalidArg("Empty CEL expression")
 	}
@@ -62,18 +57,14 @@ func checkCELExpressionString(ctx context.Context, arg string) error {
 		return grpcutils.InvalidArg("CEL expression is too long")
 	}
 
-	engine, err := celengine.New(ctx, &celengine.Opts{})
-	if err != nil {
-		return grpcutils.InternalWithErr(err)
-	}
-	if err := engine.AddPolicyString(ctx, arg); err != nil {
+	if err := s.celEngine.AddPolicyString(ctx, arg); err != nil {
 		return grpcutils.InvalidArgWithErr(err)
 	}
 
 	return nil
 }
 
-func checkCELExpressionMap(ctx context.Context, arg string) error {
+func (s *Server) checkCELExpressionMap(ctx context.Context, arg string) error {
 	if strings.TrimSpace(arg) == "" {
 		return grpcutils.InvalidArg("Empty CEL expression")
 	}
@@ -82,18 +73,14 @@ func checkCELExpressionMap(ctx context.Context, arg string) error {
 		return grpcutils.InvalidArg("CEL expression is too long")
 	}
 
-	engine, err := celengine.New(ctx, &celengine.Opts{})
-	if err != nil {
-		return grpcutils.InternalWithErr(err)
-	}
-	if err := engine.AddPolicyMapAny(ctx, arg); err != nil {
+	if err := s.celEngine.AddPolicyMapAny(ctx, arg); err != nil {
 		return grpcutils.InvalidArgWithErr(err)
 	}
 
 	return nil
 }
 
-func checkOPAString(ctx context.Context, arg string) error {
+func (s *Server) checkOPAString(ctx context.Context, arg string) error {
 	if strings.TrimSpace(arg) == "" {
 		return grpcutils.InvalidArg("Empty OPA script")
 	}
@@ -102,19 +89,14 @@ func checkOPAString(ctx context.Context, arg string) error {
 		return grpcutils.InvalidArg("OPA script is too large")
 	}
 
-	engine, err := celengine.New(ctx, &celengine.Opts{})
-	if err != nil {
-		return grpcutils.InternalWithErr(err)
-	}
-
-	if err := engine.AddPolicyStringOPA(ctx, arg); err != nil {
+	if err := s.celEngine.AddPolicyStringOPA(ctx, arg); err != nil {
 		return grpcutils.InvalidArgWithErr(err)
 	}
 
 	return nil
 }
 
-func checkOPAMapAny(ctx context.Context, arg string) error {
+func (s *Server) checkOPAMapAny(ctx context.Context, arg string) error {
 	if strings.TrimSpace(arg) == "" {
 		return grpcutils.InvalidArg("Empty OPA script")
 	}
@@ -123,19 +105,14 @@ func checkOPAMapAny(ctx context.Context, arg string) error {
 		return grpcutils.InvalidArg("OPA script is too large")
 	}
 
-	engine, err := celengine.New(ctx, &celengine.Opts{})
-	if err != nil {
-		return grpcutils.InternalWithErr(err)
-	}
-
-	if err := engine.AddPolicyMapAnyOPA(ctx, arg); err != nil {
+	if err := s.celEngine.AddPolicyMapAnyOPA(ctx, arg); err != nil {
 		return grpcutils.InvalidArgWithErr(err)
 	}
 
 	return nil
 }
 
-func checkOPACondition(ctx context.Context, arg string) error {
+func (s *Server) checkOPACondition(ctx context.Context, arg string) error {
 	if strings.TrimSpace(arg) == "" {
 		return grpcutils.InvalidArg("Empty OPA script")
 	}
@@ -144,12 +121,7 @@ func checkOPACondition(ctx context.Context, arg string) error {
 		return grpcutils.InvalidArg("OPA script is too large")
 	}
 
-	engine, err := celengine.New(ctx, &celengine.Opts{})
-	if err != nil {
-		return grpcutils.InternalWithErr(err)
-	}
-
-	if err := engine.AddPolicyOPA(ctx, arg); err != nil {
+	if err := s.celEngine.AddPolicyOPA(ctx, arg); err != nil {
 		return grpcutils.InvalidArgWithErr(err)
 	}
 

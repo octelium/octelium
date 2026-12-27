@@ -53,10 +53,11 @@ func TestGetOrCreateWebDevSess(t *testing.T) {
 	srv, err := initServer(ctx, fakeC.OcteliumC, clusterCfg)
 	assert.Nil(t, err)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	generateRefreshToken := func(sess *corev1.Session) string {
 		tkn, err := srv.jwkCtl.CreateRefreshToken(sess)
@@ -226,7 +227,8 @@ func TestCreateOrUpdateSessWebIdentityTransitions(t *testing.T) {
 	require.Nil(t, err)
 	srv, err := initServer(ctx, tst.C.OcteliumC, cc)
 	require.Nil(t, err)
-	adminSrv := admin.NewServer(&admin.Opts{OcteliumC: tst.C.OcteliumC, IsEmbedded: true})
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{OcteliumC: tst.C.OcteliumC, IsEmbedded: true})
+	assert.Nil(t, err)
 
 	tests := []struct {
 		name                   string

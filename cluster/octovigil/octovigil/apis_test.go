@@ -391,7 +391,8 @@ func newAuthorizationService(t *testing.T) (*internalService, *authorizationCore
 	assert.Nil(t, err)
 	srv.s.commonMetrics, err = newCommonMetrics(t.Context())
 	assert.Nil(t, err)
-	srv.s.coreSrv = admin.NewServer(&admin.Opts{OcteliumC: srv.s.octeliumC, IsEmbedded: true})
+	srv.s.coreSrv, err = admin.NewServer(t.Context(), &admin.Opts{OcteliumC: srv.s.octeliumC, IsEmbedded: true})
+	assert.Nil(t, err)
 	srv.s.policyTriggerCtl = &policyTriggerCtl{ptMap: make(map[string]*corev1.PolicyTrigger)}
 	v4 := netip.MustParsePrefix("100.64.0.0/10")
 	v6 := netip.MustParsePrefix("fd00::/64")

@@ -52,10 +52,11 @@ func TestGetAuthenticationToken(t *testing.T) {
 	srv, err := initServer(ctx, fakeC.OcteliumC, clusterCfg)
 	assert.Nil(t, err)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	{
 		_, err := srv.getCredentialFromToken(ctx, "")
@@ -516,10 +517,11 @@ func TestGetSessionFromRefreshToken(t *testing.T) {
 	srv, err := initServer(ctx, fakeC.OcteliumC, clusterCfg)
 	assert.Nil(t, err)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	newUser := func() *tstuser.User {
 		usrT, err := tstuser.NewUserWithType(srv.octeliumC, adminSrv, nil, nil,
@@ -667,10 +669,11 @@ func TestGetCredentialFromTokenState(t *testing.T) {
 	srv, err := initServer(ctx, fakeC.OcteliumC, clusterCfg)
 	assert.Nil(t, err)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	newCredentialToken := func() (*corev1.Credential, string) {
 		usrT, err := tstuser.NewUser(srv.octeliumC, adminSrv, nil, nil)

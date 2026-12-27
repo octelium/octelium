@@ -56,10 +56,11 @@ func TestMiddleware(t *testing.T) {
 		tst.Destroy()
 	})
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  tst.C.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	next := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 	})

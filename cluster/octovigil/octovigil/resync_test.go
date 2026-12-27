@@ -50,10 +50,11 @@ func TestWatchResync(t *testing.T) {
 	})
 
 	octeliumC := tst.C.OcteliumC
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  octeliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 	usrSrv := user.NewServer(octeliumC)
 
 	srv, err := New(ctx, octeliumC)

@@ -60,10 +60,11 @@ func TestHandleBeginAuthenticator(t *testing.T) {
 	srv, err := initServer(ctx, fakeC.OcteliumC, clusterCfg)
 	assert.Nil(t, err, "%+v", err)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	{
 		_, err = srv.doRegisterAuthenticatorBegin(context.Background(), &authv1.RegisterAuthenticatorBeginRequest{})
@@ -203,10 +204,11 @@ func TestCheckAuthenticatorRateLimit(t *testing.T) {
 	srv, err := initServer(ctx, fakeC.OcteliumC, clusterCfg)
 	assert.Nil(t, err)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	{
 		usrT, err := tstuser.NewUserWithType(srv.octeliumC, adminSrv, nil, nil,
@@ -256,10 +258,11 @@ func TestAuthenticatorRegistration(t *testing.T) {
 	srv, err := initServer(ctx, fakeC.OcteliumC, clusterCfg)
 	assert.Nil(t, err, "%+v", err)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	{
 		usrT, err := tstuser.NewUserWithType(srv.octeliumC, adminSrv, nil, nil,
@@ -430,10 +433,11 @@ func TestAuthenticatorRegistrationAction(t *testing.T) {
 	srv, err := initServer(ctx, &passkeyTestClient{ClientInterface: baseC, coreC: coreC}, clusterCfg)
 	assert.Nil(t, err, "%+v", err)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  baseC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	beginRegistration := func(t *testing.T, usrT *tstuser.User) *authv1.RegisterAuthenticatorFinishRequest {
 		t.Helper()
@@ -629,10 +633,11 @@ func TestDoPostAuthenticatorAuthenticationRules(t *testing.T) {
 	cc, err := tst.C.OcteliumC.CoreV1Utils().GetClusterConfig(ctx)
 	assert.Nil(t, err)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	srv, err := initServer(ctx, fakeC.OcteliumC, cc)
 	assert.Nil(t, err, "%+v", err)

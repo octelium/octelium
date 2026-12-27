@@ -215,10 +215,11 @@ func TestSecretManager(t *testing.T) {
 		tst.Destroy()
 	})
 	fakeC := tst.C
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	svc, err := adminSrv.CreateService(ctx, tests.GenService(""))
 	assert.Nil(t, err)
@@ -416,10 +417,11 @@ func TestUntrackedSecretIsRefreshedAndEvicted(t *testing.T) {
 		tst.Destroy()
 	})
 	fakeC := tst.C
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	svc, err := adminSrv.CreateService(ctx, tests.GenService(""))
 	assert.Nil(t, err)
@@ -484,10 +486,11 @@ func TestUnreferencedSecretIsNotCached(t *testing.T) {
 		tst.Destroy()
 	})
 	fakeC := tst.C
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	svc, err := adminSrv.CreateService(ctx, tests.GenService(""))
 	assert.Nil(t, err)
@@ -530,10 +533,11 @@ func TestOAuth2TokenSourceIsRebuiltOnRotation(t *testing.T) {
 		tst.Destroy()
 	})
 	fakeC := tst.C
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	svc, err := adminSrv.CreateService(ctx, tests.GenService(""))
 	assert.Nil(t, err)
@@ -611,10 +615,11 @@ func TestApplyServiceSurvivesMissingSecret(t *testing.T) {
 		tst.Destroy()
 	})
 	fakeC := tst.C
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	newSecret := func() *corev1.Secret {
 		ret, err := fakeC.OcteliumC.CoreC().CreateSecret(ctx, &corev1.Secret{

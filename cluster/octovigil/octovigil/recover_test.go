@@ -468,10 +468,11 @@ func TestWatchPanic(t *testing.T) {
 
 	octeliumC := tst.C.OcteliumC
 	coreC := octeliumC.CoreC()
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  octeliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 	usrSrv := user.NewServer(octeliumC)
 
 	newConnectedUser := func() *tstuser.User {

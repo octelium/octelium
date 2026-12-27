@@ -56,10 +56,11 @@ func TestAuthenticatorCallbackState(t *testing.T) {
 	srv, err := initServer(ctx, fakeC.OcteliumC, cc)
 	assert.Nil(t, err)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	{
 
@@ -136,10 +137,11 @@ func TestAuthKeys(t *testing.T) {
 	srv, err := initServer(ctx, fakeC.OcteliumC, cc)
 	assert.Nil(t, err)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	{
 		assert.Equal(t, "authserver.ls.abc", getAuthKey("abc"))
@@ -449,10 +451,11 @@ func TestPendingClientAuth(t *testing.T) {
 	srv, err := initServer(ctx, fakeC.OcteliumC, cc)
 	assert.Nil(t, err)
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 
 	{
 		usrT, err := tstuser.NewUserWeb(srv.octeliumC, adminSrv, nil, nil)

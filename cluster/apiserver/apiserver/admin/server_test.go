@@ -36,9 +36,14 @@ import (
 
 func newFakeServer(fakeC *tests.FakeClient) *Server {
 
-	return &Server{
-		octeliumC: fakeC.OcteliumC,
+	ret, err := NewServer(context.Background(), &Opts{
+		OcteliumC: fakeC.OcteliumC,
+	})
+	if err != nil {
+		panic(err)
 	}
+
+	return ret
 }
 
 type tstCoreConn struct {
@@ -60,7 +65,12 @@ func (c *tstOcteliumC) CoreC() rcorev1.ResourceServiceClient {
 }
 
 func newTstServer(invoke func(string, any, any) error) *Server {
-	return NewServer(&Opts{OcteliumC: &tstOcteliumC{coreC: rcorev1.NewResourceServiceClient(&tstCoreConn{invoke: invoke})}})
+	ret, err := NewServer(context.Background(), &Opts{OcteliumC: &tstOcteliumC{coreC: rcorev1.NewResourceServiceClient(&tstCoreConn{invoke: invoke})}})
+	if err != nil {
+		panic(err)
+	}
+
+	return ret
 }
 
 func TestGetResourceErrors(t *testing.T) {

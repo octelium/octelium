@@ -50,10 +50,11 @@ func TestServer(t *testing.T) {
 	})
 	fakeC := tst.C
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  fakeC.OcteliumC,
 		IsEmbedded: true,
 	})
+	assert.Nil(t, err)
 	svc, err := adminSrv.CreateService(ctx, &corev1.Service{
 		Metadata: &metav1.Metadata{
 			Name: utilrand.GetRandomStringCanonical(8),
@@ -153,7 +154,8 @@ func TestResourceWatchersUpdateHTTPUpstreamAndCredentials(t *testing.T) {
 	}))
 	t.Cleanup(first.Close)
 	t.Cleanup(second.Close)
-	adminSrv := admin.NewServer(&admin.Opts{OcteliumC: tst.C.OcteliumC, IsEmbedded: true})
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{OcteliumC: tst.C.OcteliumC, IsEmbedded: true})
+	assert.Nil(t, err)
 	secret, err := adminSrv.CreateSecret(ctx, &corev1.Secret{
 		Metadata: &metav1.Metadata{Name: utilrand.GetRandomStringCanonical(8)},
 		Spec:     &corev1.Secret_Spec{},
@@ -233,7 +235,8 @@ func TestDisabledModes(t *testing.T) {
 	tst, err := tests.Initialize(nil)
 	require.Nil(t, err)
 	t.Cleanup(func() { tst.Destroy() })
-	adminSrv := admin.NewServer(&admin.Opts{OcteliumC: tst.C.OcteliumC, IsEmbedded: true})
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{OcteliumC: tst.C.OcteliumC, IsEmbedded: true})
+	assert.Nil(t, err)
 
 	for _, tc := range []struct {
 		mode   corev1.Service_Spec_Mode
@@ -330,7 +333,8 @@ func TestServerUpstreamHealthCheck(t *testing.T) {
 	}))
 	t.Cleanup(upstream.Close)
 
-	adminSrv := admin.NewServer(&admin.Opts{OcteliumC: tst.C.OcteliumC, IsEmbedded: true})
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{OcteliumC: tst.C.OcteliumC, IsEmbedded: true})
+	assert.Nil(t, err)
 	svc, err := adminSrv.CreateService(ctx, &corev1.Service{
 		Metadata: &metav1.Metadata{Name: utilrand.GetRandomStringCanonical(8)},
 		Spec: &corev1.Service_Spec{

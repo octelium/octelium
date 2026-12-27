@@ -80,9 +80,10 @@ func TestClusterConfig(t *testing.T) {
 		tst.Destroy()
 	})
 
-	srv := NewServer(&Opts{
+	srv, err := NewServer(ctx, &Opts{
 		OcteliumC: tst.C.OcteliumC,
 	})
+	assert.Nil(t, err)
 
 	cc, err := srv.GetClusterConfig(ctx, &corev1.GetClusterConfigRequest{})
 	assert.Nil(t, err)
@@ -237,9 +238,10 @@ func TestValidateClusterConfig(t *testing.T) {
 		tst.Destroy()
 	})
 
-	srv := NewServer(&Opts{
+	srv, err := NewServer(ctx, &Opts{
 		OcteliumC: tst.C.OcteliumC,
 	})
+	assert.Nil(t, err)
 
 	secret, err := srv.CreateSecret(ctx, &corev1.Secret{
 		Metadata: &metav1.Metadata{

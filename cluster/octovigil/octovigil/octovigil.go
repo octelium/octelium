@@ -127,16 +127,21 @@ func New(ctx context.Context, octeliumC octeliumc.ClientInterface) (*Server, err
 		return nil, err
 	}
 
+	coreSrv, err := admin.NewServer(ctx, &admin.Opts{
+		OcteliumC:  octeliumC,
+		IsEmbedded: true,
+	})
+	if err != nil {
+		return nil, err
+	}
+
 	ret := &Server{
 		octeliumC: octeliumC,
 		cache:     aCache,
 		policyTriggerCtl: &policyTriggerCtl{
 			ptMap: make(map[string]*corev1.PolicyTrigger),
 		},
-		coreSrv: admin.NewServer(&admin.Opts{
-			OcteliumC:  octeliumC,
-			IsEmbedded: true,
-		}),
+		coreSrv: coreSrv,
 	}
 
 	cc, err := octeliumC.CoreV1Utils().GetClusterConfig(ctx)

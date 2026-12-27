@@ -214,12 +214,15 @@ func newMCPEnv(t *testing.T, ctx context.Context) *tstMCPEnv {
 	_, err = fakeC.OcteliumC.CoreC().UpdateClusterConfig(ctx, cc)
 	assert.Nil(t, err)
 
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
+		OcteliumC:  fakeC.OcteliumC,
+		IsEmbedded: true,
+	})
+	assert.Nil(t, err)
+
 	return &tstMCPEnv{
-		fakeC: fakeC,
-		adminSrv: admin.NewServer(&admin.Opts{
-			OcteliumC:  fakeC.OcteliumC,
-			IsEmbedded: true,
-		}),
+		fakeC:    fakeC,
+		adminSrv: adminSrv,
 		usrSrv:   user.NewServer(fakeC.OcteliumC),
 		upstream: upstreamSrv,
 		domain:   cc.Status.Domain,

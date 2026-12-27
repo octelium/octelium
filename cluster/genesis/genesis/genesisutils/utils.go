@@ -37,10 +37,13 @@ type InstallCtx struct {
 
 func CreateOrUpdateService(ctx context.Context, octeliumC octeliumc.ClientInterface, svc *corev1.Service) error {
 
-	adminSrv := admin.NewServer(&admin.Opts{
+	adminSrv, err := admin.NewServer(ctx, &admin.Opts{
 		OcteliumC:  octeliumC,
 		IsEmbedded: true,
 	})
+	if err != nil {
+		return err
+	}
 
 	if svc.Spec == nil {
 		svc.Spec = &corev1.Service_Spec{}
