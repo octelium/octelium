@@ -55,6 +55,7 @@ const (
 	lastSeenRetryInterval  = 1 * time.Minute
 	lastSeenUpdateTimeout  = 30 * time.Second
 
+	connectMaxAttempts    = 5
 	disconnectMaxAttempts = 5
 )
 
@@ -589,13 +590,51 @@ func (s *Server) doInitConnect(ctx context.Context,
 	connState.GetState().WireguardPresharedKeyRoot = wgPSKRoot
 
 	needsRelease = false
-	_, err = s.octeliumC.CoreC().UpdateSession(ctx, sess)
-	if err != nil {
+	if err := s.setSessionConnection(ctx, sess); err != nil {
 		needsRelease = grpcerr.IsNotFound(err) || grpcerr.IsResourceChanged(err)
 		return nil, nil, serr.InternalWithErr(err)
 	}
 
 	return connState, sess.Status.Connection, nil
+}
+
+func (s *Server) setSessionConnection(ctx context.Context, sess *corev1.Session) error {
+	conn := sess.Status.Connection
+
+	for attempt := 1; ; attempt++ {
+		_, err := s.octeliumC.CoreC().UpdateSession(ctx, sess)
+		if err == nil || !grpcerr.IsResourceChanged(err) {
+			return err
+		}
+
+		cur, getErr := s.octeliumC.CoreC().GetSession(ctx, &rmetav1.GetOptions{Uid: sess.Metadata.Uid})
+		if getErr != nil {
+			return getErr
+		}
+
+		if isSameConnection(cur.Status.Connection, conn) {
+			return nil
+		}
+
+		if attempt >= connectMaxAttempts || !canRetryConnection(cur, sess) {
+			return err
+		}
+
+		zap.L().Debug("The Session has changed while connecting it. Retrying...",
+			zap.String("uid", sess.Metadata.Uid), zap.Int("attempt", attempt))
+
+		sess = cur
+		sess.Status.IsConnected = true
+		sess.Status.Connection = conn
+		sess.Status.TotalConnections = sess.Status.TotalConnections + 1
+	}
+}
+
+func canRetryConnection(cur, sess *corev1.Session) bool {
+	return cur.Status.TotalConnections+1 == sess.Status.TotalConnections &&
+		cur.Status.IsLocked == sess.Status.IsLocked &&
+		cur.Status.AuthenticatorAction == sess.Status.AuthenticatorAction &&
+		pbutils.IsEqual(cur.Spec, sess.Spec)
 }
 
 func (s *Server) getWireGuardPresharedKeyRoot(ctx context.Context,
