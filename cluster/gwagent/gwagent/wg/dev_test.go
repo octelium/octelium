@@ -133,7 +133,7 @@ func TestEnsureFirewall(t *testing.T) {
 			require.Nil(t, family.Append(tableFilter, fwChain, sentinel...))
 		}
 
-		require.Nil(t, ipt.Ensure(gw, cc))
+		require.Nil(t, ipt.Ensure(t.Context(), gw, cc))
 
 		assert.True(t, hasSentinel(ipt.iptv4))
 		assert.True(t, hasSentinel(ipt.iptv6))
@@ -184,7 +184,7 @@ func TestEnsureFirewall(t *testing.T) {
 
 				tc.set(t, broken)
 
-				require.Nil(t, ipt.Ensure(gw, cc))
+				require.Nil(t, ipt.Ensure(t.Context(), gw, cc))
 
 				assert.Equal(t, want, listTstFW(t, broken))
 				assert.True(t, hasSentinel(healthy), "the healthy family must not be rebuilt")
@@ -208,7 +208,7 @@ func TestEnsureFirewall(t *testing.T) {
 
 		wipeTstFW(t, ipt.iptv4)
 
-		require.Nil(t, ipt.Ensure(gw, cc))
+		require.Nil(t, ipt.Ensure(t.Context(), gw, cc))
 
 		for _, chain := range []string{fwChain, inputChain} {
 			exists, err := ipt.iptv4.ChainExists(tableFilter, chain)
@@ -337,7 +337,7 @@ func TestEnsureFirewallCheckError(t *testing.T) {
 	ipt, err := newIPTables()
 	require.Nil(t, err)
 
-	require.NotNil(t, ipt.Ensure(newTstFWGW("100.64.1.0/24", "fdee::100:0/112"), newTstFWCC()))
+	require.NotNil(t, ipt.Ensure(t.Context(), newTstFWGW("100.64.1.0/24", "fdee::100:0/112"), newTstFWCC()))
 
 	calls, err := os.ReadFile(callsPath)
 	require.Nil(t, err)

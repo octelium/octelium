@@ -21,6 +21,7 @@ import (
 	"crypto/elliptic"
 	"crypto/x509"
 	"fmt"
+	"slices"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -32,6 +33,7 @@ import (
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestSnapshotMetrics(t *testing.T) {
@@ -86,6 +88,42 @@ func TestSnapshotMetrics(t *testing.T) {
 	})
 }
 
+func TestCertificateMetricsUnpublished(t *testing.T) {
+	t.Setenv("OCTELIUM_REGION_NAME", "region")
+	r := metricstest.New(t)
+	b := &tstBackend{}
+	s := newTstServer(t, b)
+	getExpiration := func() time.Duration {
+		points := r.ListPoints(metrics.CertificateValidityRemaining.Definition)
+		require.Len(t, points, 1)
+		return time.Duration(points[0].Value * float64(time.Second)).Round(time.Hour)
+	}
+	newCertificate := func(curve elliptic.Curve, validity time.Duration) *corev1.Secret {
+		return newTstCertificate(t, "crt-ns-default", curve, func(crt *x509.Certificate) {
+			crt.NotAfter = time.Now().Add(validity)
+		})
+	}
+	published, unpublished := newCertificate(elliptic.P256(), 24*time.Hour), newCertificate(elliptic.P256(), 48*time.Hour)
+
+	b.setCerts(published)
+	require.Nil(t, s.doSnapshot(t.Context()))
+	assert.Equal(t, 24*time.Hour, getExpiration())
+
+	b.set(false, "invalid\xff")
+	b.setCerts(unpublished)
+	require.NotNil(t, s.doSnapshot(t.Context()))
+	assert.Equal(t, 24*time.Hour, getExpiration(), "the metrics must describe the certificates that Envoy uses")
+	require.Len(t, s.certs, 1)
+	assert.True(t, proto.Equal(published, s.certs["crt-ns-default"]))
+
+	b.set(false)
+	b.setCerts(newCertificate(elliptic.P224(), 72*time.Hour))
+	require.Nil(t, s.doSnapshot(t.Context()))
+	assert.True(t, proto.Equal(published, s.certs["crt-ns-default"]), "the fallback must be a certificate that was published")
+	assert.Equal(t, 24*time.Hour, getExpiration())
+	assert.Equal(t, 1.0, r.GetValue(metrics.CertificateUnusableCount.Definition))
+}
+
 func TestCertificateMetrics(t *testing.T) {
 	r := metricstest.New(t)
 	getUnusable := func() float64 {
@@ -113,13 +151,13 @@ func TestCertificateMetrics(t *testing.T) {
 		assert.Empty(t, r.ListPoints(metrics.CertificateUnusableCount.Definition))
 		assert.Empty(t, getRemaining())
 
-		s.getCerts(nil)
+		s.setCerts(s.getCerts(nil))
 		assert.Zero(t, getUnusable())
 		assert.Empty(t, getRemaining())
 
 		cluster := newCertificate("crt-ns-default", elliptic.P256(), 3*time.Hour)
 		namespace := newCertificate("crt-ns-production", elliptic.P256(), time.Hour)
-		s.getCerts([]*corev1.Secret{cluster, namespace})
+		s.setCerts(s.getCerts([]*corev1.Secret{cluster, namespace}))
 		assert.Zero(t, getUnusable())
 		assert.Equal(t, map[string]time.Duration{"ns-default": 3 * time.Hour, "ns-production": time.Hour}, getRemaining())
 
@@ -127,21 +165,21 @@ func TestCertificateMetrics(t *testing.T) {
 		assert.Equal(t, map[string]time.Duration{"ns-default": time.Hour, "ns-production": -time.Hour}, getRemaining())
 
 		invalid := newCertificate("crt-ns-production", elliptic.P224(), 24*time.Hour)
-		s.getCerts([]*corev1.Secret{cluster, invalid, newCertificate("crt-new", elliptic.P224(), time.Hour)})
+		s.setCerts(s.getCerts([]*corev1.Secret{cluster, invalid, newCertificate("crt-new", elliptic.P224(), time.Hour)}))
 		assert.Equal(t, float64(2), getUnusable())
 		assert.Equal(t, map[string]time.Duration{"ns-default": time.Hour, "ns-production": -time.Hour}, getRemaining())
 
 		renewed := newCertificate("crt-ns-production", elliptic.P256(), 24*time.Hour)
-		s.getCerts([]*corev1.Secret{cluster, renewed})
+		s.setCerts(s.getCerts([]*corev1.Secret{cluster, renewed}))
 		assert.Zero(t, getUnusable())
 		assert.Equal(t, map[string]time.Duration{"ns-default": time.Hour, "ns-production": 24 * time.Hour}, getRemaining())
 
-		s.getCerts([]*corev1.Secret{cluster})
+		s.setCerts(s.getCerts([]*corev1.Secret{cluster}))
 		assert.Equal(t, map[string]time.Duration{"ns-default": time.Hour}, getRemaining())
 
 		r = metricstest.New(t)
 		s = newTstServer(t, nil)
-		s.getCerts([]*corev1.Secret{invalid})
+		s.setCerts(s.getCerts([]*corev1.Secret{invalid}))
 		assert.Equal(t, float64(1), getUnusable())
 		assert.Empty(t, getRemaining())
 	})
@@ -156,7 +194,7 @@ func TestCertificateMetrics(t *testing.T) {
 		ucorev1.ToSecret(crt).SetCertificate(
 			ucorev1.ToSecret(crt).GetSpecValueStr()+ucorev1.ToSecret(issuer).GetSpecValueStr(),
 			ucorev1.ToSecret(crt).GetValueStr())
-		s.getCerts([]*corev1.Secret{crt})
+		s.setCerts(s.getCerts([]*corev1.Secret{crt}))
 		assert.Zero(t, getUnusable())
 		assert.InDelta(t, time.Hour, getRemaining()["ns-default"], float64(10*time.Second))
 	})
@@ -165,7 +203,7 @@ func TestCertificateMetrics(t *testing.T) {
 		r = metricstest.New(t)
 		s := newTstServer(t, nil)
 		s.hasFrontProxy = true
-		s.getCerts([]*corev1.Secret{newTstCertificate(t, "crt-ns-default", elliptic.P256(), nil)})
+		s.setCerts(s.getCerts([]*corev1.Secret{newTstCertificate(t, "crt-ns-default", elliptic.P256(), nil)}))
 		assert.Empty(t, r.ListPoints(metrics.CertificateUnusableCount.Definition))
 		assert.Empty(t, getRemaining())
 	})
@@ -179,12 +217,27 @@ func TestCertificateMetrics(t *testing.T) {
 				crt.NotAfter = time.Now().Add(1000*time.Hour - time.Duration(i)*time.Hour)
 			}))
 		}
-		assert.Len(t, s.getCerts(items), len(items))
+		s.setCerts(s.getCerts(items))
+		assert.Len(t, s.certs, len(items))
 		remaining := getRemaining()
 		assert.Len(t, remaining, maxCertExpirations)
 		assert.NotContains(t, remaining, "ns-9")
 		assert.Contains(t, remaining, "ns-10")
 		assert.Contains(t, remaining, fmt.Sprintf("ns-%d", len(items)-1))
+	})
+
+	t.Run("LimitSameExpiration", func(t *testing.T) {
+		var items []*corev1.Secret
+		expiresAt := time.Now().Add(time.Hour)
+		for i := range maxCertExpirations + 10 {
+			items = append(items, newTstCertificate(t, fmt.Sprintf("crt-ns-%03d", i), elliptic.P256(), func(crt *x509.Certificate) {
+				crt.NotAfter = expiresAt
+			}))
+		}
+		want := getCertExpirations(items)
+		assert.Equal(t, "ns-000", want[0].name)
+		slices.Reverse(items)
+		assert.Equal(t, want, getCertExpirations(items), "the order of the list must not change the reported names")
 	})
 
 	t.Run("Invalid", func(t *testing.T) {

@@ -27,21 +27,23 @@ func withServiceAttributes(keys ...attribute.Key) []attribute.Key {
 }
 
 var AccessDecisions = NewCounter(&Opts{
-	Name:        "octelium.access.decisions",
-	Unit:        "{decision}",
-	Description: "Number of access decisions for requests, connections and commands.",
-	Attributes:  withServiceAttributes(AttrDecision, AttrReason, AttrAccessStage),
+	Name: "octelium.access.decisions",
+	Unit: "{decision}",
+	Description: "Number of access decisions for requests, connections and commands. " +
+		"Access is denied when the decision fails.",
+	Attributes: withServiceAttributes(AttrServiceAnonymous, AttrDecision,
+		AttrDecisionSource, AttrReason, AttrAccessStage),
 })
 
 const (
-	DecisionAllowed         = "ALLOWED"
-	DecisionDenied          = "DENIED"
-	DecisionUnauthenticated = "UNAUTHENTICATED"
-	DecisionError           = "ERROR"
+	DecisionAllowed = "ALLOWED"
+	DecisionDenied  = "DENIED"
 )
 
+const DecisionSourceRiskResponse = "RISK_RESPONSE"
+
 const (
-	DecisionReasonPolicyMatchRiskResponse  = "POLICY_MATCH_RISK_RESPONSE"
+	DecisionReasonUnauthenticated          = "UNAUTHENTICATED"
 	DecisionReasonPostAuthorize            = "POST_AUTHORIZE"
 	DecisionReasonAuthorizationUnavailable = "AUTHORIZATION_UNAVAILABLE"
 	DecisionReasonAuthorizationError       = "AUTHORIZATION_ERROR"
@@ -96,39 +98,43 @@ const (
 	NetworkIODirectionTransmit = "transmit"
 )
 
-var AccessConnectionRejections = NewCounter(&Opts{
-	Name: "octelium.access.connection.rejections",
-	Unit: "{connection}",
+var AccessRejections = NewCounter(&Opts{
+	Name: "octelium.access.rejections",
+	Unit: "{rejection}",
 	Description: "Number of client connections and requests rejected because of " +
 		"a failed handshake or the memory limits.",
 	Attributes: withServiceAttributes(AttrReason),
 })
 
 const (
-	ConnectionRejectionReasonHandshake  = "HANDSHAKE"
-	ConnectionRejectionReasonBodyBudget = "BODY_BUDGET"
+	AccessRejectionReasonHandshake  = "HANDSHAKE"
+	AccessRejectionReasonBodyBudget = "BODY_BUDGET"
 )
 
 var HTTPServerRequestDuration = NewHistogram(&Opts{
-	Name:        "http.server.request.duration",
-	Unit:        "s",
-	Description: "Duration of HTTP server requests. Long-lived streams are measured until they start.",
+	Name: "http.server.request.duration",
+	Unit: "s",
+	Description: "Duration of HTTP server requests. Long-lived streams are measured until they start. " +
+		"There is no status code when no response was sent.",
 	Attributes: withServiceAttributes(AttrHTTPRequestMethod,
 		AttrHTTPResponseStatusCode, AttrURLScheme, AttrErrorType),
 	Buckets: BucketsHTTP,
 })
 
-const HTTPErrorTypeAborted = "aborted"
+const (
+	HTTPErrorTypeAborted  = "aborted"
+	HTTPErrorTypeCanceled = "canceled"
+)
 
-var UpstreamRequests = NewCounter(&Opts{
-	Name:        "octelium.upstream.requests",
-	Unit:        "{request}",
+var UpstreamOperations = NewCounter(&Opts{
+	Name:        "octelium.upstream.operations",
+	Unit:        "{operation}",
 	Description: "Number of requests and connections to the upstreams by their final result.",
 	Attributes:  withServiceAttributes(AttrOutcome, AttrReason),
 })
 
-var UpstreamDuration = NewHistogram(&Opts{
-	Name: "octelium.upstream.duration",
+var UpstreamOperationDuration = NewHistogram(&Opts{
+	Name: "octelium.upstream.operation.duration",
 	Unit: "s",
 	Description: "Time until the upstream sent its response headers or was ready to be used, " +
 		"including retries and failovers.",
@@ -192,7 +198,7 @@ var GRPCCalls = NewCounter(&Opts{
 	Name:        "octelium.grpc.calls",
 	Unit:        "{call}",
 	Description: "Number of gRPC calls to Services in the GRPC mode.",
-	Attributes:  withServiceAttributes(AttrRPCMethod, AttrRPCResponseStatusCode),
+	Attributes:  withServiceAttributes(AttrRPCMethod, AttrRPCStatusCode),
 })
 
 var KubernetesRequests = NewCounter(&Opts{
@@ -215,6 +221,7 @@ const (
 	MCPErrorProtocol = "PROTOCOL"
 	MCPErrorTool     = "TOOL"
 	MCPErrorHTTP     = "HTTP"
+	MCPErrorUnknown  = "UNKNOWN"
 )
 
 var LLMRequests = NewCounter(&Opts{

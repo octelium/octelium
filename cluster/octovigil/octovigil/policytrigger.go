@@ -64,7 +64,7 @@ func (s *Server) getRulesFromPolicyTrigger(ctx context.Context,
 	pt *corev1.PolicyTrigger, usedPolicies *[]string) ([]*policyRule, error) {
 
 	if isBodyOmitted(i) && isBodyPreCondition(pt.Status.PreCondition) {
-		addEvaluationFailure(ctx, metrics.EvaluationFailureReasonPolicyTrigger, errBodyOmitted)
+		addEvaluationFailure(ctx, metrics.EvaluationStagePolicyTrigger, errBodyOmitted)
 		return nil, errors.Wrap(errBodyOmitted, "Cannot evaluate the PolicyTrigger preCondition")
 	}
 
@@ -72,7 +72,7 @@ func (s *Server) getRulesFromPolicyTrigger(ctx context.Context,
 	if err != nil {
 		zap.L().Error("Could not getRulesFromPolicyTrigger. Ignoring it...",
 			zap.Any("trigger", pt), zap.Error(err))
-		addEvaluationFailure(ctx, metrics.EvaluationFailureReasonPolicyTrigger, err)
+		addEvaluationFailure(ctx, metrics.EvaluationStagePolicyTrigger, err)
 		return nil, nil
 	}
 	if !isMatched {

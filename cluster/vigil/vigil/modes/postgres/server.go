@@ -147,7 +147,7 @@ func New(ctx context.Context, opts *modes.Opts) (*Server, error) {
 		// svcCtl:       &controllers.ServiceController{},
 		// sessionCtl:   &controllers.SessionController{},
 		secretMan:    opts.SecretMan,
-		metricsStore: metricutils.NewServiceMetrics(opts.VCache.GetService()),
+		metricsStore: metricutils.NewServiceMetrics(opts.VCache.GetServiceReadOnly),
 		cancelKeys:   newCancelKeyStore(),
 	}
 
@@ -216,7 +216,7 @@ func (s *Server) handleConn(ctx context.Context, c net.Conn) {
 	startupMessage, pgBackend, isCancelRequest, err := s.getStartupMessage(ctx, svc, c)
 	if err != nil {
 		zap.L().Debug("Could not get startup msg", zap.Error(err))
-		s.metricsStore.AddConnectionRejection(metrics.ConnectionRejectionReasonHandshake)
+		s.metricsStore.AddRejection(metrics.AccessRejectionReasonHandshake)
 		c.Close()
 		return
 	}
@@ -225,7 +225,7 @@ func (s *Server) handleConn(ctx context.Context, c net.Conn) {
 		return
 	}
 	if startupMessage == nil || pgBackend == nil {
-		s.metricsStore.AddConnectionRejection(metrics.ConnectionRejectionReasonHandshake)
+		s.metricsStore.AddRejection(metrics.AccessRejectionReasonHandshake)
 		c.Close()
 		return
 	}

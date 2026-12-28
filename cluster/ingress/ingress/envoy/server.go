@@ -316,11 +316,13 @@ func (s *Server) runSnapshot(ctx context.Context) error {
 		return err
 	}
 
+	certs := s.getCerts(crtList.Items)
+
 	req := &resources.GetListenersReq{
 		Domain:        s.domain,
 		ClusterConfig: cc,
 		ServiceList:   svcList.Items,
-		CertList:      s.getCerts(crtList.Items),
+		CertList:      certs.items,
 		HasFrontProxy: s.hasFrontProxy,
 	}
 
@@ -344,10 +346,16 @@ func (s *Server) runSnapshot(ctx context.Context) error {
 		return err
 	}
 
-	return s.setSnapshot(ctx, map[resource.Type][]types.Resource{
+	if err := s.setSnapshot(ctx, map[resource.Type][]types.Resource{
 		resource.ClusterType:  rscClusters,
 		resource.ListenerType: rscListeners,
 		resource.RouteType:    rscRoutes,
 		resource.SecretType:   rscSecrets,
-	})
+	}); err != nil {
+		return err
+	}
+
+	s.setCerts(certs)
+
+	return nil
 }

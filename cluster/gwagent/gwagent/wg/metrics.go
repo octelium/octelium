@@ -23,6 +23,7 @@ import (
 
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/cluster/common/metrics"
+	"github.com/pkg/errors"
 	"github.com/vishvananda/netlink"
 	"go.opentelemetry.io/otel/attribute"
 	"go.uber.org/zap"
@@ -39,8 +40,14 @@ var (
 
 func (wg *Wg) observeMetrics() {
 	metrics.TunnelRunning.Observe(func(observe metrics.ObserveFn[int64]) {
+		l, err := netlink.LinkByName(devName)
+		if err != nil && !errors.As(err, &netlink.LinkNotFoundError{}) {
+			zap.L().Debug("Could not get the wg dev", zap.Error(err))
+			return
+		}
+
 		var ret int64
-		if l, err := netlink.LinkByName(devName); err == nil && l.Attrs().Flags&net.FlagUp != 0 {
+		if err == nil && l.Attrs().Flags&net.FlagUp != 0 {
 			ret = 1
 		}
 
@@ -76,9 +83,7 @@ func (wg *Wg) observeMetrics() {
 
 	metrics.TunnelPacketDrops.Observe(func(observe metrics.ObserveFn[int64]) {
 		observeDrops := func(val uint64, directionAttr attribute.KeyValue, reason string) {
-			if val > 0 {
-				observe(int64(val), tunnelTypeAttr, directionAttr, metrics.AttrReason.String(reason))
-			}
+			observe(int64(val), tunnelTypeAttr, directionAttr, metrics.AttrReason.String(reason))
 		}
 
 		if stats := getDevStatistics(); stats != nil {
@@ -88,7 +93,9 @@ func (wg *Wg) observeMetrics() {
 			observeDrops(stats.TxDropped, transmitAttr, metrics.TunnelPacketDropReasonQueueFull)
 		}
 
-		observeDrops(wg.fwDrops.total.Load(), receiveAttr, metrics.TunnelPacketDropReasonInvalidDestination)
+		if wg.fwDrops.isSet.Load() {
+			observeDrops(wg.fwDrops.total.Load(), receiveAttr, metrics.TunnelPacketDropReasonInvalidDestination)
+		}
 	})
 
 	metrics.TunnelKeyAge.Observe(func(observe metrics.ObserveFn[float64]) {

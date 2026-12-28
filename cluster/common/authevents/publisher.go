@@ -134,12 +134,12 @@ func (p *Publisher) emit(failure *Failure, isVerified bool) bool {
 
 func (p *Publisher) enqueue(failure *Failure, isVerified bool) string {
 	if time.Now().UnixNano() < p.pausedUntil.Load() {
-		return metrics.AuthnEventDropReasonNoSubscriber
+		return metrics.AuthenticationEventDropReasonNoSubscriber
 	}
 
 	key := getFailureKey(failure, isVerified)
 	if count, found := p.keys.Get(key); found && count >= keyLimit {
-		return metrics.AuthnEventDropReasonRateLimited
+		return metrics.AuthenticationEventDropReasonRateLimited
 	}
 
 	limiter := p.unverifiedLimiter
@@ -148,7 +148,7 @@ func (p *Publisher) enqueue(failure *Failure, isVerified bool) string {
 	}
 
 	if !limiter.Allow() {
-		return metrics.AuthnEventDropReasonRateLimited
+		return metrics.AuthenticationEventDropReasonRateLimited
 	}
 
 	p.keys.Upsert(key, func(count int, _ bool) int {
@@ -159,12 +159,12 @@ func (p *Publisher) enqueue(failure *Failure, isVerified bool) string {
 	case p.ch <- failure:
 		return ""
 	default:
-		return metrics.AuthnEventDropReasonQueueFull
+		return metrics.AuthenticationEventDropReasonQueueFull
 	}
 }
 
 func addEventDrops(reason string, count int) {
-	metrics.AuthnEventDrops.Add(context.Background(), int64(count), metrics.AttrReason.String(reason))
+	metrics.AuthenticationEventDrops.Add(context.Background(), int64(count), metrics.AttrReason.String(reason))
 }
 
 func getFailureKey(failure *Failure, isVerified bool) string {
@@ -240,7 +240,7 @@ func (p *Publisher) publish(ctx context.Context, failures []*Failure) {
 		msg, err := failure.ToMessage()
 		if err != nil {
 			zap.L().Debug("Could not convert the authentication failure to a message", zap.Error(err))
-			addEventDrops(metrics.AuthnEventDropReasonPublishFailed, 1)
+			addEventDrops(metrics.AuthenticationEventDropReasonInvalid, 1)
 			continue
 		}
 
@@ -268,16 +268,19 @@ func (p *Publisher) publish(ctx context.Context, failures []*Failure) {
 	if err != nil {
 		zap.L().Debug("Could not publish the authentication failures", zap.Error(err))
 		if grpcerr.IsUnimplemented(err) {
-			addEventDrops(metrics.AuthnEventDropReasonNoSubscriber, len(msgs))
+			addEventDrops(metrics.AuthenticationEventDropReasonNoSubscriber, len(msgs))
 			p.pause(pauseUnimplemented)
 			return
 		}
-		addEventDrops(metrics.AuthnEventDropReasonPublishFailed, len(msgs))
+		addEventDrops(metrics.AuthenticationEventDropReasonUnconfirmed, len(msgs))
 		return
 	}
 
+	if count := len(msgs) - len(res.Ids); count > 0 {
+		addEventDrops(metrics.AuthenticationEventDropReasonNoSubscriber, count)
+	}
+
 	if len(res.Ids) == 0 {
-		addEventDrops(metrics.AuthnEventDropReasonNoSubscriber, len(msgs))
 		p.pause(pauseNoSubscriber)
 	}
 }

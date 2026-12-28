@@ -73,7 +73,7 @@ func (s *Server) publishWatchEvent(ctx context.Context, api, version, kind strin
 			zap.L().Warn("Could not publish the Watch event. Closing all the stream subscribers to force resync",
 				zap.String("api", api), zap.String("version", version), zap.String("kind", kind), zap.Error(err))
 			s.eventHub.closeStream(getRscStreamKey(api, version, kind),
-				metrics.EventSubscriberClosureReasonPublishFailure)
+				metrics.ResourceEventSubscriberClosureReasonPublishFailure)
 		}
 		return err
 	}
@@ -87,7 +87,7 @@ func (s *Server) resyncAfterPanic(ctx context.Context, itm umetav1.ResourceObjec
 
 	if s.eventHub != nil {
 		s.eventHub.closeStream(getRscStreamKey(api, version, kind),
-			metrics.EventSubscriberClosureReasonOther)
+			metrics.ResourceEventSubscriberClosureReasonOther)
 	}
 
 	s.doInvalidateCache(ctx, itm, api, version, kind)

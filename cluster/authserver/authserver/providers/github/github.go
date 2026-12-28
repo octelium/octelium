@@ -28,6 +28,7 @@ import (
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/authserver/authserver/providers/utils"
 	"github.com/octelium/octelium/cluster/common/celengine"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	"github.com/pkg/errors"
@@ -110,7 +111,7 @@ func (c *Connector) HandleCallback(r *http.Request, _ *utils.GetLoginResponse) (
 		return nil, errors.Errorf("%s", q.Get("error_description"))
 	}
 
-	token, err := utils.DoRequest(ctx, c.c, func() (*oauth2.Token, error) {
+	token, err := utils.DoRequest(ctx, c.c, metrics.AuthenticationProviderOperationCodeExchange, func() (*oauth2.Token, error) {
 		return oauth2Config.Exchange(ctx, q.Get("code"))
 	})
 	if err != nil {
@@ -129,7 +130,7 @@ func (c *Connector) HandleCallback(r *http.Request, _ *utils.GetLoginResponse) (
 		return nil, errors.Errorf("Could not create GitHub client: %v", err)
 	}
 
-	user, err := utils.DoRequest(ctx, c.c, func() (*github.User, error) {
+	user, err := utils.DoRequest(ctx, c.c, metrics.AuthenticationProviderOperationUserInfo, func() (*github.User, error) {
 		user, _, err := githubClient.Users.Get(ctx, "")
 		return user, err
 	})

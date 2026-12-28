@@ -40,9 +40,10 @@ var StorageConnectionActive = NewObservableUpDownCounter[int64](&Opts{
 })
 
 var StorageConnectionLimit = NewObservableUpDownCounter[int64](&Opts{
-	Name:        "octelium.storage.connection.limit",
-	Unit:        "{connection}",
-	Description: "Number of Postgres connections that can be used at the same time.",
+	Name: "octelium.storage.connection.limit",
+	Unit: "{connection}",
+	Description: "Number of Postgres connections that can be used at the same time. " +
+		"Lists and writes can each use only half of them, updates of Secrets and new watches a quarter.",
 })
 
 var StorageConnectionWaitDuration = NewHistogram(&Opts{
@@ -59,21 +60,21 @@ var StorageConnectionTimeouts = NewCounter(&Opts{
 	Attributes:  []attribute.Key{AttrOperation},
 })
 
-var EventPublishFailures = NewCounter(&Opts{
-	Name:        "octelium.event.publish.failures",
+var ResourceEventPublishFailures = NewCounter(&Opts{
+	Name:        "octelium.resource.event.publish.failures",
 	Unit:        "{event}",
 	Description: "Number of stored resource changes that could not be published to the watchers.",
 	Attributes:  []attribute.Key{AttrResourceAPIVersion, AttrResourceKind},
 })
 
-var EventSubscriberActive = NewObservableUpDownCounter[int64](&Opts{
-	Name:        "octelium.event.subscriber.active",
+var ResourceEventSubscriberActive = NewObservableUpDownCounter[int64](&Opts{
+	Name:        "octelium.resource.event.subscriber.active",
 	Unit:        "{subscriber}",
 	Description: "Number of open resource watch streams.",
 })
 
-var EventSubscriberClosures = NewCounter(&Opts{
-	Name: "octelium.event.subscriber.closures",
+var ResourceEventSubscriberClosures = NewCounter(&Opts{
+	Name: "octelium.resource.event.subscriber.closures",
 	Unit: "{subscriber}",
 	Description: "Number of resource watch streams that were closed because changes were or could be missing, " +
 		"so that the watcher receives the whole state again.",
@@ -81,15 +82,16 @@ var EventSubscriberClosures = NewCounter(&Opts{
 })
 
 const (
-	EventSubscriberClosureReasonQueueFull      = "QUEUE_FULL"
-	EventSubscriberClosureReasonGap            = "GAP"
-	EventSubscriberClosureReasonPublishFailure = "PUBLISH_FAILURE"
-	EventSubscriberClosureReasonOther          = "OTHER"
+	ResourceEventSubscriberClosureReasonQueueFull      = "QUEUE_FULL"
+	ResourceEventSubscriberClosureReasonGap            = "GAP"
+	ResourceEventSubscriberClosureReasonPublishFailure = "PUBLISH_FAILURE"
+	ResourceEventSubscriberClosureReasonOther          = "OTHER"
 )
 
 var SecretManagerEnabled = NewObservableGauge[int64](&Opts{
 	Name: "octelium.secret_manager.enabled",
 	Unit: "1",
 	Description: "It is 1 when the configured secret manager is used and 0 when it is not used because " +
-		"the ClusterConfig could not be read. It is not reported when no secret manager is configured.",
+		"the ClusterConfig could not be read. It is not reported when no secret manager is configured. " +
+		"It does not show whether the secret manager can be reached.",
 })

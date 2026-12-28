@@ -23,7 +23,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -410,9 +409,9 @@ func (m *middleware) getAccessLog(
 			grpcC.Package = grpcI.Package
 			grpcC.Service = grpcI.Service
 			grpcC.ServiceFullName = grpcI.ServiceFullName
-			grpcC.Message = crwHeader.Get("Grpc-Message")
-			status, _ := strconv.ParseInt(crwHeader.Get("Grpc-Status"), 10, 32)
-			grpcC.Status = int32(status)
+			grpcC.Message = httputils.GetGRPCMessage(crwHeader)
+			grpcC.Status = int32(httputils.GetGRPCStatusCode(crwHeader,
+				crw.statusCode, req.Context().Err() != nil))
 		}
 	default:
 		logE.Entry.Info.Type = &corev1.AccessLog_Entry_Info_Http{
@@ -629,6 +628,14 @@ func (rw *responseWriter) resolveJSONArray(p []byte) {
 
 	rw.jsonResolved = true
 	rw.isJSONArray = trimmed[0] == '['
+}
+
+func (rw *responseWriter) isTruncated() bool {
+	if rw.isSSE {
+		return rw.sseTruncated
+	}
+
+	return atomic.LoadInt64(&rw.bytesWritten) > int64(rw.body.Len())
 }
 
 func newResponseWriter(w http.ResponseWriter, kind streamKind) *responseWriter {

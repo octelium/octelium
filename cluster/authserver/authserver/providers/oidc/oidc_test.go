@@ -566,7 +566,7 @@ func TestProviderRequestMetrics(t *testing.T) {
 	doTest := func(t *testing.T, path string, code string) (*metricstest.Reader, error) {
 		reader := metricstest.New(t)
 		r, login := newCallbackTestRequest(t, provider, oidcSrv, mockoidc.DefaultUser())
-		assert.Equal(t, 1, reader.GetCount(metrics.AuthnProviderRequestDuration.Definition,
+		assert.Equal(t, 1, reader.GetCount(metrics.AuthenticationProviderOperationDuration.Definition,
 			metrics.AttrOutcome.String(metrics.OutcomeSuccess)))
 
 		if code != "" {
@@ -598,24 +598,41 @@ func TestProviderRequestMetrics(t *testing.T) {
 	t.Run("success", func(t *testing.T) {
 		reader, err := doTest(t, "", "")
 		assert.Nil(t, err)
-		assert.Equal(t, 5, reader.GetCount(metrics.AuthnProviderRequestDuration.Definition,
-			metrics.AttrAuthnProviderType.String("OIDC"), metrics.AttrOutcome.String(metrics.OutcomeSuccess)))
-		assert.Equal(t, 5, reader.GetCount(metrics.AuthnProviderRequestDuration.Definition))
-		assert.Equal(t, float64(1), reader.GetValue(metrics.AuthnAttempts.Definition,
+		assert.Equal(t, 5, reader.GetCount(metrics.AuthenticationProviderOperationDuration.Definition,
+			metrics.AttrAuthenticationProviderType.String("OIDC"), metrics.AttrOutcome.String(metrics.OutcomeSuccess)))
+		assert.Equal(t, 5, reader.GetCount(metrics.AuthenticationProviderOperationDuration.Definition))
+		for operation, count := range map[string]int{
+			metrics.AuthenticationProviderOperationDiscovery:    2,
+			metrics.AuthenticationProviderOperationCodeExchange: 1,
+			metrics.AuthenticationProviderOperationVerification: 1,
+			metrics.AuthenticationProviderOperationUserInfo:     1,
+		} {
+			assert.Equal(t, count, reader.GetCount(metrics.AuthenticationProviderOperationDuration.Definition,
+				metrics.AttrOperation.String(operation)), operation)
+		}
+		assert.Equal(t, float64(1), reader.GetValue(metrics.AuthenticationAttempts.Definition,
 			metrics.AttrOutcome.String(metrics.OutcomeSuccess)))
 	})
 
-	for i, path := range []string{
-		"/.well-known/openid-configuration", "/token", "/.well-known/jwks.json", "/userinfo",
+	for i, tc := range []struct {
+		path      string
+		operation string
+	}{
+		{"/.well-known/openid-configuration", metrics.AuthenticationProviderOperationDiscovery},
+		{"/token", metrics.AuthenticationProviderOperationCodeExchange},
+		{"/.well-known/jwks.json", metrics.AuthenticationProviderOperationVerification},
+		{"/userinfo", metrics.AuthenticationProviderOperationUserInfo},
 	} {
-		t.Run(path, func(t *testing.T) {
-			reader, err := doTest(t, path, "")
+		t.Run(tc.path, func(t *testing.T) {
+			reader, err := doTest(t, tc.path, "")
 			assert.NotNil(t, err)
-			assert.Equal(t, 1, reader.GetCount(metrics.AuthnProviderRequestDuration.Definition,
+			assert.Equal(t, 1, reader.GetCount(metrics.AuthenticationProviderOperationDuration.Definition,
 				metrics.AttrOutcome.String(metrics.OutcomeFailure)))
-			assert.Equal(t, i+1, reader.GetCount(metrics.AuthnProviderRequestDuration.Definition,
+			assert.Equal(t, 1, reader.GetCount(metrics.AuthenticationProviderOperationDuration.Definition,
+				metrics.AttrOperation.String(tc.operation), metrics.AttrOutcome.String(metrics.OutcomeFailure)))
+			assert.Equal(t, i+1, reader.GetCount(metrics.AuthenticationProviderOperationDuration.Definition,
 				metrics.AttrOutcome.String(metrics.OutcomeSuccess)))
-			assert.Equal(t, float64(1), reader.GetValue(metrics.AuthnAttempts.Definition,
+			assert.Equal(t, float64(1), reader.GetValue(metrics.AuthenticationAttempts.Definition,
 				metrics.AttrOutcome.String(metrics.OutcomeFailure),
 				metrics.AttrReason.String(string(authevents.ReasonIdentityProviderError))))
 		})
@@ -624,11 +641,12 @@ func TestProviderRequestMetrics(t *testing.T) {
 	t.Run("invalid code", func(t *testing.T) {
 		reader, err := doTest(t, "", "invalid")
 		assert.NotNil(t, err)
-		assert.Equal(t, 1, reader.GetCount(metrics.AuthnProviderRequestDuration.Definition,
+		assert.Equal(t, 1, reader.GetCount(metrics.AuthenticationProviderOperationDuration.Definition,
+			metrics.AttrOperation.String(metrics.AuthenticationProviderOperationCodeExchange),
 			metrics.AttrOutcome.String(metrics.OutcomeRejected)))
-		assert.Equal(t, 0, reader.GetCount(metrics.AuthnProviderRequestDuration.Definition,
+		assert.Equal(t, 0, reader.GetCount(metrics.AuthenticationProviderOperationDuration.Definition,
 			metrics.AttrOutcome.String(metrics.OutcomeFailure)))
-		assert.Equal(t, float64(1), reader.GetValue(metrics.AuthnAttempts.Definition,
+		assert.Equal(t, float64(1), reader.GetValue(metrics.AuthenticationAttempts.Definition,
 			metrics.AttrOutcome.String(metrics.OutcomeRejected),
 			metrics.AttrReason.String(string(authevents.ReasonInvalidCredential))))
 	})

@@ -98,7 +98,7 @@ func getRPCAttributes(fullMethod string, statusCode codes.Code, isError bool) []
 	ret := []attribute.KeyValue{
 		AttrRPCSystemName.String("grpc"),
 		AttrRPCMethod.String(strings.TrimPrefix(fullMethod, "/")),
-		AttrRPCResponseStatusCode.String(val),
+		AttrRPCStatusCode.String(val),
 	}
 
 	if isError {

@@ -158,6 +158,8 @@ func (r *RequestContext) SetUpstreamConnection(conn net.Conn) {
 }
 
 type MCPResponseInfo struct {
+	HasResult       bool
+	IsTruncated     bool
 	IsProtocolError bool
 	IsToolError     bool
 	ErrorCode       int32

@@ -217,7 +217,7 @@ func TestEnsureFirewall(t *testing.T) {
 		return ret
 	}
 
-	assert.Nil(t, ipt.Ensure(rules))
+	assert.Nil(t, ipt.Ensure(t.Context(), rules))
 	for _, rule := range rules {
 		assert.Equal(t, 1, countRules(rule))
 	}
@@ -226,14 +226,14 @@ func TestEnsureFirewall(t *testing.T) {
 	assert.Nil(t, ipt.get(false).Delete(tableFilter, chainForward, rules[0].spec...))
 	assert.Equal(t, 0, countRules(rules[0]))
 
-	assert.Nil(t, ipt.Ensure(rules))
+	assert.Nil(t, ipt.Ensure(t.Context(), rules))
 	for _, rule := range rules {
 		assert.Equal(t, 1, countRules(rule))
 	}
 	assert.Equal(t, 1.0, countTstRestores(reader, metrics.OutcomeSuccess))
 
 	unsetFirewall(rules)
-	assert.Nil(t, ipt.Ensure(rules))
+	assert.Nil(t, ipt.Ensure(t.Context(), rules))
 	assert.Equal(t, 2.0, countTstRestores(reader, metrics.OutcomeSuccess))
 	assert.Zero(t, countTstRestores(reader, metrics.OutcomeFailure))
 }
@@ -242,6 +242,12 @@ func countTstRestores(reader *metricstest.Reader, outcome string) float64 {
 	return reader.GetValue(metrics.TunnelOperations.Definition, tunnelTypeAttr,
 		metrics.AttrOperation.String(metrics.TunnelOperationRestoreFirewall),
 		metrics.AttrOutcome.String(outcome))
+}
+
+func countTstFailedChecks(reader *metricstest.Reader) float64 {
+	return reader.GetValue(metrics.TunnelOperations.Definition, tunnelTypeAttr,
+		metrics.AttrOperation.String(metrics.TunnelOperationCheckFirewall),
+		metrics.AttrOutcome.String(metrics.OutcomeFailure))
 }
 
 func TestRunFirewallLoopRetriesIPTablesClient(t *testing.T) {
@@ -270,12 +276,13 @@ func TestRunFirewallLoopRetriesIPTablesClient(t *testing.T) {
 		return
 	default:
 	}
-	assert.Equal(t, 1.0, countTstRestores(reader, metrics.OutcomeFailure))
+	assert.Equal(t, 1.0, countTstFailedChecks(reader))
 
 	script := `#!/bin/sh
 echo "$@" >> "` + callsPath + `"
 case "$*" in
 *--version*) echo "iptables v1.8.13 (nf_tables)" ;;
+*" -C "*) exit 1 ;;
 *) exit 4 ;;
 esac
 `
@@ -286,8 +293,10 @@ esac
 
 	assert.Eventually(t, func() bool {
 		calls, err := os.ReadFile(callsPath)
-		return err == nil && strings.Contains(string(calls), " -C ")
+		return err == nil && strings.Contains(string(calls), " -C ") &&
+			countTstRestores(reader, metrics.OutcomeFailure) == 1
 	}, 2*firewallCheckPeriod, 100*time.Millisecond)
+	assert.Equal(t, 1.0, countTstFailedChecks(reader))
 
 	cancel()
 	<-doneCh

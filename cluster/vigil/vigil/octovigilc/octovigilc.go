@@ -23,6 +23,7 @@ import (
 
 	"github.com/octelium/octelium/apis/cluster/coctovigilv1"
 	"github.com/octelium/octelium/apis/main/corev1"
+	"github.com/octelium/octelium/cluster/common/grpcutils"
 	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/octovigilc"
@@ -194,6 +195,9 @@ func (c *Client) Authorize(ctx context.Context, req *coctovigilv1.AuthorizeReque
 	if c.isEmbedded {
 		di, err := c.embeddedSrv.GetDownstreamInfo(ctx, req.SessionUID)
 		if err != nil {
+			if errors.Is(err, acache.SessionNotFound) {
+				return nil, grpcutils.Unauthenticated("Session UID not Found")
+			}
 			return nil, err
 		}
 

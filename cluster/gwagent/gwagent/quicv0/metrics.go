@@ -88,16 +88,23 @@ func getSendDropReason(err error) dropReason {
 
 func (c *QUICController) observeMetrics() {
 	directions := []struct {
-		attr  attribute.KeyValue
-		stats *directionStats
+		attr        attribute.KeyValue
+		stats       *directionStats
+		dropReasons []dropReason
 	}{
 		{
 			attr:  metrics.AttrNetworkIODirection.String(metrics.NetworkIODirectionReceive),
 			stats: &c.stats.received,
+			dropReasons: []dropReason{
+				dropReasonInvalidSource, dropReasonInvalidDestination, dropReasonMalformed, dropReasonSend,
+			},
 		},
 		{
 			attr:  metrics.AttrNetworkIODirection.String(metrics.NetworkIODirectionTransmit),
 			stats: &c.stats.sent,
+			dropReasons: []dropReason{
+				dropReasonNoRoute, dropReasonQueueFull, dropReasonTooLarge, dropReasonSend,
+			},
 		},
 	}
 
@@ -132,10 +139,9 @@ func (c *QUICController) observeMetrics() {
 
 	metrics.TunnelPacketDrops.Observe(func(observe metrics.ObserveFn[int64]) {
 		for _, direction := range directions {
-			for reason, name := range dropReasons {
-				if val := direction.stats.drops[reason].Load(); val > 0 {
-					observe(val, tunnelTypeAttr, direction.attr, metrics.AttrReason.String(name))
-				}
+			for _, reason := range direction.dropReasons {
+				observe(direction.stats.drops[reason].Load(), tunnelTypeAttr, direction.attr,
+					metrics.AttrReason.String(dropReasons[reason]))
 			}
 		}
 	})
@@ -175,23 +181,26 @@ func recordSetup(ctx context.Context, err error) {
 
 func getSetupResult(ctx context.Context, err error) (string, string) {
 	var setupErr *setupError
+	var streamErr *quic.StreamError
 
 	switch {
 	case err == nil:
 		return metrics.OutcomeSuccess, ""
-	case ctx.Err() != nil, errors.Is(err, net.ErrClosed):
+	case ctx.Err() != nil:
+		return metrics.OutcomeCancelled, ""
+	case errors.As(err, &setupErr):
+		switch setupErr.reason {
+		case metrics.TunnelSetupReasonInternal, metrics.TunnelSetupReasonCertificateMissing:
+			return metrics.OutcomeFailure, setupErr.reason
+		default:
+			return metrics.OutcomeRejected, setupErr.reason
+		}
+	case errors.Is(err, net.ErrClosed), errors.As(err, &streamErr):
 		return metrics.OutcomeCancelled, ""
 	case errors.Is(err, context.DeadlineExceeded), errors.Is(err, os.ErrDeadlineExceeded):
 		return metrics.OutcomeRejected, metrics.TunnelSetupReasonTimeout
-	case !errors.As(err, &setupErr):
-		return metrics.OutcomeRejected, metrics.TunnelSetupReasonInvalidRequest
-	}
-
-	switch setupErr.reason {
-	case metrics.TunnelSetupReasonInternal, metrics.TunnelSetupReasonCertificateMissing:
-		return metrics.OutcomeFailure, setupErr.reason
 	default:
-		return metrics.OutcomeRejected, setupErr.reason
+		return metrics.OutcomeRejected, metrics.TunnelSetupReasonInvalidRequest
 	}
 }
 
@@ -222,8 +231,8 @@ func getInvalidSessionReason(sess *corev1.Session) string {
 	}
 }
 
-func recordRestoreFirewall(ctx context.Context, outcome string) {
+func recordFirewallOperation(ctx context.Context, operation, outcome string) {
 	metrics.TunnelOperations.Add(ctx, 1, tunnelTypeAttr,
-		metrics.AttrOperation.String(metrics.TunnelOperationRestoreFirewall),
+		metrics.AttrOperation.String(operation),
 		metrics.AttrOutcome.String(outcome))
 }

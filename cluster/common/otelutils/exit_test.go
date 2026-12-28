@@ -174,7 +174,7 @@ func TestRunOTELEnvironment(t *testing.T) {
 	components.RunComponent(func(ctx context.Context) error {
 		require.Nil(t, RunMetrics(ctx))
 		metrics.PanicRecoveries.Add(ctx, 1)
-		metrics.ConnectionSetupDuration.Record(ctx, 1)
+		metrics.ClientConnectionSetupDuration.Record(ctx, 1)
 		return nil
 	}, nil)
 
@@ -184,7 +184,7 @@ func TestRunOTELEnvironment(t *testing.T) {
 	assert.Equal(t, 1, c.metrics[metrics.PanicRecoveries.Name])
 	assert.Positive(t, c.sums[metricpb.AggregationTemporality_AGGREGATION_TEMPORALITY_CUMULATIVE])
 	assert.Zero(t, c.sums[metricpb.AggregationTemporality_AGGREGATION_TEMPORALITY_DELTA])
-	assert.Equal(t, metrics.ConnectionSetupDuration.Buckets, c.bounds[metrics.ConnectionSetupDuration.Name])
+	assert.Equal(t, metrics.ClientConnectionSetupDuration.Buckets, c.bounds[metrics.ClientConnectionSetupDuration.Name])
 }
 
 func TestRunMetricsFlushOnExit(t *testing.T) {

@@ -639,14 +639,14 @@ func TestProviderRequestMetrics(t *testing.T) {
 			publisher.Finish(ctx, attempt, err)
 
 			if tt.request == "" {
-				assert.Empty(t, reader.ListPoints(metrics.AuthnProviderRequestDuration.Definition))
+				assert.Empty(t, reader.ListPoints(metrics.AuthenticationProviderOperationDuration.Definition))
 			} else {
-				assert.Equal(t, 1, reader.GetCount(metrics.AuthnProviderRequestDuration.Definition))
-				assert.Equal(t, 1, reader.GetCount(metrics.AuthnProviderRequestDuration.Definition,
-					metrics.AttrAuthnProviderType.String("OIDC_IDENTITY_TOKEN"),
+				assert.Equal(t, 1, reader.GetCount(metrics.AuthenticationProviderOperationDuration.Definition))
+				assert.Equal(t, 1, reader.GetCount(metrics.AuthenticationProviderOperationDuration.Definition,
+					metrics.AttrAuthenticationProviderType.String("OIDC_IDENTITY_TOKEN"),
 					metrics.AttrOutcome.String(tt.request)))
 			}
-			assert.Equal(t, float64(1), reader.GetValue(metrics.AuthnAttempts.Definition,
+			assert.Equal(t, float64(1), reader.GetValue(metrics.AuthenticationAttempts.Definition,
 				metrics.AttrOutcome.String(tt.outcome), metrics.AttrReason.String(string(tt.reason))))
 		})
 	}

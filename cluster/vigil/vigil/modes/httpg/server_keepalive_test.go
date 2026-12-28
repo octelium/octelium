@@ -49,6 +49,12 @@ import (
 
 func newTestGRPCServer(t *testing.T, upstreamAddr string) string {
 	t.Helper()
+	_, addr := newTestAnonymousServer(t, corev1.Service_Spec_GRPC, upstreamAddr)
+	return addr
+}
+
+func newTestAnonymousServer(t *testing.T, mode corev1.Service_Spec_Mode, upstreamAddr string) (*Server, string) {
+	t.Helper()
 	ctx, cancel := context.WithCancel(t.Context())
 	t.Cleanup(cancel)
 	tst, err := tests.Initialize(nil)
@@ -59,7 +65,7 @@ func newTestGRPCServer(t *testing.T, upstreamAddr string) string {
 	svc, err := adminSrv.CreateService(ctx, &corev1.Service{
 		Metadata: &metav1.Metadata{Name: utilrand.GetRandomStringCanonical(8)},
 		Spec: &corev1.Service_Spec{
-			Mode: corev1.Service_Spec_GRPC, Port: uint32(tests.GetPort()), IsPublic: true, IsAnonymous: true,
+			Mode: mode, Port: uint32(tests.GetPort()), IsPublic: true, IsAnonymous: true,
 			Config: &corev1.Service_Spec_Config{
 				Upstream: &corev1.Service_Spec_Config_Upstream{
 					Type: &corev1.Service_Spec_Config_Upstream_Url{Url: fmt.Sprintf("http://%s", upstreamAddr)},
@@ -82,7 +88,7 @@ func newTestGRPCServer(t *testing.T, upstreamAddr string) string {
 	require.Nil(t, err)
 	require.Nil(t, srv.Run(ctx))
 	t.Cleanup(func() { srv.Close() })
-	return fmt.Sprintf("127.0.0.1:%d", ucorev1.ToService(svc).RealPort())
+	return srv, fmt.Sprintf("127.0.0.1:%d", ucorev1.ToService(svc).RealPort())
 }
 
 type tstHealthWatch struct {

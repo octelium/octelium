@@ -273,9 +273,10 @@ func TestRequestPanic(t *testing.T) {
 					}
 				}
 
-				assert.Equal(t, countErr, r.GetCount(metrics.AuthzDecisionDuration.Definition,
-					metrics.AttrDecision.String(metrics.DecisionError)))
-				assert.Equal(t, 1, r.GetCount(metrics.AuthzDecisionDuration.Definition,
+				assert.Equal(t, countErr, r.GetCount(metrics.AuthorizationDecisionDuration.Definition,
+					metrics.AttrDecision.String(metrics.DecisionDenied),
+					metrics.AttrOutcome.String(metrics.OutcomeFailure)))
+				assert.Equal(t, 1, r.GetCount(metrics.AuthorizationDecisionDuration.Definition,
 					metrics.AttrDecision.String(metrics.DecisionAllowed)))
 				assert.Equal(t, float64(countErr), r.GetValue(metrics.PanicRecoveries.Definition))
 

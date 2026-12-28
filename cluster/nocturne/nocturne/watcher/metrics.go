@@ -30,9 +30,13 @@ import (
 	"go.uber.org/zap"
 )
 
-const inventoryInterval = 5 * time.Minute
+const (
+	inventoryInterval = 5 * time.Minute
+	inventoryMaxAge   = 3 * inventoryInterval
+)
 
 type inventory struct {
+	setAt    time.Time
 	users    []*inventoryItem
 	sessions []*inventoryItem
 	devices  []*inventoryItem
@@ -114,6 +118,7 @@ func (w *Watcher) setInventory(ctx context.Context) error {
 			metrics.AttrDeviceState.String(state.String())))
 	}
 
+	ret.setAt = time.Now()
 	w.inventory.Store(ret)
 
 	return nil
@@ -150,7 +155,7 @@ func (w *Watcher) observeMetrics() {
 
 func (w *Watcher) observeInventory(metric *metrics.Observable[int64], getFn func(i *inventory) []*inventoryItem) {
 	metric.Observe(func(observe metrics.ObserveFn[int64]) {
-		if i := w.inventory.Load(); i != nil {
+		if i := w.inventory.Load(); i != nil && time.Since(i.setAt) < inventoryMaxAge {
 			for _, itm := range getFn(i) {
 				observe(itm.count, itm.attrs...)
 			}
@@ -172,7 +177,10 @@ func setKeyCreatedAt(createdAt *atomic.Pointer[time.Time], secrets []*corev1.Sec
 		}
 	}
 
-	if !ret.IsZero() {
-		createdAt.Store(&ret)
+	if ret.IsZero() {
+		createdAt.Store(nil)
+		return
 	}
+
+	createdAt.Store(&ret)
 }

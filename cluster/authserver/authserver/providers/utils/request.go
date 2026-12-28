@@ -31,10 +31,11 @@ import (
 
 const fetchKeysErrPrefix = "failed to verify signature: fetching keys"
 
-func DoRequest[T any](ctx context.Context, idp *corev1.IdentityProvider, fn func() (T, error)) (T, error) {
+func DoRequest[T any](ctx context.Context, idp *corev1.IdentityProvider,
+	operation string, fn func() (T, error)) (T, error) {
 	startedAt := time.Now()
 	ret, err := fn()
-	addRequestResult(ctx, idp, startedAt, getRequestOutcome(ctx, err))
+	addRequestResult(ctx, idp, startedAt, operation, getRequestOutcome(ctx, err))
 
 	return ret, err
 }
@@ -43,14 +44,17 @@ func VerifyIDToken(ctx context.Context, idp *corev1.IdentityProvider,
 	verifier *oidc.IDTokenVerifier, rawIDToken string) (*oidc.IDToken, error) {
 	startedAt := time.Now()
 	ret, err := verifier.Verify(ctx, rawIDToken)
-	addRequestResult(ctx, idp, startedAt, getVerifyOutcome(ctx, err))
+	addRequestResult(ctx, idp, startedAt,
+		metrics.AuthenticationProviderOperationVerification, getVerifyOutcome(ctx, err))
 
 	return ret, err
 }
 
-func addRequestResult(ctx context.Context, idp *corev1.IdentityProvider, startedAt time.Time, outcome string) {
-	metrics.AuthnProviderRequestDuration.RecordSince(ctx, startedAt,
-		metrics.AttrAuthnProviderType.String(idp.GetStatus().GetType().String()),
+func addRequestResult(ctx context.Context, idp *corev1.IdentityProvider,
+	startedAt time.Time, operation, outcome string) {
+	metrics.AuthenticationProviderOperationDuration.RecordSince(ctx, startedAt,
+		metrics.AttrAuthenticationProviderType.String(idp.GetStatus().GetType().String()),
+		metrics.AttrOperation.String(operation),
 		metrics.AttrOutcome.String(outcome))
 
 	switch outcome {

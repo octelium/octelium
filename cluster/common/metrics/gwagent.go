@@ -22,7 +22,7 @@ var TunnelRunning = NewObservableGauge[int64](&Opts{
 	Name: "octelium.tunnel.running",
 	Unit: "1",
 	Description: "Whether the Gateway can serve a tunnel type that is enabled in the Cluster. " +
-		"It is 0 when its device or its listener could not be started.",
+		"It is 0 when its device or its listener could not be started or has stopped.",
 	Attributes: []attribute.Key{AttrTunnelType},
 })
 
@@ -59,7 +59,8 @@ var TunnelPacketDrops = NewObservableCounter[int64](&Opts{
 	Name: "octelium.tunnel.packet.drops",
 	Unit: "{packet}",
 	Description: "Packets from and to the clients that the Gateway refused or could not deliver. " +
-		"The direction transmit is towards the client.",
+		"The direction transmit is towards the client. The reason is NO_ROUTE when no client has the address " +
+		"or when the client has not connected to this Gateway yet.",
 	Attributes: []attribute.Key{AttrTunnelType, AttrNetworkIODirection, AttrReason},
 })
 
@@ -100,7 +101,7 @@ var TunnelOperations = NewCounter(&Opts{
 	Name: "octelium.tunnel.operations",
 	Unit: "{operation}",
 	Description: "Number of changes to the clients, the key and the firewall rules of a tunnel device " +
-		"by the result.",
+		"by the result. A check of the firewall rules is only counted when it fails.",
 	Attributes: []attribute.Key{AttrTunnelType, AttrOperation, AttrOutcome},
 })
 
@@ -109,6 +110,7 @@ const (
 	TunnelOperationUpdate          = "UPDATE"
 	TunnelOperationRemove          = "REMOVE"
 	TunnelOperationRotateKey       = "ROTATE_KEY"
+	TunnelOperationCheckFirewall   = "CHECK_FIREWALL"
 	TunnelOperationRestoreFirewall = "RESTORE_FIREWALL"
 )
 

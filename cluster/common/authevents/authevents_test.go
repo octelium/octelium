@@ -46,6 +46,7 @@ type fakePubSub struct {
 	reqs  []*rpubsubv1.PublishRequest
 	err   error
 	noIDs bool
+	maxID int
 }
 
 func (c *fakePubSub) Publish(ctx context.Context,
@@ -60,7 +61,10 @@ func (c *fakePubSub) Publish(ctx context.Context,
 
 	ret := &rpubsubv1.PublishResponse{}
 	if !c.noIDs {
-		for range req.Messages {
+		for i := range req.Messages {
+			if c.maxID > 0 && i >= c.maxID {
+				break
+			}
 			ret.Ids = append(ret.Ids, []byte("1-0"))
 		}
 	}

@@ -859,8 +859,9 @@ func TestProviderRequestMetrics(t *testing.T) {
 	t.Cleanup(metadataSrv.Close)
 
 	getCount := func(outcome string) int {
-		return reader.GetCount(metrics.AuthnProviderRequestDuration.Definition,
-			metrics.AttrAuthnProviderType.String("SAML"), metrics.AttrOutcome.String(outcome))
+		return reader.GetCount(metrics.AuthenticationProviderOperationDuration.Definition,
+			metrics.AttrAuthenticationProviderType.String("SAML"),
+			metrics.AttrOperation.String(metrics.AuthenticationProviderOperationMetadata), metrics.AttrOutcome.String(outcome))
 	}
 
 	newConnector := func(idp *corev1.IdentityProvider) error {
@@ -874,7 +875,7 @@ func TestProviderRequestMetrics(t *testing.T) {
 	}
 
 	assert.Nil(t, newConnector(newSAMLIDP(metadata, "", "")))
-	assert.Empty(t, reader.ListPoints(metrics.AuthnProviderRequestDuration.Definition))
+	assert.Empty(t, reader.ListPoints(metrics.AuthenticationProviderOperationDuration.Definition))
 
 	idp := newSAMLIDP("", "", "")
 	idp.Spec.GetSaml().MetadataType = &corev1.IdentityProvider_Spec_SAML_MetadataURL{
@@ -888,5 +889,5 @@ func TestProviderRequestMetrics(t *testing.T) {
 	}
 	assert.NotNil(t, newConnector(idp))
 	assert.Equal(t, 1, getCount(metrics.OutcomeFailure))
-	assert.Equal(t, 2, reader.GetCount(metrics.AuthnProviderRequestDuration.Definition))
+	assert.Equal(t, 2, reader.GetCount(metrics.AuthenticationProviderOperationDuration.Definition))
 }

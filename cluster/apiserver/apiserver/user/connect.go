@@ -110,7 +110,7 @@ func (s *Server) Connect(stream userv1.MainService_ConnectServer) error {
 			zap.L().Warn("Could not disconnect the Connection",
 				zap.String("name", i.Session.Metadata.Name), zap.Error(err))
 			if !grpcerr.IsNotFound(err) {
-				metrics.ConnectionCleanupFailures.Add(ctx, 1)
+				metrics.ClientConnectionCleanupFailures.Add(ctx, 1)
 			}
 		}
 	}()

@@ -451,7 +451,9 @@ func (c *dctx) startDownstreamLoop(ctx context.Context) {
 				}
 				proceed, reason, err := c.authorizeCommand(ctx, message)
 				if err != nil {
-					c.addCommand(postgresCommandName(message), metrics.DecisionError)
+					if ctx.Err() == nil {
+						c.addCommand(postgresCommandName(message), metrics.DecisionDenied)
+					}
 					c.downstreamCh <- err
 					return
 				}

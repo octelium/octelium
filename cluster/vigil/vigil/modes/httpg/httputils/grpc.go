@@ -17,10 +17,13 @@
 package httputils
 
 import (
+	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 
 	"github.com/pkg/errors"
+	"google.golang.org/genproto/googleapis/rpc/code"
 )
 
 type GRPCInfo struct {
@@ -60,4 +63,43 @@ func GetGRPCInfo(path string) (*GRPCInfo, error) {
 	ret.Service = ret.FullServiceName[idx+1:]
 
 	return ret, nil
+}
+
+func getGRPCTrailer(hdr http.Header, name string) string {
+	if ret := hdr.Get(name); ret != "" {
+		return ret
+	}
+
+	return hdr.Get(http.TrailerPrefix + name)
+}
+
+func GetGRPCMessage(hdr http.Header) string {
+	return getGRPCTrailer(hdr, "Grpc-Message")
+}
+
+func GetGRPCStatusCode(hdr http.Header, httpStatusCode int, isCanceled bool) code.Code {
+	raw := strings.TrimSpace(getGRPCTrailer(hdr, "Grpc-Status"))
+	if ret, err := strconv.ParseInt(raw, 10, 32); err == nil {
+		return code.Code(ret)
+	}
+
+	if isCanceled {
+		return code.Code_CANCELLED
+	}
+
+	switch httpStatusCode {
+	case http.StatusBadRequest:
+		return code.Code_INTERNAL
+	case http.StatusUnauthorized:
+		return code.Code_UNAUTHENTICATED
+	case http.StatusForbidden:
+		return code.Code_PERMISSION_DENIED
+	case http.StatusNotFound:
+		return code.Code_UNIMPLEMENTED
+	case http.StatusTooManyRequests, http.StatusBadGateway,
+		http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+		return code.Code_UNAVAILABLE
+	default:
+		return code.Code_UNKNOWN
+	}
 }

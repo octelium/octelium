@@ -18,43 +18,47 @@ package metrics
 
 import "go.opentelemetry.io/otel/attribute"
 
-var AuthzDecisionDuration = NewHistogram(&Opts{
-	Name: "octelium.authz.decision.duration",
+var AuthorizationDecisionDuration = NewHistogram(&Opts{
+	Name: "octelium.authorization.decision.duration",
 	Unit: "s",
 	Description: "Time to authenticate a request, evaluate its policies and select its Service Config, " +
-		"by the resulting decision.",
-	Attributes: []attribute.Key{AttrDecision},
+		"by the resulting decision. Access is denied when the decision fails.",
+	Attributes: []attribute.Key{AttrDecision, AttrOutcome},
 })
 
-var AuthzAuthenticationFailures = NewCounter(&Opts{
-	Name:        "octelium.authz.authentication.failures",
+var AuthorizationSessionValidationFailures = NewCounter(&Opts{
+	Name:        "octelium.authorization.session_validation.failures",
 	Unit:        "{failure}",
 	Description: "Number of requests to Services that could not be matched to a valid Session.",
 	Attributes:  []attribute.Key{AttrReason},
 })
 
 const (
-	AuthenticationFailureReasonAccessTokenMissing  = "ACCESS_TOKEN_MISSING"
-	AuthenticationFailureReasonAccessTokenInvalid  = "ACCESS_TOKEN_INVALID"
-	AuthenticationFailureReasonAccessTokenExpired  = "ACCESS_TOKEN_EXPIRED"
-	AuthenticationFailureReasonAccessTokenReplaced = "ACCESS_TOKEN_REPLACED"
-	AuthenticationFailureReasonSessionNotFound     = "SESSION_NOT_FOUND"
-	AuthenticationFailureReasonSessionExpired      = "SESSION_EXPIRED"
+	SessionValidationFailureReasonAccessTokenMissing  = "ACCESS_TOKEN_MISSING"
+	SessionValidationFailureReasonAccessTokenInvalid  = "ACCESS_TOKEN_INVALID"
+	SessionValidationFailureReasonAccessTokenExpired  = "ACCESS_TOKEN_EXPIRED"
+	SessionValidationFailureReasonAccessTokenReplaced = "ACCESS_TOKEN_REPLACED"
+	SessionValidationFailureReasonSessionNotFound     = "SESSION_NOT_FOUND"
+	SessionValidationFailureReasonSessionExpired      = "SESSION_EXPIRED"
 )
 
-var AuthzEvaluationFailures = NewCounter(&Opts{
-	Name: "octelium.authz.evaluation.failures",
+var AuthorizationEvaluationFailures = NewCounter(&Opts{
+	Name: "octelium.authorization.evaluation.failures",
 	Unit: "{failure}",
 	Description: "Number of policy rules, enforcement rules, PolicyTriggers and dynamic Service Configs " +
 		"that could not be evaluated.",
-	Attributes: []attribute.Key{AttrReason},
+	Attributes: []attribute.Key{AttrEvaluationStage, AttrReason},
 })
 
 const (
-	EvaluationFailureReasonRule            = "RULE"
-	EvaluationFailureReasonEnforcementRule = "ENFORCEMENT_RULE"
-	EvaluationFailureReasonPolicyTrigger   = "POLICY_TRIGGER"
-	EvaluationFailureReasonDynamicConfig   = "DYNAMIC_CONFIG"
-	EvaluationFailureReasonBodyOmitted     = "BODY_OMITTED"
-	EvaluationFailureReasonTimeout         = "TIMEOUT"
+	EvaluationStageRule            = "RULE"
+	EvaluationStageEnforcementRule = "ENFORCEMENT_RULE"
+	EvaluationStagePolicyTrigger   = "POLICY_TRIGGER"
+	EvaluationStageDynamicConfig   = "DYNAMIC_CONFIG"
+)
+
+const (
+	EvaluationFailureReasonError       = "ERROR"
+	EvaluationFailureReasonBodyOmitted = "BODY_OMITTED"
+	EvaluationFailureReasonTimeout     = "TIMEOUT"
 )

@@ -605,7 +605,7 @@ func (s *Server) getDecisionRule(ctx context.Context, req *getDecisionRuleReq) (
 				zap.L().Warn("Could not evaluate the Policy rule",
 					zap.Any("policyMatch", s.getMatchedDecisionReason(req.rule).Details.GetPolicyMatch()),
 					zap.Error(err))
-				addEvaluationFailure(ctx, metrics.EvaluationFailureReasonRule, err)
+				addEvaluationFailure(ctx, metrics.EvaluationStageRule, err)
 				return nil, err
 			}
 		}
@@ -684,7 +684,7 @@ func (s *Server) shouldEnforcePolicy(ctx context.Context, req *shouldEnforcePoli
 		func(rule *corev1.Policy_Spec_EnforcementRule) bool {
 			return celengine.IsBodyCondition(rule.GetCondition())
 		}) {
-		addEvaluationFailure(ctx, metrics.EvaluationFailureReasonEnforcementRule, errBodyOmitted)
+		addEvaluationFailure(ctx, metrics.EvaluationStageEnforcementRule, errBodyOmitted)
 		return false, errors.Wrap(errBodyOmitted, "Cannot evaluate the Policy enforcement rules")
 	}
 
@@ -709,7 +709,7 @@ func (s *Server) shouldEnforcePolicy(ctx context.Context, req *shouldEnforcePoli
 		if err != nil {
 			zap.L().Error("Could not getDecisionEnforcementRule",
 				zap.Any("rule", rule), zap.Error(err))
-			addEvaluationFailure(ctx, metrics.EvaluationFailureReasonEnforcementRule, err)
+			addEvaluationFailure(ctx, metrics.EvaluationStageEnforcementRule, err)
 			continue
 		}
 		if res.decision == matchDecisionMATCH_YES {
@@ -726,7 +726,7 @@ func (s *Server) shouldEnforcePolicy(ctx context.Context, req *shouldEnforcePoli
 		if err != nil {
 			zap.L().Error("Could not getDecisionEnforcementRule",
 				zap.Any("rule", rule), zap.Error(err))
-			addEvaluationFailure(ctx, metrics.EvaluationFailureReasonEnforcementRule, err)
+			addEvaluationFailure(ctx, metrics.EvaluationStageEnforcementRule, err)
 			continue
 		}
 		if res.decision == matchDecisionMATCH_YES {

@@ -479,6 +479,8 @@ type MCPResponse struct {
 	TTLMs      uint64
 	CacheScope string
 
+	HasResult bool
+
 	IsError      bool
 	ErrorCode    int32
 	ErrorMessage string
@@ -529,6 +531,8 @@ func ParseMCPResponse(body []byte) *MCPResponse {
 	var hasNoID bool
 	ret.RequestID, _, hasNoID, _ = parseMCPRequestID(env.ID)
 	ret.IsNotification = hasNoID && ret.Method != ""
+
+	ret.HasResult = env.Error != nil || len(env.Result) > 0
 
 	if env.Error != nil {
 		ret.IsError = true

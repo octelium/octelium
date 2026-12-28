@@ -99,7 +99,7 @@ func New(ctx context.Context, opts *modes.Opts) (*Server, error) {
 		svcCtl:       &controllers.ServiceController{},
 		sessionCtl:   &controllers.SessionController{},
 		secretMan:    opts.SecretMan,
-		metricsStore: metricutils.NewServiceMetrics(opts.VCache.GetService()),
+		metricsStore: metricutils.NewServiceMetrics(opts.VCache.GetServiceReadOnly),
 	}
 
 	server.dctxMap.dctxMap = make(map[string]*dctx)
@@ -178,7 +178,7 @@ func (s *Server) handleConn(ctx context.Context, c net.Conn) {
 
 		if err := tlsConn.HandshakeContext(ctx); err != nil {
 			zap.L().Debug("Could not do the TLS handshake", zap.Error(err))
-			s.metricsStore.AddConnectionRejection(metrics.ConnectionRejectionReasonHandshake)
+			s.metricsStore.AddRejection(metrics.AccessRejectionReasonHandshake)
 			c.Close()
 			return
 		}

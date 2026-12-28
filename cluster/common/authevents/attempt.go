@@ -303,11 +303,11 @@ func (a *Attempt) addResult(ctx context.Context, err error) {
 	defer a.mu.Unlock()
 
 	attrs := []attribute.KeyValue{
-		metrics.AttrAuthnType.String(a.info.Type.String()),
+		metrics.AttrAuthenticationType.String(a.info.Type.String()),
 	}
 
 	if method := a.getMethod(); method != "" {
-		attrs = append(attrs, metrics.AttrAuthnMethod.String(method))
+		attrs = append(attrs, metrics.AttrAuthenticationMethod.String(method))
 	}
 
 	outcome, reason := a.getResult(ctx, err)
@@ -316,7 +316,7 @@ func (a *Attempt) addResult(ctx context.Context, err error) {
 		attrs = append(attrs, metrics.AttrReason.String(string(reason)))
 	}
 
-	metrics.AuthnAttempts.Add(ctx, 1, attrs...)
+	metrics.AuthenticationAttempts.Add(ctx, 1, attrs...)
 }
 
 func (a *Attempt) getMethod() string {

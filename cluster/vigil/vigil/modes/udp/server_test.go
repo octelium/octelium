@@ -410,7 +410,7 @@ func TestServer(t *testing.T) {
 	}
 
 	{
-		assert.Equal(t, 1.0, metricsReader.GetValue(metrics.AccessDecisions.Definition, metrics.AttrDecision.String(metrics.DecisionUnauthenticated)))
+		assert.Equal(t, 1.0, metricsReader.GetValue(metrics.AccessDecisions.Definition, metrics.AttrReason.String(metrics.DecisionReasonUnauthenticated)))
 	}
 
 	usr, err := tstuser.NewUser(fakeC.OcteliumC, adminSrv, usrSrv, nil)
@@ -461,7 +461,7 @@ func TestServer(t *testing.T) {
 
 	{
 		assert.Equal(t, 1.0, metricsReader.GetValue(metrics.AccessDecisions.Definition, metrics.AttrDecision.String(metrics.DecisionAllowed)))
-		assert.Equal(t, 1.0, metricsReader.GetValue(metrics.UpstreamRequests.Definition, metrics.AttrOutcome.String(metrics.OutcomeSuccess)))
+		assert.Equal(t, 1.0, metricsReader.GetValue(metrics.UpstreamOperations.Definition, metrics.AttrOutcome.String(metrics.OutcomeSuccess)))
 		assert.Equal(t, 0.0, metricsReader.GetValue(metrics.AccessSessionActive.Definition))
 		assert.Equal(t, 1, metricsReader.GetCount(metrics.AccessSessionDuration.Definition))
 		assert.Equal(t, 5*32.0, metricsReader.GetValue(metrics.AccessIO.Definition, metrics.AttrNetworkIODirection.String(metrics.NetworkIODirectionTransmit)))

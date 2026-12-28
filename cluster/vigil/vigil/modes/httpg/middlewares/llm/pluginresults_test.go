@@ -33,12 +33,14 @@ import (
 )
 
 func newPluginServiceMetrics() *metricutils.ServiceMetrics {
-	return metricutils.NewServiceMetrics(&corev1.Service{
-		Metadata: &metav1.Metadata{Name: "llm.default"},
-		Spec:     &corev1.Service_Spec{Mode: corev1.Service_Spec_LLM},
-		Status: &corev1.Service_Status{
-			NamespaceRef: &metav1.ObjectReference{Name: "default"},
-		},
+	return metricutils.NewServiceMetrics(func() *corev1.Service {
+		return &corev1.Service{
+			Metadata: &metav1.Metadata{Name: "llm.default"},
+			Spec:     &corev1.Service_Spec{Mode: corev1.Service_Spec_LLM},
+			Status: &corev1.Service_Status{
+				NamespaceRef: &metav1.ObjectReference{Name: "default"},
+			},
+		}
 	})
 }
 

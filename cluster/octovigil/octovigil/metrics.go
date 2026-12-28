@@ -22,50 +22,34 @@ import (
 
 	"github.com/octelium/octelium/apis/cluster/coctovigilv1"
 	"github.com/octelium/octelium/cluster/common/metrics"
-	"github.com/octelium/octelium/cluster/octovigil/octovigil/acache"
 	"github.com/pkg/errors"
 )
 
-func recordDecision(ctx context.Context, startedAt time.Time, decision string) {
-	if decision == "" ||
-		(decision == metrics.DecisionError && errors.Is(ctx.Err(), context.Canceled)) {
-		return
+func recordDecision(ctx context.Context, startedAt time.Time, isAuthorized, isDecided bool) {
+	decision := metrics.DecisionDenied
+	if isAuthorized {
+		decision = metrics.DecisionAllowed
 	}
 
-	metrics.AuthzDecisionDuration.RecordSince(ctx, startedAt, metrics.AttrDecision.String(decision))
-}
-
-func getAuthenticateAndAuthorizeDecision(req *coctovigilv1.AuthenticateAndAuthorizeRequest,
-	resp *coctovigilv1.AuthenticateAndAuthorizeResponse) string {
-	switch {
-	case resp == nil:
-		return metrics.DecisionError
-	case resp.IsAuthorized:
-		return metrics.DecisionAllowed
-	case !resp.IsAuthenticated && resp.RequestContext == nil:
-		return metrics.DecisionUnauthenticated
-	case req.AuthenticateOnly:
-		return ""
-	default:
-		return metrics.DecisionDenied
+	outcome := metrics.OutcomeSuccess
+	if !isDecided {
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return
+		}
+		outcome = metrics.OutcomeFailure
 	}
+
+	metrics.AuthorizationDecisionDuration.RecordSince(ctx, startedAt,
+		metrics.AttrDecision.String(decision), metrics.AttrOutcome.String(outcome))
 }
 
-func getAuthorizeDecision(resp *coctovigilv1.AuthorizeResponse, err error) string {
-	switch {
-	case errors.Is(err, acache.SessionNotFound):
-		return metrics.DecisionUnauthenticated
-	case resp == nil:
-		return metrics.DecisionError
-	case resp.IsAuthorized:
-		return metrics.DecisionAllowed
-	default:
-		return metrics.DecisionDenied
-	}
+func isAuthenticatedOnly(req *coctovigilv1.AuthenticateAndAuthorizeRequest,
+	resp *coctovigilv1.AuthenticateAndAuthorizeResponse) bool {
+	return req.GetAuthenticateOnly() && resp.GetRequestContext() != nil
 }
 
-func addAuthenticationFailure(ctx context.Context, reason string) {
-	metrics.AuthzAuthenticationFailures.Add(ctx, 1, metrics.AttrReason.String(reason))
+func addSessionValidationFailure(ctx context.Context, reason string) {
+	metrics.AuthorizationSessionValidationFailures.Add(ctx, 1, metrics.AttrReason.String(reason))
 }
 
 type evaluationTestKey struct{}
@@ -74,11 +58,12 @@ func withEvaluationTest(ctx context.Context) context.Context {
 	return context.WithValue(ctx, evaluationTestKey{}, true)
 }
 
-func addEvaluationFailure(ctx context.Context, reason string, err error) {
+func addEvaluationFailure(ctx context.Context, stage string, err error) {
 	if isTest, _ := ctx.Value(evaluationTestKey{}).(bool); isTest {
 		return
 	}
 
+	reason := metrics.EvaluationFailureReasonError
 	switch {
 	case errors.Is(ctx.Err(), context.Canceled):
 		return
@@ -88,5 +73,6 @@ func addEvaluationFailure(ctx context.Context, reason string, err error) {
 		reason = metrics.EvaluationFailureReasonBodyOmitted
 	}
 
-	metrics.AuthzEvaluationFailures.Add(ctx, 1, metrics.AttrReason.String(reason))
+	metrics.AuthorizationEvaluationFailures.Add(ctx, 1,
+		metrics.AttrEvaluationStage.String(stage), metrics.AttrReason.String(reason))
 }

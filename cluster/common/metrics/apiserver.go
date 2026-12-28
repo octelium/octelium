@@ -18,52 +18,54 @@ package metrics
 
 import "go.opentelemetry.io/otel/attribute"
 
-var ConnectionActive = NewObservableUpDownCounter[int64](&Opts{
-	Name:        "octelium.connection.active",
+var ClientConnectionActive = NewObservableUpDownCounter[int64](&Opts{
+	Name:        "octelium.client.connection.active",
 	Unit:        "{connection}",
 	Description: "Number of currently connected clients.",
 	Attributes:  []attribute.Key{AttrTunnelType, AttrUserType},
 })
 
-var ConnectionSetups = NewCounter(&Opts{
-	Name:        "octelium.connection.setups",
+var ClientConnectionSetups = NewCounter(&Opts{
+	Name:        "octelium.client.connection.setups",
 	Unit:        "{setup}",
 	Description: "Number of client connection setups by their result.",
 	Attributes:  []attribute.Key{AttrTunnelType, AttrOutcome, AttrReason},
 })
 
-var ConnectionSetupDuration = NewHistogram(&Opts{
-	Name:        "octelium.connection.setup.duration",
+var ClientConnectionSetupDuration = NewHistogram(&Opts{
+	Name:        "octelium.client.connection.setup.duration",
 	Unit:        "s",
 	Description: "Time from the connection request of a client until its initial state is sent.",
 	Attributes:  []attribute.Key{AttrOutcome},
 })
 
 const (
-	ConnectionSetupReasonInvalidRequest = "INVALID_REQUEST"
-	ConnectionSetupReasonReplaced       = "REPLACED"
-	ConnectionSetupReasonQueueTimeout   = "QUEUE_TIMEOUT"
-	ConnectionSetupReasonSend           = "SEND"
-	ConnectionSetupReasonInternal       = "INTERNAL"
+	ClientConnectionSetupReasonInvalidRequest = "INVALID_REQUEST"
+	ClientConnectionSetupReasonReplaced       = "REPLACED"
+	ClientConnectionSetupReasonQueueTimeout   = "QUEUE_TIMEOUT"
+	ClientConnectionSetupReasonSend           = "SEND"
+	ClientConnectionSetupReasonInternal       = "INTERNAL"
 )
 
-var ConnectionClosures = NewCounter(&Opts{
-	Name:        "octelium.connection.closures",
-	Unit:        "{connection}",
-	Description: "Number of client connections that ended by reason.",
-	Attributes:  []attribute.Key{AttrReason},
+var ClientConnectionClosures = NewCounter(&Opts{
+	Name: "octelium.client.connection.closures",
+	Unit: "{connection}",
+	Description: "Number of client connections that ended by reason. " +
+		"The reason is CLIENT when the client disconnected or its network connection was lost.",
+	Attributes: []attribute.Key{AttrReason},
 })
 
 const (
-	ConnectionClosureReasonClient       = "CLIENT"
-	ConnectionClosureReasonDisplaced    = "DISPLACED"
-	ConnectionClosureReasonDisconnected = "DISCONNECTED"
-	ConnectionClosureReasonUnresponsive = "UNRESPONSIVE"
-	ConnectionClosureReasonShutdown     = "SHUTDOWN"
+	ClientConnectionClosureReasonClient       = "CLIENT"
+	ClientConnectionClosureReasonDisplaced    = "DISPLACED"
+	ClientConnectionClosureReasonDisconnected = "DISCONNECTED"
+	ClientConnectionClosureReasonUnresponsive = "UNRESPONSIVE"
+	ClientConnectionClosureReasonSend         = "SEND"
+	ClientConnectionClosureReasonShutdown     = "SHUTDOWN"
 )
 
-var ConnectionCleanupFailures = NewCounter(&Opts{
-	Name:        "octelium.connection.cleanup.failures",
+var ClientConnectionCleanupFailures = NewCounter(&Opts{
+	Name:        "octelium.client.connection.cleanup.failures",
 	Unit:        "{failure}",
 	Description: "Number of ended client connections whose Session could not be set as disconnected.",
 })

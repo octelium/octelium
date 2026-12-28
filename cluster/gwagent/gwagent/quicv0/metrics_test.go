@@ -20,6 +20,7 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"net"
 	"net/netip"
 	"sync"
 	"testing"
@@ -32,6 +33,7 @@ import (
 	"github.com/octelium/octelium/cluster/common/metrics/metricstest"
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/octelium/octelium/pkg/common/pbutils"
+	"github.com/pkg/errors"
 	"github.com/quic-go/quic-go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -79,7 +81,8 @@ func TestPacketMetrics(t *testing.T) {
 	}
 	ctl.observeMetrics()
 
-	assert.Empty(t, reader.ListPoints(metrics.TunnelPacketDrops.Definition))
+	assert.Len(t, reader.ListPoints(metrics.TunnelPacketDrops.Definition), 8)
+	assert.Zero(t, reader.GetValue(metrics.TunnelPacketDrops.Definition))
 	for _, def := range []*metrics.Definition{metrics.TunnelIO.Definition, metrics.TunnelPackets.Definition} {
 		assert.Len(t, reader.ListPoints(def, tunnelTypeAttr), 2)
 		assert.Zero(t, reader.GetValue(def))
@@ -155,7 +158,7 @@ func TestPacketMetrics(t *testing.T) {
 	assert.Len(t, reader.ListPoints(metrics.TunnelPeerCount.Definition), 1)
 	assert.Equal(t, 500.0, reader.GetValue(metrics.TunnelIO.Definition, receiveAttr),
 		"the traffic of a client that left must be kept")
-	assert.Equal(t, 6, len(reader.ListPoints(metrics.TunnelPacketDrops.Definition)))
+	assert.Len(t, reader.ListPoints(metrics.TunnelPacketDrops.Definition), 8)
 }
 
 func TestPacketMetricsQueueFull(t *testing.T) {
@@ -173,7 +176,7 @@ func TestPacketMetricsQueueFull(t *testing.T) {
 	assert.Equal(t, 7.0, reader.GetValue(metrics.TunnelPacketDrops.Definition, tunnelTypeAttr,
 		metrics.AttrNetworkIODirection.String(metrics.NetworkIODirectionTransmit),
 		metrics.AttrReason.String(metrics.TunnelPacketDropReasonQueueFull)))
-	assert.Len(t, reader.ListPoints(metrics.TunnelPacketDrops.Definition), 1)
+	assert.Equal(t, 7.0, reader.GetValue(metrics.TunnelPacketDrops.Definition))
 	assert.Zero(t, reader.GetValue(metrics.TunnelPackets.Definition), "a queued packet is not sent yet")
 }
 
@@ -322,6 +325,15 @@ func TestSetupMetrics(t *testing.T) {
 		require.Nil(t, client.CloseWithError(0, ""))
 		wait(t, doneCh)
 		assertSetups(t, 2, metrics.OutcomeCancelled, "")
+
+		client, doneCh = connect(t)
+		stream, err = client.OpenStreamSync(ctx)
+		require.Nil(t, err)
+		_, err = stream.Write([]byte{0, 0})
+		require.Nil(t, err)
+		stream.CancelWrite(1)
+		wait(t, doneCh)
+		assertSetups(t, 3, metrics.OutcomeCancelled, "")
 	})
 
 	t.Run("certificateMissing", func(t *testing.T) {
@@ -340,10 +352,104 @@ func TestSetupMetrics(t *testing.T) {
 		cancel()
 		wait(t, doneCh)
 		wait(t, connectedCh)
-		assertSetups(t, 3, metrics.OutcomeCancelled, "")
+		assertSetups(t, 4, metrics.OutcomeCancelled, "")
 		assertSetups(t, 1, metrics.OutcomeSuccess, "")
 		assert.Empty(t, ctl.listDctxs())
 	})
+}
+
+func TestSetupResult(t *testing.T) {
+	canceledCtx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	for _, tc := range []struct {
+		name    string
+		ctx     context.Context
+		err     error
+		outcome string
+		reason  string
+	}{
+		{name: "success", outcome: metrics.OutcomeSuccess},
+		{
+			name: "lookupTimeout", err: newSetupError(metrics.TunnelSetupReasonInternal, context.DeadlineExceeded),
+			outcome: metrics.OutcomeFailure, reason: metrics.TunnelSetupReasonInternal,
+		},
+		{
+			name: "lookupClosed", err: newSetupError(metrics.TunnelSetupReasonInternal, net.ErrClosed),
+			outcome: metrics.OutcomeFailure, reason: metrics.TunnelSetupReasonInternal,
+		},
+		{
+			name: "rejected", err: newSetupError(metrics.TunnelSetupReasonSessionLocked, errors.New("locked")),
+			outcome: metrics.OutcomeRejected, reason: metrics.TunnelSetupReasonSessionLocked,
+		},
+		{name: "idle", err: &quic.IdleTimeoutError{}, outcome: metrics.OutcomeCancelled},
+		{name: "stream", err: &quic.StreamError{Remote: true}, outcome: metrics.OutcomeCancelled},
+		{
+			name: "timeout", err: context.DeadlineExceeded,
+			outcome: metrics.OutcomeRejected, reason: metrics.TunnelSetupReasonTimeout,
+		},
+		{
+			name: "invalid", err: errors.New("Invalid msg type"),
+			outcome: metrics.OutcomeRejected, reason: metrics.TunnelSetupReasonInvalidRequest,
+		},
+		{
+			name: "shutdown", ctx: canceledCtx, err: newSetupError(metrics.TunnelSetupReasonInternal, context.Canceled),
+			outcome: metrics.OutcomeCancelled,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := tc.ctx
+			if ctx == nil {
+				ctx = t.Context()
+			}
+			outcome, reason := getSetupResult(ctx, tc.err)
+			assert.Equal(t, tc.outcome, outcome)
+			assert.Equal(t, tc.reason, reason)
+		})
+	}
+}
+
+func TestListenerStopped(t *testing.T) {
+	for _, isShutdown := range []bool{false, true} {
+		t.Run(fmt.Sprint(isShutdown), func(t *testing.T) {
+			reader := metricstest.New(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			ctl := newTstMetricsController()
+			require.Nil(t, ctl.SetClusterCertificate(newTstQUICCertificate(t)))
+			var err error
+			ctl.lis, err = quic.ListenAddr("127.0.0.1:0", &tls.Config{
+				GetCertificate: ctl.crtMan.GetCertificate, NextProtos: []string{"h3"},
+			}, nil)
+			require.Nil(t, err)
+			ctl.isRunning.Store(true)
+			ctl.observeMetrics()
+
+			doneCh := make(chan struct{})
+			go func() {
+				defer close(doneCh)
+				ctl.startLoop(ctx)
+			}()
+			assert.Equal(t, 1.0, reader.GetValue(metrics.TunnelRunning.Definition, tunnelTypeAttr))
+
+			if isShutdown {
+				cancel()
+			}
+			require.Nil(t, ctl.lis.Close())
+			select {
+			case <-doneCh:
+			case <-time.After(5 * time.Second):
+				t.Fatal("The loop did not stop with its listener")
+			}
+
+			want := 0.0
+			if isShutdown {
+				want = 1
+			}
+			assert.Equal(t, want, reader.GetValue(metrics.TunnelRunning.Definition, tunnelTypeAttr))
+		})
+	}
 }
 
 func TestCloseConnectedClients(t *testing.T) {

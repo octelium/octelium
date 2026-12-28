@@ -34,6 +34,7 @@ import (
 	"github.com/octelium/octelium/cluster/octovigil/octovigil/acache"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/octelium/octelium/pkg/common/pbutils"
+	"github.com/octelium/octelium/pkg/grpcerr"
 )
 
 type internalService struct {
@@ -58,7 +59,9 @@ func (s *internalService) AuthenticateAndAuthorize(
 	resp *coctovigilv1.AuthenticateAndAuthorizeResponse, err error) {
 	startedAt := time.Now()
 	defer func() {
-		recordDecision(ctx, startedAt, getAuthenticateAndAuthorizeDecision(req, resp))
+		if !isAuthenticatedOnly(req, resp) {
+			recordDecision(ctx, startedAt, resp.GetIsAuthorized(), resp != nil)
+		}
 	}()
 
 	if req == nil {
@@ -238,7 +241,7 @@ func (s *internalService) Authorize(
 	resp *coctovigilv1.AuthorizeResponse, err error) {
 	startedAt := time.Now()
 	defer func() {
-		recordDecision(ctx, startedAt, getAuthorizeDecision(resp, err))
+		recordDecision(ctx, startedAt, resp.GetIsAuthorized(), resp != nil || grpcerr.IsUnauthenticated(err))
 	}()
 
 	if req == nil {
@@ -267,7 +270,8 @@ func (s *internalService) Authorize(
 	di, err := s.s.getDownstreamInfo(ctx, req.SessionUID)
 	if err != nil {
 		if errors.Is(err, acache.SessionNotFound) {
-			addAuthenticationFailure(ctx, metrics.AuthenticationFailureReasonSessionNotFound)
+			addSessionValidationFailure(ctx, metrics.SessionValidationFailureReasonSessionNotFound)
+			return nil, grpcutils.Unauthenticated("Session UID not Found")
 		}
 		return nil, err
 	}

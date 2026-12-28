@@ -43,7 +43,7 @@ func newRequestTestIDP() *corev1.IdentityProvider {
 }
 
 func getAttemptResult(reader *metricstest.Reader, outcome string, reason authevents.Reason) int {
-	return int(reader.GetValue(metrics.AuthnAttempts.Definition,
+	return int(reader.GetValue(metrics.AuthenticationAttempts.Definition,
 		metrics.AttrOutcome.String(outcome), metrics.AttrReason.String(string(reason))))
 }
 
@@ -110,18 +110,20 @@ func TestDoRequest(t *testing.T) {
 
 			ctx, attempt := authevents.NewAttempt(ctx, corev1.Session_Status_Authentication_Info_IDENTITY_PROVIDER, nil)
 
-			ret, err := DoRequest(ctx, newRequestTestIDP(), func() (int, error) {
+			ret, err := DoRequest(ctx, newRequestTestIDP(), metrics.AuthenticationProviderOperationDiscovery, func() (int, error) {
 				return 42, tc.err
 			})
 			assert.Equal(t, 42, ret)
 			assert.Equal(t, tc.err, err)
 
-			points := reader.ListPoints(metrics.AuthnProviderRequestDuration.Definition)
+			points := reader.ListPoints(metrics.AuthenticationProviderOperationDuration.Definition)
 			if assert.Len(t, points, 1) {
 				assert.Equal(t, uint64(1), points[0].Count)
 			}
-			assert.Equal(t, 1, reader.GetCount(metrics.AuthnProviderRequestDuration.Definition,
-				metrics.AttrAuthnProviderType.String("OIDC"), metrics.AttrOutcome.String(tc.outcome)))
+			assert.Equal(t, 1, reader.GetCount(metrics.AuthenticationProviderOperationDuration.Definition,
+				metrics.AttrAuthenticationProviderType.String("OIDC"),
+				metrics.AttrOperation.String(metrics.AuthenticationProviderOperationDiscovery),
+				metrics.AttrOutcome.String(tc.outcome)))
 
 			attempt.SetReason(authevents.ReasonInvalidCredential)
 
@@ -132,7 +134,7 @@ func TestDoRequest(t *testing.T) {
 			case metrics.OutcomeFailure:
 				assert.Equal(t, 1, getAttemptResult(reader, metrics.OutcomeFailure, tc.reason))
 			case metrics.OutcomeCancelled:
-				assert.Equal(t, float64(1), reader.GetValue(metrics.AuthnAttempts.Definition,
+				assert.Equal(t, float64(1), reader.GetValue(metrics.AuthenticationAttempts.Definition,
 					metrics.AttrOutcome.String(metrics.OutcomeCancelled)))
 			default:
 				assert.Equal(t, 1, getAttemptResult(reader, metrics.OutcomeRejected, tc.reason))
@@ -180,8 +182,9 @@ func TestVerifyIDTokenOutcome(t *testing.T) {
 
 			_, err := VerifyIDToken(ctx, newRequestTestIDP(), verifier, tc.tkn)
 			assert.NotNil(t, err)
-			assert.Equal(t, 1, reader.GetCount(metrics.AuthnProviderRequestDuration.Definition))
-			assert.Equal(t, 1, reader.GetCount(metrics.AuthnProviderRequestDuration.Definition,
+			assert.Equal(t, 1, reader.GetCount(metrics.AuthenticationProviderOperationDuration.Definition))
+			assert.Equal(t, 1, reader.GetCount(metrics.AuthenticationProviderOperationDuration.Definition,
+				metrics.AttrOperation.String(metrics.AuthenticationProviderOperationVerification),
 				metrics.AttrOutcome.String(tc.outcome)), "%+v", err)
 		})
 	}

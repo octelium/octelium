@@ -91,7 +91,7 @@ func New(ctx context.Context, opts *modes.Opts) (*Server, error) {
 		octeliumC:    opts.OcteliumC,
 		lbManager:    opts.LBManager,
 		secretMan:    opts.SecretMan,
-		metricsStore: metricutils.NewServiceMetrics(opts.VCache.GetService()),
+		metricsStore: metricutils.NewServiceMetrics(opts.VCache.GetServiceReadOnly),
 	}
 
 	server.dctxMap.dctxMap = make(map[string]*dctx)
@@ -160,14 +160,14 @@ func (s *Server) handleConn(ctx context.Context, c net.Conn) {
 	clientX224, err := ReadTPKT(c)
 	if err != nil {
 		zap.L().Debug("Could not read RDP X.224 connection request", zap.Error(err))
-		s.metricsStore.AddConnectionRejection(metrics.ConnectionRejectionReasonHandshake)
+		s.metricsStore.AddRejection(metrics.AccessRejectionReasonHandshake)
 		c.Close()
 		return
 	}
 
 	if err := ValidateConnectionRequest(clientX224); err != nil {
 		zap.L().Debug("Invalid RDP X.224 connection request", zap.Error(err))
-		s.metricsStore.AddConnectionRejection(metrics.ConnectionRejectionReasonHandshake)
+		s.metricsStore.AddRejection(metrics.AccessRejectionReasonHandshake)
 		c.Close()
 		return
 	}

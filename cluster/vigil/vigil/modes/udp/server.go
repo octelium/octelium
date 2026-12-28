@@ -97,7 +97,7 @@ func New(ctx context.Context, opts *modes.Opts) (*Server, error) {
 		svcCtl:       &controllers.ServiceController{},
 		sessionCtl:   &controllers.SessionController{},
 		secretMan:    opts.SecretMan,
-		metricsStore: metricutils.NewServiceMetrics(opts.VCache.GetService()),
+		metricsStore: metricutils.NewServiceMetrics(opts.VCache.GetServiceReadOnly),
 	}
 
 	ret.dctxMap.dctxMap = make(map[netip.AddrPort]*dctx)

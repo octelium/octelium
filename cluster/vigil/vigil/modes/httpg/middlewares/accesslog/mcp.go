@@ -39,6 +39,7 @@ type mcpObserver struct {
 	ttlMs      uint64
 	cacheScope string
 
+	hasResult       bool
 	isProtocolError bool
 	errorCode       int32
 	errorMessage    string
@@ -91,6 +92,7 @@ func (o *mcpObserver) setResult(msg *httputils.MCPResponse) {
 	o.resultType = msg.ResultType
 	o.ttlMs = msg.TTLMs
 	o.cacheScope = msg.CacheScope
+	o.hasResult = o.hasResult || msg.HasResult
 	o.isProtocolError = msg.IsError
 	o.errorCode = msg.ErrorCode
 	o.errorMessage = msg.ErrorMessage
@@ -119,28 +121,30 @@ func (m *middleware) serveMCP(w http.ResponseWriter, req *http.Request,
 	m.next.ServeHTTP(crw, req)
 
 	if reqCtx.DownstreamInfo == nil {
-		obs.setRequestContext(reqCtx)
+		obs.setRequestContext(reqCtx, crw.isTruncated())
 		return
 	}
 
 	if !crw.isSSE {
 		obs.onFinalBody(crw.body.Bytes())
-		obs.setRequestContext(reqCtx)
+		obs.setRequestContext(reqCtx, crw.isTruncated())
 		otelutils.EmitAccessLog(
 			m.getMCPAccessLog(req, crw, reqCtx, obs, logPhaseComplete, "", 0))
 		return
 	}
 
-	obs.setRequestContext(reqCtx)
+	obs.setRequestContext(reqCtx, crw.isTruncated())
 	otelutils.EmitAccessLog(
 		m.getMCPAccessLog(req, crw, reqCtx, obs, logPhaseStreamClose, connID, 1))
 }
 
-func (o *mcpObserver) setRequestContext(reqCtx *middlewares.RequestContext) {
+func (o *mcpObserver) setRequestContext(reqCtx *middlewares.RequestContext, isTruncated bool) {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 
 	reqCtx.MCPResponse = &middlewares.MCPResponseInfo{
+		HasResult:       o.hasResult,
+		IsTruncated:     isTruncated,
 		IsProtocolError: o.isProtocolError,
 		IsToolError:     o.isToolError,
 		ErrorCode:       o.errorCode,

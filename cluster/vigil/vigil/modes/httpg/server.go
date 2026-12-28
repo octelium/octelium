@@ -87,8 +87,9 @@ type Server struct {
 
 	octeliumC octeliumc.ClientInterface
 
-	cancelFn     context.CancelFunc
-	doneComplete chan struct{}
+	cancelFn         context.CancelFunc
+	cancelRequestsFn context.CancelFunc
+	doneComplete     chan struct{}
 
 	srv *http.Server
 
@@ -132,7 +133,7 @@ func New(ctx context.Context, opts *modes.Opts) (*Server, error) {
 		octeliumC:    opts.OcteliumC,
 		lbManager:    opts.LBManager,
 		secretMan:    opts.SecretMan,
-		metricsStore: metricutils.NewServiceMetrics(opts.VCache.GetService()),
+		metricsStore: metricutils.NewServiceMetrics(opts.VCache.GetServiceReadOnly),
 
 		identityAssertionCtl: opts.IdentityAssertionCtl,
 		reverseProxyErrLogger: log.New(&zapWriter{
@@ -177,7 +178,11 @@ func (s *Server) Close() error {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 
-		s.srv.Shutdown(ctx)
+		if err := s.srv.Shutdown(ctx); err != nil {
+			zap.L().Debug("Could not gracefully shut down the HTTP server. Closing its connections", zap.Error(err))
+			s.srv.Close()
+		}
+		s.cancelRequestsFn()
 	} else if s.lis != nil {
 		s.lis.Close()
 	}
@@ -541,11 +546,17 @@ func (s *Server) serve(ctx context.Context) error {
 		return err
 	}
 
+	reqCtx, cancelRequestsFn := context.WithCancel(context.Background())
+	s.cancelRequestsFn = cancelRequestsFn
+
 	s.srv = &http.Server{
 		Addr:              fmt.Sprintf(":%d", ucorev1.ToService(svc).RealPort()),
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
 		MaxHeaderBytes:    maxHeaderBytes,
+		BaseContext: func(net.Listener) context.Context {
+			return reqCtx
+		},
 	}
 
 	if ucorev1.ToService(svc).IsListenerHTTP2() {

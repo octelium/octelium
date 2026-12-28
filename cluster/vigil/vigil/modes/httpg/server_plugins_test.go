@@ -536,7 +536,7 @@ end`),
 						Session: &corev1.Session{Metadata: &metav1.Metadata{Uid: "session"}},
 						User:    &corev1.User{Metadata: &metav1.Metadata{Uid: "user"}},
 					},
-					Metrics: metricutils.NewServiceMetrics(svc),
+					Metrics: metricutils.NewServiceMetrics(func() *corev1.Service { return svc }),
 				}))
 
 			rw := httptest.NewRecorder()

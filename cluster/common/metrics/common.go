@@ -78,7 +78,7 @@ var RPCServerCallDuration = NewHistogram(&Opts{
 	Name:        "rpc.server.call.duration",
 	Unit:        "s",
 	Description: "Measures the duration of an incoming Remote Procedure Call (RPC).",
-	Attributes:  []attribute.Key{AttrRPCSystemName, AttrRPCMethod, AttrRPCResponseStatusCode, AttrErrorType},
+	Attributes:  []attribute.Key{AttrRPCSystemName, AttrRPCMethod, AttrRPCStatusCode, AttrErrorType},
 })
 
 var RPCClientCallDuration = NewHistogram(&Opts{
@@ -86,7 +86,7 @@ var RPCClientCallDuration = NewHistogram(&Opts{
 	Unit:        "s",
 	Description: "Measures the duration of an outgoing Remote Procedure Call (RPC).",
 	Attributes: withServiceAttributes(AttrRPCSystemName, AttrRPCMethod,
-		AttrRPCResponseStatusCode, AttrErrorType),
+		AttrRPCStatusCode, AttrErrorType),
 })
 
 var DBClientOperationDuration = NewHistogram(&Opts{

@@ -469,6 +469,15 @@ func TestParseMCPResponse(t *testing.T) {
 	for _, body := range []string{`[1,2,3]`, ``, `plain text`} {
 		assert.Nil(t, ParseMCPResponse([]byte(body)), body)
 	}
+
+	for body, hasResult := range map[string]bool{
+		`{"jsonrpc":"2.0","id":1,"result":{}}`:                           true,
+		`{"jsonrpc":"2.0","id":1,"error":{"code":-32603,"message":"a"}}`: true,
+		`{"jsonrpc":"2.0","id":1}`:                                       false,
+		`{"jsonrpc":"2.0","method":"notifications/progress"}`:            false,
+	} {
+		assert.Equal(t, hasResult, ParseMCPResponse([]byte(body)).HasResult, body)
+	}
 }
 
 func TestGetSSEEventData(t *testing.T) {

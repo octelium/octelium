@@ -47,15 +47,15 @@ func getTstSetups(r *metricstest.Reader, outcome, reason string) int {
 		attrs = append(attrs, metrics.AttrReason.String(reason))
 	}
 
-	return int(r.GetValue(metrics.ConnectionSetups.Definition, attrs...))
+	return int(r.GetValue(metrics.ClientConnectionSetups.Definition, attrs...))
 }
 
 func getTstClosures(r *metricstest.Reader, reason string) int {
-	return int(r.GetValue(metrics.ConnectionClosures.Definition, metrics.AttrReason.String(reason)))
+	return int(r.GetValue(metrics.ClientConnectionClosures.Definition, metrics.AttrReason.String(reason)))
 }
 
 func getTstActiveConnections(r *metricstest.Reader, attrs ...attribute.KeyValue) int {
-	return int(r.GetValue(metrics.ConnectionActive.Definition, attrs...))
+	return int(r.GetValue(metrics.ClientConnectionActive.Definition, attrs...))
 }
 
 func TestGetConnectionSetupResult(t *testing.T) {
@@ -74,23 +74,23 @@ func TestGetConnectionSetupResult(t *testing.T) {
 		{"canceled", canceledCtx, serr.InternalWithErr(context.Canceled), metrics.OutcomeCancelled, ""},
 		{"canceled-send", canceledCtx, errSendState, metrics.OutcomeCancelled, ""},
 		{"replaced", t.Context(), errSetupReplaced,
-			metrics.OutcomeCancelled, metrics.ConnectionSetupReasonReplaced},
+			metrics.OutcomeCancelled, metrics.ClientConnectionSetupReasonReplaced},
 		{"replaced-canceled", canceledCtx, errSetupReplaced,
-			metrics.OutcomeCancelled, metrics.ConnectionSetupReasonReplaced},
+			metrics.OutcomeCancelled, metrics.ClientConnectionSetupReasonReplaced},
 		{"timeout", t.Context(), errSetupTimeout,
-			metrics.OutcomeFailure, metrics.ConnectionSetupReasonQueueTimeout},
+			metrics.OutcomeFailure, metrics.ClientConnectionSetupReasonQueueTimeout},
 		{"send", t.Context(), errSendState,
-			metrics.OutcomeFailure, metrics.ConnectionSetupReasonSend},
+			metrics.OutcomeFailure, metrics.ClientConnectionSetupReasonSend},
 		{"invalid", t.Context(), serr.InvalidArg("invalid"),
-			metrics.OutcomeRejected, metrics.ConnectionSetupReasonInvalidRequest},
+			metrics.OutcomeRejected, metrics.ClientConnectionSetupReasonInvalidRequest},
 		{"not-found", t.Context(), status.Error(codes.NotFound, "removed"),
-			metrics.OutcomeRejected, metrics.ConnectionSetupReasonInvalidRequest},
+			metrics.OutcomeRejected, metrics.ClientConnectionSetupReasonInvalidRequest},
 		{"internal", t.Context(), serr.Internal("internal"),
-			metrics.OutcomeFailure, metrics.ConnectionSetupReasonInternal},
+			metrics.OutcomeFailure, metrics.ClientConnectionSetupReasonInternal},
 		{"other-exhausted", t.Context(), status.Error(codes.ResourceExhausted, "exhausted"),
-			metrics.OutcomeFailure, metrics.ConnectionSetupReasonInternal},
+			metrics.OutcomeFailure, metrics.ClientConnectionSetupReasonInternal},
 		{"unknown", t.Context(), errors.New("unknown"),
-			metrics.OutcomeFailure, metrics.ConnectionSetupReasonInternal},
+			metrics.OutcomeFailure, metrics.ClientConnectionSetupReasonInternal},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			outcome, reason := getConnectionSetupResult(tc.ctx, tc.err)
@@ -104,7 +104,7 @@ func TestActiveConnectionMetrics(t *testing.T) {
 	r := metricstest.New(t)
 	s := NewServer(nil)
 
-	assert.Len(t, r.ListPoints(metrics.ConnectionActive.Definition), 4)
+	assert.Len(t, r.ListPoints(metrics.ClientConnectionActive.Definition), 4)
 	assert.Equal(t, 0, getTstActiveConnections(r))
 
 	var sessions []*connectedSession
@@ -132,14 +132,14 @@ func TestActiveConnectionMetrics(t *testing.T) {
 			metrics.AttrUserType.String(tc.userType.String())))
 	}
 	assert.Equal(t, 6, getTstActiveConnections(r))
-	assert.Len(t, r.ListPoints(metrics.ConnectionActive.Definition), 4)
+	assert.Len(t, r.ListPoints(metrics.ClientConnectionActive.Definition), 4)
 
 	for _, cs := range sessions {
 		s.connServer.removeConnectedSess(cs)
 	}
 	assert.Equal(t, 0, getTstActiveConnections(r))
-	assert.Len(t, r.ListPoints(metrics.ConnectionActive.Definition), 4)
-	assert.Equal(t, 6, getTstClosures(r, metrics.ConnectionClosureReasonClient))
+	assert.Len(t, r.ListPoints(metrics.ClientConnectionActive.Definition), 4)
+	assert.Equal(t, 6, getTstClosures(r, metrics.ClientConnectionClosureReasonClient))
 }
 
 func TestConnectionClosureMetrics(t *testing.T) {
@@ -156,54 +156,54 @@ func TestConnectionClosureMetrics(t *testing.T) {
 		fn     func(t *testing.T, s *Server, cs *connectedSession)
 		reason string
 	}{
-		{"client", func(t *testing.T, s *Server, cs *connectedSession) {}, metrics.ConnectionClosureReasonClient},
+		{"client", func(t *testing.T, s *Server, cs *connectedSession) {}, metrics.ClientConnectionClosureReasonClient},
 		{"message", func(t *testing.T, s *Server, cs *connectedSession) {
 			assert.Nil(t, s.connServer.SendMessage(&userv1.ConnectResponse{}, cs.sess.Metadata.Uid))
-		}, metrics.ConnectionClosureReasonClient},
+		}, metrics.ClientConnectionClosureReasonClient},
 		{"session-disconnect", func(t *testing.T, s *Server, cs *connectedSession) {
 			assert.Nil(t, s.connServer.SendMessage(newDisconnect(), cs.sess.Metadata.Uid))
-		}, metrics.ConnectionClosureReasonDisconnected},
+		}, metrics.ClientConnectionClosureReasonDisconnected},
 		{"connection-disconnect", func(t *testing.T, s *Server, cs *connectedSession) {
 			assert.Nil(t, s.connServer.SendMessageToConnection(newDisconnect(), cs.sess.Metadata.Uid, cs.conn))
-		}, metrics.ConnectionClosureReasonDisconnected},
+		}, metrics.ClientConnectionClosureReasonDisconnected},
 		{"other-connection-disconnect", func(t *testing.T, s *Server, cs *connectedSession) {
 			assert.Nil(t, s.connServer.SendMessageToConnection(newDisconnect(), cs.sess.Metadata.Uid,
 				&corev1.Session_Status_Connection{X25519PublicKey: []byte("other")}))
-		}, metrics.ConnectionClosureReasonClient},
+		}, metrics.ClientConnectionClosureReasonClient},
 		{"displaced", func(t *testing.T, s *Server, cs *connectedSession) {
 			s.connServer.setReplacing(cs.sess.Metadata.Uid, true)
 			assert.Nil(t, s.connServer.SendMessage(newDisconnect(), cs.sess.Metadata.Uid))
 			s.connServer.setReplacing(cs.sess.Metadata.Uid, false)
-		}, metrics.ConnectionClosureReasonDisplaced},
+		}, metrics.ClientConnectionClosureReasonDisplaced},
 		{"displaced-connection", func(t *testing.T, s *Server, cs *connectedSession) {
 			s.connServer.setReplacing(cs.sess.Metadata.Uid, true)
 			assert.Nil(t, s.connServer.SendMessageToConnection(newDisconnect(), cs.sess.Metadata.Uid, cs.conn))
-		}, metrics.ConnectionClosureReasonDisplaced},
+		}, metrics.ClientConnectionClosureReasonDisplaced},
 		{"displaced-closed", func(t *testing.T, s *Server, cs *connectedSession) {
 			s.connServer.setReplacing(cs.sess.Metadata.Uid, true)
-		}, metrics.ConnectionClosureReasonDisplaced},
+		}, metrics.ClientConnectionClosureReasonDisplaced},
 		{"replacement-failed", func(t *testing.T, s *Server, cs *connectedSession) {
 			s.connServer.setReplacing(cs.sess.Metadata.Uid, true)
 			s.connServer.setReplacing(cs.sess.Metadata.Uid, false)
-		}, metrics.ConnectionClosureReasonClient},
+		}, metrics.ClientConnectionClosureReasonClient},
 		{"replacement-failed-disconnect", func(t *testing.T, s *Server, cs *connectedSession) {
 			s.connServer.setReplacing(cs.sess.Metadata.Uid, true)
 			s.connServer.setReplacing(cs.sess.Metadata.Uid, false)
 			assert.Nil(t, s.connServer.SendMessage(newDisconnect(), cs.sess.Metadata.Uid))
-		}, metrics.ConnectionClosureReasonDisconnected},
+		}, metrics.ClientConnectionClosureReasonDisconnected},
 		{"broadcast-queue-full", func(t *testing.T, s *Server, cs *connectedSession) {
 			assert.Nil(t, s.connServer.BroadcastMessage(&userv1.ConnectResponse{}))
 			assert.Nil(t, s.connServer.BroadcastMessage(&userv1.ConnectResponse{}))
-		}, metrics.ConnectionClosureReasonUnresponsive},
+		}, metrics.ClientConnectionClosureReasonUnresponsive},
 		{"unicast-queue-full", func(t *testing.T, s *Server, cs *connectedSession) {
 			assert.Nil(t, s.connServer.SendMessage(&userv1.ConnectResponse{}, cs.sess.Metadata.Uid))
 			assert.Nil(t, s.connServer.SendMessage(&userv1.ConnectResponse{}, cs.sess.Metadata.Uid))
 			assert.NotNil(t, cs.ctx.Err())
 			s.SetShuttingDown()
-		}, metrics.ConnectionClosureReasonUnresponsive},
+		}, metrics.ClientConnectionClosureReasonUnresponsive},
 		{"shutdown", func(t *testing.T, s *Server, cs *connectedSession) {
 			s.SetShuttingDown()
-		}, metrics.ConnectionClosureReasonShutdown},
+		}, metrics.ClientConnectionClosureReasonShutdown},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := metricstest.New(t)
@@ -216,10 +216,66 @@ func TestConnectionClosureMetrics(t *testing.T) {
 			tc.fn(t, s, cs)
 			s.connServer.removeConnectedSess(cs)
 
-			points := r.ListPoints(metrics.ConnectionClosures.Definition)
+			points := r.ListPoints(metrics.ClientConnectionClosures.Definition)
 			require.Len(t, points, 1)
 			assert.Equal(t, 1.0, points[0].Value)
 			assert.Equal(t, attribute.NewSet(metrics.AttrReason.String(tc.reason)), points[0].Attributes)
+		})
+	}
+}
+
+type tstSendErrStream struct {
+	*fakeConnectStream
+	err error
+}
+
+func (s *tstSendErrStream) Send(msg *userv1.ConnectResponse) error {
+	return s.err
+}
+
+func TestConnectionClosureSendMetrics(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		err        error
+		isCanceled bool
+		reason     string
+	}{
+		{"send", status.Error(codes.ResourceExhausted, "message too large"), false,
+			metrics.ClientConnectionClosureReasonSend},
+		{"internal", status.Error(codes.Internal, "could not marshal"), false,
+			metrics.ClientConnectionClosureReasonSend},
+		{"transport", status.Error(codes.Unavailable, "transport is closing"), false,
+			metrics.ClientConnectionClosureReasonClient},
+		{"canceled", status.Error(codes.Canceled, "context canceled"), true,
+			metrics.ClientConnectionClosureReasonClient},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := metricstest.New(t)
+			s := NewServer(nil)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+
+			stream := &tstSendErrStream{fakeConnectStream: newFakeConnectStream(), err: tc.err}
+			cs := s.connServer.addConnectedSess(ctx, &userctx.UserCtx{
+				User: &corev1.User{Spec: &corev1.User_Spec{Type: corev1.User_Spec_HUMAN}},
+				Session: &corev1.Session{
+					Metadata: &metav1.Metadata{Uid: utilrand.GetRandomStringCanonical(8)},
+				},
+			}, &corev1.Session_Status_Connection{}, stream)
+			if tc.isCanceled {
+				cancel()
+			} else {
+				assert.Nil(t, s.connServer.BroadcastMessage(&userv1.ConnectResponse{}))
+			}
+
+			select {
+			case <-cs.Done():
+			case <-time.After(10 * time.Second):
+				t.Fatal("The connection was not closed")
+			}
+			s.connServer.removeConnectedSess(cs)
+			assert.Equal(t, 1, getTstClosures(r, tc.reason))
+			assert.Equal(t, 1, int(r.GetValue(metrics.ClientConnectionClosures.Definition)))
 		})
 	}
 }
@@ -236,7 +292,7 @@ func TestConnectMetrics(t *testing.T) {
 			metrics.AttrTunnelType.String("WIREGUARD"), metrics.AttrUserType.String("HUMAN")) == 1
 	}, 10*time.Second, 5*time.Millisecond)
 	assert.Equal(t, 1, getTstSetups(r, metrics.OutcomeSuccess, ""))
-	assert.Equal(t, 1, r.GetCount(metrics.ConnectionSetupDuration.Definition,
+	assert.Equal(t, 1, r.GetCount(metrics.ClientConnectionSetupDuration.Definition,
 		metrics.AttrOutcome.String(metrics.OutcomeSuccess)))
 
 	next := c.connect(first.Ctx())
@@ -245,7 +301,7 @@ func TestConnectMetrics(t *testing.T) {
 		return getTstActiveConnections(r) == 1 && getTstSetups(r, metrics.OutcomeSuccess, "") == 2
 	}, 10*time.Second, 5*time.Millisecond)
 	conn.stop(t)
-	assert.Equal(t, 1, getTstClosures(r, metrics.ConnectionClosureReasonDisplaced))
+	assert.Equal(t, 1, getTstClosures(r, metrics.ClientConnectionClosureReasonDisplaced))
 
 	c.block()
 	blockedConn := c.connect(second.Ctx())
@@ -253,7 +309,7 @@ func TestConnectMetrics(t *testing.T) {
 	third := c.newUser(t)
 	timedOutConn := c.connect(third.Ctx())
 	requireTstSetupErr(t, timedOutConn)
-	assert.Equal(t, 1, getTstSetups(r, metrics.OutcomeFailure, metrics.ConnectionSetupReasonQueueTimeout))
+	assert.Equal(t, 1, getTstSetups(r, metrics.OutcomeFailure, metrics.ClientConnectionSetupReasonQueueTimeout))
 	canceledConn := c.connect(third.Ctx())
 	c.requireWaiting(t, third, 1)
 	canceledConn.cancel()
@@ -272,19 +328,19 @@ func TestConnectMetrics(t *testing.T) {
 		},
 	}}
 	assert.Equal(t, codes.InvalidArgument, status.Code(c.s.Connect(invalid)))
-	assert.Equal(t, 1.0, r.GetValue(metrics.ConnectionSetups.Definition,
+	assert.Equal(t, 1.0, r.GetValue(metrics.ClientConnectionSetups.Definition,
 		metrics.AttrTunnelType.String("QUICV0"),
 		metrics.AttrOutcome.String(metrics.OutcomeRejected),
-		metrics.AttrReason.String(metrics.ConnectionSetupReasonInvalidRequest)))
+		metrics.AttrReason.String(metrics.ClientConnectionSetupReasonInvalidRequest)))
 
 	next.stop(t)
-	assert.Equal(t, 1, getTstClosures(r, metrics.ConnectionClosureReasonClient))
-	assert.Equal(t, 0, int(r.GetValue(metrics.ConnectionCleanupFailures.Definition)))
+	assert.Equal(t, 1, getTstClosures(r, metrics.ClientConnectionClosureReasonClient))
+	assert.Equal(t, 0, int(r.GetValue(metrics.ClientConnectionCleanupFailures.Definition)))
 
 	c.coreC.setErrs(status.Error(codes.Internal, "internal"), nil)
 	blockedConn.stop(t)
 	c.coreC.setErrs(nil, nil)
-	assert.Equal(t, 1, int(r.GetValue(metrics.ConnectionCleanupFailures.Definition)))
+	assert.Equal(t, 1, int(r.GetValue(metrics.ClientConnectionCleanupFailures.Definition)))
 
 	removedConn := c.connect(third.Ctx())
 	requireTstSetupState(t, removedConn)
@@ -292,13 +348,13 @@ func TestConnectMetrics(t *testing.T) {
 		&rmetav1.DeleteOptions{Uid: third.Session.Metadata.Uid})
 	require.Nil(t, err)
 	removedConn.stop(t)
-	assert.Equal(t, 1, int(r.GetValue(metrics.ConnectionCleanupFailures.Definition)))
+	assert.Equal(t, 1, int(r.GetValue(metrics.ClientConnectionCleanupFailures.Definition)))
 
 	setups := getTstSetups(r, metrics.OutcomeSuccess, "")
 	assert.Equal(t, 4, setups)
-	assert.Equal(t, setups, int(r.GetValue(metrics.ConnectionClosures.Definition)))
+	assert.Equal(t, setups, int(r.GetValue(metrics.ClientConnectionClosures.Definition)))
 	assert.Equal(t, 0, getTstActiveConnections(r))
-	assert.Equal(t, 7, r.GetCount(metrics.ConnectionSetupDuration.Definition))
+	assert.Equal(t, 7, r.GetCount(metrics.ClientConnectionSetupDuration.Definition))
 }
 
 func TestConnectFailedReplacementMetrics(t *testing.T) {
@@ -329,12 +385,12 @@ func TestConnectFailedReplacementMetrics(t *testing.T) {
 			tc.set(errInternal)
 			requireTstSetupErr(t, c.connect(usr.Ctx()))
 			tc.set(nil)
-			assert.Equal(t, 1, getTstSetups(r, metrics.OutcomeFailure, metrics.ConnectionSetupReasonInternal))
-			assert.Equal(t, 0, int(r.GetValue(metrics.ConnectionClosures.Definition)))
+			assert.Equal(t, 1, getTstSetups(r, metrics.OutcomeFailure, metrics.ClientConnectionSetupReasonInternal))
+			assert.Equal(t, 0, int(r.GetValue(metrics.ClientConnectionClosures.Definition)))
 
 			conn.stop(t)
-			assert.Equal(t, 1, getTstClosures(r, metrics.ConnectionClosureReasonClient))
-			assert.Equal(t, 1, int(r.GetValue(metrics.ConnectionClosures.Definition)))
+			assert.Equal(t, 1, getTstClosures(r, metrics.ClientConnectionClosureReasonClient))
+			assert.Equal(t, 1, int(r.GetValue(metrics.ClientConnectionClosures.Definition)))
 		})
 	}
 }
@@ -350,7 +406,7 @@ func TestConnectSendMetrics(t *testing.T) {
 		Initialize: &userv1.ConnectRequest_Initialize{},
 	}}
 	assert.Equal(t, codes.Internal, status.Code(c.s.Connect(stream)))
-	assert.Equal(t, 1, getTstSetups(r, metrics.OutcomeFailure, metrics.ConnectionSetupReasonSend))
-	assert.Equal(t, 0, int(r.GetValue(metrics.ConnectionClosures.Definition)))
+	assert.Equal(t, 1, getTstSetups(r, metrics.OutcomeFailure, metrics.ClientConnectionSetupReasonSend))
+	assert.Equal(t, 0, int(r.GetValue(metrics.ClientConnectionClosures.Definition)))
 	assert.Equal(t, 0, getTstActiveConnections(r))
 }

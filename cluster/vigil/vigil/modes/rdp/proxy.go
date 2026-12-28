@@ -40,7 +40,7 @@ type proxy struct {
 
 func (p *proxy) failDownstream(err error) {
 	zap.L().Debug("RDP downstream handshake failed", zap.String("id", p.dctx.id), zap.Error(err))
-	p.dctx.metrics.AddConnectionRejection(metrics.ConnectionRejectionReasonHandshake)
+	p.dctx.metrics.AddRejection(metrics.AccessRejectionReasonHandshake)
 }
 
 func (p *proxy) addBytes(fromDownstream, toDownstream int) {

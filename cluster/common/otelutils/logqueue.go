@@ -35,9 +35,12 @@ const (
 )
 
 type logStats struct {
-	size      int64
-	pending   atomic.Int64
-	exporting atomic.Int64
+	size    int64
+	pending atomic.Int64
+
+	mu         sync.Mutex
+	exporting  int64
+	isShutdown bool
 
 	successSet     attribute.Set
 	queueFullSet   attribute.Set
@@ -72,14 +75,26 @@ func (s *logStats) onEnqueue(ctx context.Context) bool {
 }
 
 func (s *logStats) onDequeue(count int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.isShutdown {
+		return
+	}
+
 	s.pending.Add(-int64(count))
-	s.exporting.Add(int64(count))
+	s.exporting += int64(count)
 }
 
 func (s *logStats) onExport(ctx context.Context, count int, err error) {
-	if s.exporting.Add(-int64(count)) < 0 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.isShutdown {
 		return
 	}
+
+	s.exporting -= int64(count)
 
 	if err != nil {
 		metrics.LogRecords.AddSet(ctx, int64(count), s.exportErrorSet)
@@ -90,7 +105,15 @@ func (s *logStats) onExport(ctx context.Context, count int, err error) {
 }
 
 func (s *logStats) onShutdown(ctx context.Context) {
-	if count := s.pending.Swap(0) + s.exporting.Swap(0); count > 0 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.isShutdown {
+		return
+	}
+	s.isShutdown = true
+
+	if count := s.pending.Swap(0) + s.exporting; count > 0 {
 		metrics.LogRecords.AddSet(ctx, count, s.exportErrorSet)
 	}
 }

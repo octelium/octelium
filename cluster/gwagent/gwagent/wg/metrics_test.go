@@ -118,7 +118,9 @@ esac
 	setStats("iptables-in", 0, 0)
 	setStats("ip6tables-fw", 0, 0)
 	setStats("ip6tables-in", 0, 0)
+	assert.False(t, drops.isSet.Load())
 	assertDrops(0)
+	assert.True(t, drops.isSet.Load())
 
 	setStats("iptables-fw", 3, 4)
 	setStats("iptables-in", 0, 2)
@@ -148,10 +150,9 @@ func TestRestoreFirewallMetrics(t *testing.T) {
 	gwtests.LockGateway(t)
 
 	reader := metricstest.New(t)
-	getValue := func(outcome string) float64 {
+	getValue := func(operation, outcome string) float64 {
 		return reader.GetValue(metrics.TunnelOperations.Definition, tunnelTypeAttr,
-			metrics.AttrOperation.String(metrics.TunnelOperationRestoreFirewall),
-			metrics.AttrOutcome.String(outcome))
+			metrics.AttrOperation.String(operation), metrics.AttrOutcome.String(outcome))
 	}
 
 	gw, cc := newTstFWGW("100.64.1.0/24", "fdee::100:0/112"), newTstFWCC()
@@ -161,13 +162,13 @@ func TestRestoreFirewallMetrics(t *testing.T) {
 	t.Cleanup(func() { ipt.OnDelete(true, true) })
 
 	require.Nil(t, ipt.OnAdd(gw, cc, true, true))
-	require.Nil(t, ipt.Ensure(gw, cc))
+	require.Nil(t, ipt.Ensure(t.Context(), gw, cc))
 	assert.Empty(t, reader.ListPoints(metrics.TunnelOperations.Definition))
 
 	wipeTstFW(t, ipt.iptv4)
-	require.Nil(t, ipt.Ensure(gw, cc))
-	require.Nil(t, ipt.Ensure(gw, cc))
-	assert.Equal(t, 1.0, getValue(metrics.OutcomeSuccess))
+	require.Nil(t, ipt.Ensure(t.Context(), gw, cc))
+	require.Nil(t, ipt.Ensure(t.Context(), gw, cc))
+	assert.Equal(t, 1.0, getValue(metrics.TunnelOperationRestoreFirewall, metrics.OutcomeSuccess))
 
 	dir := t.TempDir()
 	writeTstFakeIPTables(t, dir, filepath.Join(dir, "calls"))
@@ -179,11 +180,11 @@ func TestRestoreFirewallMetrics(t *testing.T) {
 		(&Wg{gw: gw, cc: cc}).runFirewallLoop(ctx)
 	}()
 	require.Eventually(t, func() bool {
-		return getValue(metrics.OutcomeFailure) == 1
+		return getValue(metrics.TunnelOperationCheckFirewall, metrics.OutcomeFailure) == 1
 	}, 2*firewallCheckPeriod, 100*time.Millisecond)
 	cancel()
 	<-doneCh
-	assert.Equal(t, 1.0, getValue(metrics.OutcomeSuccess))
+	assert.Equal(t, 1.0, getValue(metrics.TunnelOperationRestoreFirewall, metrics.OutcomeSuccess))
 }
 
 func runInTstNetNS(t *testing.T, l netlink.Link, fn func() error) {
@@ -352,7 +353,9 @@ func TestDevMetrics(t *testing.T) {
 	assert.Len(t, reader.ListPoints(metrics.TunnelPeerCount.Definition), 2)
 	assert.Len(t, reader.ListPoints(metrics.TunnelIO.Definition, tunnelTypeAttr), 2)
 	assert.Zero(t, reader.GetValue(metrics.TunnelIO.Definition))
-	assert.Empty(t, reader.ListPoints(metrics.TunnelPacketDrops.Definition))
+	assert.Len(t, reader.ListPoints(metrics.TunnelPacketDrops.Definition), 4,
+		"the drops of the firewall rules are not known yet")
+	assert.Zero(t, reader.GetValue(metrics.TunnelPacketDrops.Definition))
 
 	addDev(clientDevName)
 	require.Nil(t, client.ConfigureDevice(clientDevName, wgtypes.Config{
@@ -397,7 +400,7 @@ func TestDevMetrics(t *testing.T) {
 	assert.Equal(t, 7.0, getDrops(receiveAttr, metrics.TunnelPacketDropReasonInvalidSource))
 	assert.Equal(t, 13.0, getDrops(receiveAttr, metrics.TunnelPacketDropReasonInvalidDestination))
 	assert.Equal(t, 1.0, getDrops(transmitAttr, metrics.TunnelPacketDropReasonNoRoute))
-	assert.Len(t, reader.ListPoints(metrics.TunnelPacketDrops.Definition), 3)
+	assert.Len(t, reader.ListPoints(metrics.TunnelPacketDrops.Definition), 5)
 
 	dev, err := client.Device(devName)
 	require.Nil(t, err)

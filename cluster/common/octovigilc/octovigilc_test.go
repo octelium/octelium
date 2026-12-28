@@ -360,7 +360,7 @@ func TestMetrics(t *testing.T) {
 	def := metrics.RPCClientCallDuration.Definition
 	assert.Equal(t, 1, r.GetCount(def,
 		metrics.AttrRPCMethod.String(strings.TrimPrefix(coctovigilv1.InternalService_Authorize_FullMethodName, "/")),
-		metrics.AttrRPCResponseStatusCode.String("OK")))
+		metrics.AttrRPCStatusCode.String("OK")))
 	assert.Equal(t, 1, r.GetCount(def, metrics.AttrErrorType.String("UNIMPLEMENTED")))
 	assert.Equal(t, 2, r.GetCount(def))
 }

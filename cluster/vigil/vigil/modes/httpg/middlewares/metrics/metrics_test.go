@@ -57,7 +57,7 @@ func newTestSvc(mode corev1.Service_Spec_Mode) *corev1.Service {
 
 func newTestMiddleware(t *testing.T, svc *corev1.Service,
 	next http.Handler) http.Handler {
-	mdlwr, err := New(context.Background(), next, metricutils.NewServiceMetrics(svc))
+	mdlwr, err := New(context.Background(), next, metricutils.NewServiceMetrics(func() *corev1.Service { return svc }))
 	assert.Nil(t, err)
 
 	return mdlwr
@@ -170,7 +170,7 @@ func TestServeHTTP(t *testing.T) {
 			},
 			next: func(w http.ResponseWriter, r *http.Request) {},
 			attrs: map[string]string{
-				"http.request.method": "GET", "http.response.status_code": "499", "url.scheme": "http",
+				"http.request.method": "GET", "url.scheme": "http", "error.type": "canceled",
 			},
 		},
 	} {
@@ -202,7 +202,7 @@ func TestServeHTTP(t *testing.T) {
 			assert.Equal(t, 0.0, reader.GetValue(metrics.AccessRequestActive.Definition))
 			assert.Zero(t, reader.GetValue(metrics.AccessSessionActive.Definition))
 			assert.Empty(t, reader.ListPoints(metrics.AccessSessionDuration.Definition))
-			assert.Empty(t, reader.ListPoints(metrics.UpstreamRequests.Definition))
+			assert.Empty(t, reader.ListPoints(metrics.UpstreamOperations.Definition))
 			assert.Empty(t, reader.ListPoints(metrics.AccessDecisions.Definition))
 		})
 	}
@@ -250,13 +250,13 @@ func TestServeHTTPUpstreamResult(t *testing.T) {
 				newTestReq(t, http.MethodGet, "http://localhost/", nil, reqCtx))
 
 			if tc.attrs == nil {
-				assert.Empty(t, reader.ListPoints(metrics.UpstreamRequests.Definition))
-				assert.Empty(t, reader.ListPoints(metrics.UpstreamDuration.Definition))
+				assert.Empty(t, reader.ListPoints(metrics.UpstreamOperations.Definition))
+				assert.Empty(t, reader.ListPoints(metrics.UpstreamOperationDuration.Definition))
 				return
 			}
 
-			assertPoint(t, reader, metrics.UpstreamRequests.Definition, 1, tc.attrs)
-			assertPoint(t, reader, metrics.UpstreamDuration.Definition, 2, map[string]string{
+			assertPoint(t, reader, metrics.UpstreamOperations.Definition, 1, tc.attrs)
+			assertPoint(t, reader, metrics.UpstreamOperationDuration.Definition, 2, map[string]string{
 				"octelium.outcome": tc.attrs["octelium.outcome"],
 			})
 		})
@@ -409,9 +409,9 @@ func TestServeHTTPPanic(t *testing.T) {
 		sessions   int
 		panics     float64
 	}{
-		{name: "Abort", err: http.ErrAbortHandler, statusCode: 500},
+		{name: "Abort", err: http.ErrAbortHandler},
 		{name: "AbortStream", err: http.ErrAbortHandler, isStarted: true, statusCode: 200, sessions: 1},
-		{name: "Error", err: "error", statusCode: 500, panics: 1},
+		{name: "Error", err: "error", panics: 1},
 		{name: "ErrorStream", err: "error", isStarted: true, statusCode: 200, sessions: 1, panics: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -431,8 +431,16 @@ func TestServeHTTPPanic(t *testing.T) {
 					newTestReq(t, http.MethodGet, "http://localhost/", nil, newAuthorizedReqCtx(svc)))
 			})
 
-			assert.Equal(t, 1, reader.GetCount(metrics.HTTPServerRequestDuration.Definition,
-				metrics.AttrHTTPResponseStatusCode.Int(tc.statusCode)))
+			attrs := map[string]string{"http.request.method": "GET", "url.scheme": "http"}
+			if tc.isStarted {
+				attrs["http.response.status_code"] = strconv.Itoa(tc.statusCode)
+			} else {
+				attrs["error.type"] = metrics.HTTPErrorTypeAborted
+			}
+			points := reader.ListPoints(metrics.HTTPServerRequestDuration.Definition)
+			require.Len(t, points, 1)
+			assert.Equal(t, uint64(1), points[0].Count)
+			assert.Equal(t, attrs, getAttributes(points[0]))
 			assert.Equal(t, 0.0, reader.GetValue(metrics.AccessRequestActive.Definition))
 			assert.Equal(t, 0.0, reader.GetValue(metrics.AccessSessionActive.Definition))
 			assert.Equal(t, tc.sessions, reader.GetCount(metrics.AccessSessionDuration.Definition))
@@ -485,6 +493,27 @@ func TestServeHTTPAborted(t *testing.T) {
 	}
 }
 
+func TestStreamSessionDuration(t *testing.T) {
+	reader := metricstest.New(t)
+	svc := newTestSvc(corev1.Service_Spec_HTTP)
+
+	mdlwr := newTestMiddleware(t, svc, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		time.Sleep(50 * time.Millisecond)
+	}))
+
+	reqCtx := newAuthorizedReqCtx(svc)
+	reqCtx.CreatedAt = time.Now().Add(-time.Hour)
+	mdlwr.ServeHTTP(httptest.NewRecorder(),
+		newTestReq(t, http.MethodGet, "http://localhost/", nil, reqCtx))
+
+	points := reader.ListPoints(metrics.AccessSessionDuration.Definition)
+	require.Len(t, points, 1)
+	assert.InDelta(t, 0.05, points[0].Value, 5, "the time before the stream is not a part of its duration")
+	assert.InDelta(t, 3600, reader.GetValue(metrics.HTTPServerRequestDuration.Definition), 5)
+}
+
 func newTestGRPCReqCtx(svc *corev1.Service, fullName, method string) *middlewares.RequestContext {
 	ret := newAuthorizedReqCtx(svc)
 	ret.DownstreamInfo = &corev1.RequestContext{
@@ -507,40 +536,78 @@ func TestGRPCCalls(t *testing.T) {
 		header     string
 		value      string
 		statusCode int
+		isCanceled bool
 		rpcMethod  string
 		rpcStatus  string
 	}{
-		{"TrailersOnly", "Grpc-Status", "0", 200, "acme.v1.Greeter/SayHello", "OK"},
-		{"LateTrailer", http.TrailerPrefix + "Grpc-Status", "5", 200, "acme.v1.Greeter/SayHello", "NOT_FOUND"},
-		{"Unavailable", "Grpc-Status", "14", 200, "acme.v1.Greeter/SayHello", "UNAVAILABLE"},
-		{"Unimplemented", "Grpc-Status", "12", 200, "OTHER", "UNIMPLEMENTED"},
-		{"UnknownCode", "Grpc-Status", "99", 200, "acme.v1.Greeter/SayHello", "UNKNOWN"},
-		{"InvalidCode", "Grpc-Status", "abc", 200, "acme.v1.Greeter/SayHello", "UNKNOWN"},
-		{"Absent", "", "", 200, "acme.v1.Greeter/SayHello", "UNKNOWN"},
-		{"HTTPBadGateway", "", "", 502, "acme.v1.Greeter/SayHello", "UNAVAILABLE"},
-		{"HTTPForbidden", "", "", 403, "acme.v1.Greeter/SayHello", "PERMISSION_DENIED"},
-		{"HTTPNotFound", "", "", 404, "OTHER", "UNIMPLEMENTED"},
+		{"TrailersOnly", "Grpc-Status", "0", 200, false, "acme.v1.Greeter/SayHello", "OK"},
+		{"LateTrailer", http.TrailerPrefix + "Grpc-Status", "0", 200, false, "acme.v1.Greeter/SayHello", "OK"},
+		{"LateTrailerError", http.TrailerPrefix + "Grpc-Status", "5", 200, false, "OTHER", "NOT_FOUND"},
+		{"Unavailable", "Grpc-Status", "14", 200, false, "OTHER", "UNAVAILABLE"},
+		{"Unimplemented", "Grpc-Status", "12", 200, false, "OTHER", "UNIMPLEMENTED"},
+		{"UnknownCode", "Grpc-Status", "99", 200, false, "OTHER", "UNKNOWN"},
+		{"InvalidCode", "Grpc-Status", "abc", 200, false, "OTHER", "UNKNOWN"},
+		{"Absent", "", "", 200, false, "OTHER", "UNKNOWN"},
+		{"Canceled", "", "", 200, true, "OTHER", "CANCELLED"},
+		{"CanceledAfterStatus", "Grpc-Status", "0", 200, true, "acme.v1.Greeter/SayHello", "OK"},
+		{"HTTPBadGateway", "", "", 502, false, "OTHER", "UNAVAILABLE"},
+		{"HTTPForbidden", "", "", 403, false, "OTHER", "PERMISSION_DENIED"},
+		{"HTTPNotFound", "", "", 404, false, "OTHER", "UNIMPLEMENTED"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reader := metricstest.New(t)
 			svc := newTestSvc(corev1.Service_Spec_GRPC)
 
+			var cancel context.CancelFunc
 			mdlwr := newTestMiddleware(t, svc, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.WriteHeader(tc.statusCode)
 				if tc.header != "" {
 					w.Header().Set(tc.header, tc.value)
 				}
+				if tc.isCanceled {
+					cancel()
+				}
 			}))
 
-			mdlwr.ServeHTTP(httptest.NewRecorder(),
-				newTestReq(t, http.MethodPost, "http://localhost/acme.v1.Greeter/SayHello", nil,
-					newTestGRPCReqCtx(svc, "acme.v1.Greeter", "SayHello")))
+			req := newTestReq(t, http.MethodPost, "http://localhost/acme.v1.Greeter/SayHello", nil,
+				newTestGRPCReqCtx(svc, "acme.v1.Greeter", "SayHello"))
+			ctx, cancelFn := context.WithCancel(req.Context())
+			defer cancelFn()
+			cancel = cancelFn
+			mdlwr.ServeHTTP(httptest.NewRecorder(), req.WithContext(ctx))
 
 			assertPoint(t, reader, metrics.GRPCCalls.Definition, 1, map[string]string{
-				"rpc.method":               tc.rpcMethod,
-				"rpc.response.status_code": tc.rpcStatus,
+				"rpc.method":      tc.rpcMethod,
+				"rpc.status_code": tc.rpcStatus,
 			})
 		})
+	}
+}
+
+func TestGRPCMethodsAreLearnedOnSuccess(t *testing.T) {
+	reader := metricstest.New(t)
+	svc := newTestSvc(corev1.Service_Spec_GRPC)
+	statusCode := ""
+	mdlwr := newTestMiddleware(t, svc, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Grpc-Status", statusCode)
+	}))
+	serve := func(code string, count int, method string) {
+		statusCode = code
+		for i := range count {
+			mdlwr.ServeHTTP(httptest.NewRecorder(),
+				newTestReq(t, http.MethodPost, "http://localhost/", nil,
+					newTestGRPCReqCtx(svc, "acme.v1.Greeter", fmt.Sprintf(method, i))))
+		}
+	}
+
+	serve("13", maxGRPCMethodValues+10, "Fake%d")
+	assert.Len(t, reader.ListPoints(metrics.GRPCCalls.Definition), 1)
+
+	serve("0", 1, "Real%d")
+	serve("13", 1, "Real%d")
+	for _, statusCode := range []string{"OK", "INTERNAL"} {
+		assert.Equal(t, 1.0, reader.GetValue(metrics.GRPCCalls.Definition,
+			metrics.AttrRPCMethod.String("acme.v1.Greeter/Real0"), metrics.AttrRPCStatusCode.String(statusCode)))
 	}
 }
 
@@ -631,29 +698,50 @@ func TestMCPOperations(t *testing.T) {
 		{name: "NoMethod", mcp: &httputils.MCPRequest{}, statusCode: 200},
 		{
 			name: "ToolsList", mcp: &httputils.MCPRequest{Method: "tools/list"}, statusCode: 200,
+			resp:  &middlewares.MCPResponseInfo{HasResult: true},
 			attrs: map[string]string{"octelium.mcp.method": "tools/list", "octelium.mcp.error": "NONE"},
 		},
 		{
+			name: "Notification", statusCode: 202,
+			mcp:   &httputils.MCPRequest{Method: "notifications/initialized", IsNotification: true},
+			attrs: map[string]string{"octelium.mcp.method": "notifications/initialized", "octelium.mcp.error": "NONE"},
+		},
+		{
 			name: "CustomMethod", mcp: &httputils.MCPRequest{Method: "acme/custom", Name: "custom"}, statusCode: 200,
+			resp:  &middlewares.MCPResponseInfo{HasResult: true},
 			attrs: map[string]string{"octelium.mcp.method": "OTHER", "octelium.mcp.error": "NONE"},
 		},
 		{
 			name: "Tool", mcp: toolsCall("search"), statusCode: 200,
-			resp: &middlewares.MCPResponseInfo{},
+			resp: &middlewares.MCPResponseInfo{HasResult: true},
 			attrs: map[string]string{
 				"octelium.mcp.method": "tools/call", "octelium.mcp.error": "NONE", "octelium.mcp.tool": "search",
 			},
 		},
 		{
-			name: "ToolError", mcp: toolsCall("search"), statusCode: 200,
-			resp: &middlewares.MCPResponseInfo{IsToolError: true},
+			name: "NoResult", mcp: toolsCall("search"), statusCode: 200,
+			resp: &middlewares.MCPResponseInfo{},
 			attrs: map[string]string{
-				"octelium.mcp.method": "tools/call", "octelium.mcp.error": "TOOL", "octelium.mcp.tool": "search",
+				"octelium.mcp.method": "tools/call", "octelium.mcp.error": "UNKNOWN", "octelium.mcp.tool": "OTHER",
+			},
+		},
+		{
+			name: "TruncatedResult", mcp: toolsCall("search"), statusCode: 200,
+			resp: &middlewares.MCPResponseInfo{IsTruncated: true},
+			attrs: map[string]string{
+				"octelium.mcp.method": "tools/call", "octelium.mcp.error": "UNKNOWN", "octelium.mcp.tool": "search",
+			},
+		},
+		{
+			name: "ToolError", mcp: toolsCall("search"), statusCode: 200,
+			resp: &middlewares.MCPResponseInfo{HasResult: true, IsToolError: true},
+			attrs: map[string]string{
+				"octelium.mcp.method": "tools/call", "octelium.mcp.error": "TOOL", "octelium.mcp.tool": "OTHER",
 			},
 		},
 		{
 			name: "ProtocolError", mcp: toolsCall("unknown"), statusCode: 200,
-			resp: &middlewares.MCPResponseInfo{IsProtocolError: true},
+			resp: &middlewares.MCPResponseInfo{HasResult: true, IsProtocolError: true},
 			attrs: map[string]string{
 				"octelium.mcp.method": "tools/call", "octelium.mcp.error": "PROTOCOL", "octelium.mcp.tool": "OTHER",
 			},
@@ -794,7 +882,7 @@ func BenchmarkServeHTTP(b *testing.B) {
 	svc := newTestSvc(corev1.Service_Spec_HTTP)
 	mdlwr, err := New(b.Context(), http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Write([]byte("0123456789"))
-	}), metricutils.NewServiceMetrics(svc))
+	}), metricutils.NewServiceMetrics(func() *corev1.Service { return svc }))
 	assert.Nil(b, err)
 
 	req := httptest.NewRequest(http.MethodGet, "http://localhost/", nil)

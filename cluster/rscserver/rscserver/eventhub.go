@@ -359,7 +359,7 @@ func (h *eventHub) dispatch(streamKey, id string, ev *rmetav1.WatchEvent) {
 		zap.L().Warn("Watch subscriber queue is full. Closing the subscriber",
 			zap.String("stream", streamKey))
 		h.unsubscribe(sub)
-		addSubscriberClosures(streamKey, 1, metrics.EventSubscriberClosureReasonQueueFull)
+		addSubscriberClosures(streamKey, 1, metrics.ResourceEventSubscriberClosureReasonQueueFull)
 	}
 }
 
@@ -479,7 +479,7 @@ func (h *eventHub) checkGap(ctx context.Context, streamKey string) (err error) {
 			zap.String("stream", streamKey),
 			zap.String("cursor", cursor), zap.String("lastID", lastID))
 
-		h.closeStream(streamKey, metrics.EventSubscriberClosureReasonGap)
+		h.closeStream(streamKey, metrics.ResourceEventSubscriberClosureReasonGap)
 		return nil
 	}
 
@@ -496,7 +496,7 @@ func (h *eventHub) checkGap(ctx context.Context, streamKey string) (err error) {
 		zap.String("stream", streamKey),
 		zap.String("cursor", cursor), zap.String("firstID", firstID))
 
-	h.closeStream(streamKey, metrics.EventSubscriberClosureReasonGap)
+	h.closeStream(streamKey, metrics.ResourceEventSubscriberClosureReasonGap)
 
 	return nil
 }
@@ -528,7 +528,7 @@ func (h *eventHub) sleep(ctx context.Context, d time.Duration) {
 func (h *eventHub) readStreams(ctx context.Context, conn *redis.Conn, args []string) (_ []redis.XStream, err error) {
 	defer vutils.RecoverErr(&err)
 	defer onPanic(func() {
-		h.closeAll(metrics.EventSubscriberClosureReasonOther)
+		h.closeAll(metrics.ResourceEventSubscriberClosureReasonOther)
 	})
 
 	return conn.XRead(ctx, &redis.XReadArgs{
@@ -541,7 +541,7 @@ func (h *eventHub) readStreams(ctx context.Context, conn *redis.Conn, args []str
 func (h *eventHub) doRead(ctx context.Context) (err error) {
 	defer vutils.RecoverErr(&err)
 	defer onPanic(func() {
-		h.closeAll(metrics.EventSubscriberClosureReasonOther)
+		h.closeAll(metrics.ResourceEventSubscriberClosureReasonOther)
 	})
 
 	generation := h.readGeneration.Load()
@@ -626,7 +626,7 @@ func (h *eventHub) doRead(ctx context.Context) (err error) {
 		if err != nil {
 			zap.L().Error("Could not parse the Watch stream key",
 				zap.String("stream", stream.Stream), zap.Error(err))
-			h.closeStream(stream.Stream, metrics.EventSubscriberClosureReasonOther)
+			h.closeStream(stream.Stream, metrics.ResourceEventSubscriberClosureReasonOther)
 			continue
 		}
 
@@ -635,7 +635,7 @@ func (h *eventHub) doRead(ctx context.Context) (err error) {
 				zap.L().Error("Invalid Watch stream entry. Closing all its subscribers",
 					zap.String("stream", stream.Stream),
 					zap.String("id", msg.ID), zap.Error(err))
-				h.closeStream(stream.Stream, metrics.EventSubscriberClosureReasonOther)
+				h.closeStream(stream.Stream, metrics.ResourceEventSubscriberClosureReasonOther)
 				break
 			}
 

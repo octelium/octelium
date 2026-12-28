@@ -33,6 +33,7 @@ import (
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/cluster/authserver/authserver/providers/utils"
 	"github.com/octelium/octelium/cluster/common/celengine"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	utils_types "github.com/octelium/octelium/pkg/utils/types"
 	"github.com/pkg/errors"
@@ -65,7 +66,7 @@ func NewConnector(ctx context.Context, opts *utils.ProviderOpts) (*Connector, er
 			if err != nil {
 				return nil, err
 			}
-			return utils.DoRequest(ctx, opts.Provider, func() (*saml.EntityDescriptor, error) {
+			return utils.DoRequest(ctx, opts.Provider, metrics.AuthenticationProviderOperationMetadata, func() (*saml.EntityDescriptor, error) {
 				return samlsp.FetchMetadata(ctx, &http.Client{
 					Timeout: 10 * time.Second,
 					Transport: &http.Transport{

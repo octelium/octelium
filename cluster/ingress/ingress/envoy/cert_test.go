@@ -100,10 +100,11 @@ func TestGetCerts(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := s.getCerts(tc.items)
-			require.Len(t, got, len(tc.want))
-			for i := range got {
-				assert.Same(t, tc.want[i], got[i])
+			require.Len(t, got.items, len(tc.want))
+			for i := range got.items {
+				assert.Same(t, tc.want[i], got.items[i])
 			}
+			s.setCerts(got)
 		})
 	}
 
@@ -111,7 +112,9 @@ func TestGetCerts(t *testing.T) {
 		s := newTstServer(t, nil)
 		s.hasFrontProxy = true
 		items := []*corev1.Secret{badFirst, second}
-		assert.Equal(t, items, s.getCerts(items))
+		got := s.getCerts(items)
+		assert.Equal(t, items, got.items)
+		s.setCerts(got)
 		assert.Empty(t, s.certs)
 	})
 }

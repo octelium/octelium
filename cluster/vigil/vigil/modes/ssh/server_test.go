@@ -598,8 +598,8 @@ func TestServer(t *testing.T) {
 		c.Close()
 	}
 
-	assert.Equal(t, 1.0, metricsReader.GetValue(metrics.AccessDecisions.Definition, metrics.AttrDecision.String(metrics.DecisionUnauthenticated)))
-	assert.Equal(t, float64(len(ssh.InsecureAlgorithms().KeyExchanges)), metricsReader.GetValue(metrics.AccessConnectionRejections.Definition, metrics.AttrReason.String(metrics.ConnectionRejectionReasonHandshake)))
+	assert.Equal(t, 1.0, metricsReader.GetValue(metrics.AccessDecisions.Definition, metrics.AttrReason.String(metrics.DecisionReasonUnauthenticated)))
+	assert.Equal(t, float64(len(ssh.InsecureAlgorithms().KeyExchanges)), metricsReader.GetValue(metrics.AccessRejections.Definition, metrics.AttrReason.String(metrics.AccessRejectionReasonHandshake)))
 
 	usr, err := tstuser.NewUser(fakeC.OcteliumC, adminSrv, usrSrv, nil)
 	assert.Nil(t, err)
@@ -697,7 +697,7 @@ func TestServer(t *testing.T) {
 	}, 5*time.Second, 50*time.Millisecond)
 	assert.Equal(t, 0.0, metricsReader.GetValue(metrics.AccessSessionActive.Definition))
 	assert.Equal(t, 1.0, metricsReader.GetValue(metrics.AccessDecisions.Definition, metrics.AttrDecision.String(metrics.DecisionAllowed)))
-	assert.Equal(t, 1.0, metricsReader.GetValue(metrics.UpstreamRequests.Definition, metrics.AttrOutcome.String(metrics.OutcomeSuccess)))
+	assert.Equal(t, 1.0, metricsReader.GetValue(metrics.UpstreamOperations.Definition, metrics.AttrOutcome.String(metrics.OutcomeSuccess)))
 	assert.Equal(t, 1.0, metricsReader.GetValue(metrics.SSHChannels.Definition,
 		metrics.AttrSSHChannelType.String("session"),
 		metrics.AttrOutcome.String(metrics.OutcomeSuccess)))

@@ -182,7 +182,9 @@ func (wg *Wg) enqueue(typ opType, sess *corev1.Session) error {
 	case <-wg.doneCh:
 		return errors.Errorf("The wg controller is closed")
 	case <-timer.C:
-		return errors.Errorf("Timed out while enqueuing the wg operation")
+		err := errors.Errorf("Timed out while enqueuing the wg operation")
+		recordOperation(context.Background(), typ.getOperation(), err)
+		return err
 	}
 
 	select {
@@ -507,8 +509,7 @@ func (wg *Wg) runFirewallLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-time.After(firewallCheckPeriod):
-			if err := ensureFirewall(wg.gw, wg.cc); err != nil {
-				recordOperation(ctx, metrics.TunnelOperationRestoreFirewall, err)
+			if err := ensureFirewall(ctx, wg.gw, wg.cc); err != nil {
 				zap.L().Warn("Could not ensure the WireGuard firewall rules", zap.Error(err))
 			}
 

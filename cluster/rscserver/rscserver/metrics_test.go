@@ -286,8 +286,8 @@ func TestObserveMetrics(t *testing.T) {
 
 	assert.Equal(t, 0.0, r.GetValue(metrics.StorageConnectionActive.Definition))
 	assert.Equal(t, 32.0, r.GetValue(metrics.StorageConnectionLimit.Definition))
-	assert.Len(t, r.ListPoints(metrics.EventSubscriberActive.Definition), 1)
-	assert.Equal(t, 0.0, r.GetValue(metrics.EventSubscriberActive.Definition))
+	assert.Len(t, r.ListPoints(metrics.ResourceEventSubscriberActive.Definition), 1)
+	assert.Equal(t, 0.0, r.GetValue(metrics.ResourceEventSubscriberActive.Definition))
 
 	conn, err := srv.db.Conn(ctx)
 	require.Nil(t, err)
@@ -301,12 +301,12 @@ func TestObserveMetrics(t *testing.T) {
 		require.Nil(t, err)
 		subs = append(subs, sub)
 	}
-	assert.Equal(t, 3.0, r.GetValue(metrics.EventSubscriberActive.Definition))
+	assert.Equal(t, 3.0, r.GetValue(metrics.ResourceEventSubscriberActive.Definition))
 	for _, sub := range subs {
 		srv.eventHub.unsubscribe(sub)
 	}
-	assert.Equal(t, 0.0, r.GetValue(metrics.EventSubscriberActive.Definition))
-	assert.Empty(t, r.ListPoints(metrics.EventSubscriberClosures.Definition))
+	assert.Equal(t, 0.0, r.GetValue(metrics.ResourceEventSubscriberActive.Definition))
+	assert.Empty(t, r.ListPoints(metrics.ResourceEventSubscriberClosures.Definition))
 }
 
 func TestSecretManagerMetrics(t *testing.T) {
@@ -363,7 +363,7 @@ func TestSecretManagerMetrics(t *testing.T) {
 	require.Nil(t, err)
 	assert.Equal(t, 1, r.GetCount(metrics.RPCClientCallDuration.Definition,
 		metrics.AttrRPCMethod.String("octelium.api.cluster.secretman.v1.MainService/SetSecret"),
-		metrics.AttrRPCResponseStatusCode.String("OK")))
+		metrics.AttrRPCStatusCode.String("OK")))
 }
 
 func TestPostgresOperationMetrics(t *testing.T) {
@@ -743,7 +743,7 @@ func TestEventMetrics(t *testing.T) {
 		fn     func(t *testing.T, h *eventHub, kind string)
 	}{
 		{
-			reason: metrics.EventSubscriberClosureReasonQueueFull,
+			reason: metrics.ResourceEventSubscriberClosureReasonQueueFull,
 			fn: func(t *testing.T, h *eventHub, kind string) {
 				for i := range watchQueueSize + 10 {
 					h.dispatch(getRscStreamKey(api, version, kind), fmt.Sprintf("1-%d", i+1),
@@ -752,7 +752,7 @@ func TestEventMetrics(t *testing.T) {
 			},
 		},
 		{
-			reason: metrics.EventSubscriberClosureReasonGap,
+			reason: metrics.ResourceEventSubscriberClosureReasonGap,
 			fn: func(t *testing.T, h *eventHub, kind string) {
 				h.setCursor(getRscStreamKey(api, version, kind), "1-1")
 				h.checkGaps(ctx)
@@ -760,7 +760,7 @@ func TestEventMetrics(t *testing.T) {
 			},
 		},
 		{
-			reason: metrics.EventSubscriberClosureReasonGap,
+			reason: metrics.ResourceEventSubscriberClosureReasonGap,
 			fn: func(t *testing.T, h *eventHub, kind string) {
 				h.setCursor(getRscStreamKey(api, version, kind), "1-1")
 				require.Nil(t, (&Server{redisC: redisC}).publishMessage(ctx, api, version, kind,
@@ -769,7 +769,7 @@ func TestEventMetrics(t *testing.T) {
 			},
 		},
 		{
-			reason: metrics.EventSubscriberClosureReasonPublishFailure,
+			reason: metrics.ResourceEventSubscriberClosureReasonPublishFailure,
 			fn: func(t *testing.T, h *eventHub, kind string) {
 				srv := &Server{redisC: newUnreachableRedisClient(), eventHub: h}
 				require.NotNil(t, srv.publishWatchEvent(ctx, api, version, kind,
@@ -777,7 +777,7 @@ func TestEventMetrics(t *testing.T) {
 			},
 		},
 		{
-			reason: metrics.EventSubscriberClosureReasonOther,
+			reason: metrics.ResourceEventSubscriberClosureReasonOther,
 			fn: func(t *testing.T, h *eventHub, kind string) {
 				require.Nil(t, redisC.XAdd(ctx, &redis.XAddArgs{
 					Stream: getRscStreamKey(api, version, kind),
@@ -815,7 +815,7 @@ func TestEventMetrics(t *testing.T) {
 				h.unsubscribe(sub)
 			}
 
-			points := r.ListPoints(metrics.EventSubscriberClosures.Definition)
+			points := r.ListPoints(metrics.ResourceEventSubscriberClosures.Definition)
 			if tc.reason == "" {
 				assert.Empty(t, points)
 				return
@@ -831,8 +831,8 @@ func TestEventMetrics(t *testing.T) {
 			assert.Equal(t, attribute.NewSet(append(attrs, metrics.AttrReason.String(tc.reason))...),
 				points[0].Attributes)
 
-			points = r.ListPoints(metrics.EventPublishFailures.Definition)
-			if tc.reason != metrics.EventSubscriberClosureReasonPublishFailure {
+			points = r.ListPoints(metrics.ResourceEventPublishFailures.Definition)
+			if tc.reason != metrics.ResourceEventSubscriberClosureReasonPublishFailure {
 				assert.Empty(t, points)
 				return
 			}
@@ -933,7 +933,7 @@ func TestShutdown(t *testing.T) {
 			case <-time.After(2 * time.Second):
 				require.FailNow(t, "The Watch is still open")
 			}
-			assert.Empty(t, r.ListPoints(metrics.EventSubscriberClosures.Definition))
+			assert.Empty(t, r.ListPoints(metrics.ResourceEventSubscriberClosures.Definition))
 
 			_, err = subscription.Recv()
 			assert.Equal(t, codes.Unavailable, status.Code(err), "%+v", err)

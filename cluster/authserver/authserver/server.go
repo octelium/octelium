@@ -97,6 +97,12 @@ type server struct {
 
 	authEvents *authevents.Publisher
 
+	providersC struct {
+		sync.Mutex
+		requested atomic.Uint64
+		applied   uint64
+	}
+
 	failingProviders atomic.Int64
 
 	grpcSrv *grpc.Server
@@ -317,6 +323,25 @@ func (s *server) getTemplateGlobals() *templateGlobals {
 }
 
 func (s *server) setIdentityProviders(ctx context.Context) error {
+	requested := s.providersC.requested.Add(1)
+
+	s.providersC.Lock()
+	defer s.providersC.Unlock()
+
+	if s.providersC.applied >= requested {
+		return nil
+	}
+
+	latest := s.providersC.requested.Load()
+	if err := s.doSetIdentityProviders(ctx); err != nil {
+		return err
+	}
+	s.providersC.applied = latest
+
+	return nil
+}
+
+func (s *server) doSetIdentityProviders(ctx context.Context) error {
 
 	clusterCfg, err := s.octeliumC.CoreV1Utils().GetClusterConfig(ctx)
 	if err != nil {

@@ -85,7 +85,7 @@ func newTstDctx(t *testing.T, skipRecording bool) *dctx {
 		i: &corev1.RequestContext{
 			Service: svc,
 		},
-		metrics: metricutils.NewServiceMetrics(svc),
+		metrics: metricutils.NewServiceMetrics(func() *corev1.Service { return svc }),
 		recordOpts: recordOpts{
 			skipRecording: skipRecording,
 		},

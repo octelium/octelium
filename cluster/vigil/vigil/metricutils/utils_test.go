@@ -58,6 +58,14 @@ func newTestSvc(mode corev1.Service_Spec_Mode) *corev1.Service {
 	}
 }
 
+func newTestMetrics(mode corev1.Service_Spec_Mode) *ServiceMetrics {
+	svc := newTestSvc(mode)
+
+	return NewServiceMetrics(func() *corev1.Service {
+		return svc
+	})
+}
+
 func getAttributes(point *metricstest.Point) map[string]string {
 	ret := make(map[string]string)
 	for _, attr := range point.Attributes.ToSlice() {
@@ -111,12 +119,12 @@ func TestBoundedValues(t *testing.T) {
 
 func TestServiceMetricsAttributes(t *testing.T) {
 	reader := metricstest.New(t)
-	m := NewServiceMetrics(newTestSvc(corev1.Service_Spec_TCP))
+	m := newTestMetrics(corev1.Service_Spec_TCP)
 
 	startedAt := time.Now().Add(-90 * time.Second)
 	m.AtRequestStart()
 	m.AtSessionStart()
-	m.AddConnectionRejection(metrics.ConnectionRejectionReasonHandshake)
+	m.AddRejection(metrics.AccessRejectionReasonHandshake)
 	m.AddUpstreamFailover("default", "STATUS_CODE")
 	m.AddPluginResult("LUA", metrics.PluginLegRequest, metrics.PluginResultPassed)
 
@@ -141,7 +149,7 @@ func TestServiceMetricsAttributes(t *testing.T) {
 		{def: metrics.AccessSessionActive.Definition},
 		{def: metrics.AccessSessionDuration.Definition, val: 90},
 		{
-			def: metrics.AccessConnectionRejections.Definition,
+			def: metrics.AccessRejections.Definition,
 			val: 1,
 			attrs: map[string]string{
 				"octelium.reason": "HANDSHAKE",
@@ -187,7 +195,7 @@ func TestServiceMetricsTransferred(t *testing.T) {
 
 	t.Run("TCP", func(t *testing.T) {
 		reader := metricstest.New(t)
-		m := NewServiceMetrics(newTestSvc(corev1.Service_Spec_TCP))
+		m := newTestMetrics(corev1.Service_Spec_TCP)
 
 		n, err := BytesWriter(m.AddSentBytes).Write(make([]byte, 100))
 		assert.Nil(t, err)
@@ -204,7 +212,7 @@ func TestServiceMetricsTransferred(t *testing.T) {
 
 	t.Run("UDP", func(t *testing.T) {
 		reader := metricstest.New(t)
-		m := NewServiceMetrics(newTestSvc(corev1.Service_Spec_UDP))
+		m := newTestMetrics(corev1.Service_Spec_UDP)
 
 		m.AddSentPacket(100)
 		m.AddSentPacket(0)
@@ -218,11 +226,25 @@ func TestServiceMetricsTransferred(t *testing.T) {
 
 	t.Run("Reload", func(t *testing.T) {
 		reader := metricstest.New(t)
-		svc := newTestSvc(corev1.Service_Spec_TCP)
-		NewServiceMetrics(svc).AddSentBytes(100)
-		NewServiceMetrics(svc).AddSentBytes(20)
+		newTestMetrics(corev1.Service_Spec_TCP).AddSentBytes(100)
+		newTestMetrics(corev1.Service_Spec_TCP).AddSentBytes(20)
 
 		assert.Equal(t, 120.0, reader.GetValue(metrics.AccessIO.Definition, transmitAttr))
+		assert.Len(t, reader.ListPoints(metrics.AccessIO.Definition, transmitAttr), 1)
+	})
+
+	t.Run("ReloadMode", func(t *testing.T) {
+		reader := metricstest.New(t)
+		newTestMetrics(corev1.Service_Spec_TCP).AddSentBytes(100)
+		newTestMetrics(corev1.Service_Spec_HTTP).AddSentBytes(20)
+
+		for mode, val := range map[corev1.Service_Spec_Mode]float64{
+			corev1.Service_Spec_TCP:  100,
+			corev1.Service_Spec_HTTP: 20,
+		} {
+			assert.Equal(t, val, reader.GetValue(metrics.AccessIO.Definition, transmitAttr,
+				metrics.AttrServiceMode.String(mode.String())), mode.String())
+		}
 	})
 }
 
@@ -241,7 +263,7 @@ func TestServiceMetricsActive(t *testing.T) {
 	} {
 		t.Run(tc.mode.String(), func(t *testing.T) {
 			reader := metricstest.New(t)
-			NewServiceMetrics(newTestSvc(tc.mode))
+			newTestMetrics(tc.mode)
 
 			assert.Len(t, reader.ListPoints(metrics.AccessRequestActive.Definition), tc.requests)
 			assert.Len(t, reader.ListPoints(metrics.AccessSessionActive.Definition), tc.sessions)
@@ -259,7 +281,7 @@ func TestServiceMetricsNil(t *testing.T) {
 	m.AddReceivedBytes(1)
 	m.AddSentPacket(1)
 	m.AddReceivedPacket(1)
-	m.AddConnectionRejection(metrics.ConnectionRejectionReasonHandshake)
+	m.AddRejection(metrics.AccessRejectionReasonHandshake)
 	m.AddUpstreamFailover("default", "STATUS_CODE")
 	m.AddPluginResult("LUA", metrics.PluginLegRequest, metrics.PluginResultPassed)
 	m.AddDecision(metrics.AccessStageRequest, nil, nil)
@@ -268,7 +290,7 @@ func TestServiceMetricsNil(t *testing.T) {
 	m.AddUpstreamResult(time.Now(), nil)
 
 	assert.Empty(t, reader.ListPoints(metrics.AccessDecisions.Definition))
-	assert.Empty(t, reader.ListPoints(metrics.UpstreamRequests.Definition))
+	assert.Empty(t, reader.ListPoints(metrics.UpstreamOperations.Definition))
 }
 
 func TestAddDecision(t *testing.T) {
@@ -292,29 +314,36 @@ func TestAddDecision(t *testing.T) {
 		})
 	}
 
+	withType := func(reason *corev1.AccessLog_Entry_Common_Reason,
+		typ corev1.AccessLog_Entry_Common_Reason_Type) *corev1.AccessLog_Entry_Common_Reason {
+		reason.Type = typ
+		return reason
+	}
+
 	for _, tc := range []struct {
 		name     string
 		resp     *coctovigilv1.AuthenticateAndAuthorizeResponse
 		err      error
 		decision string
 		reason   string
+		source   string
 	}{
 		{
 			name:     "Error",
 			err:      errors.New("error"),
-			decision: metrics.DecisionError,
+			decision: metrics.DecisionDenied,
 			reason:   metrics.DecisionReasonAuthorizationError,
 		},
 		{
 			name:     "Unavailable",
 			err:      status.Error(codes.Unavailable, "unavailable"),
-			decision: metrics.DecisionError,
+			decision: metrics.DecisionDenied,
 			reason:   metrics.DecisionReasonAuthorizationUnavailable,
 		},
 		{
 			name:     "DeadlineExceeded",
 			err:      errors.Wrap(context.DeadlineExceeded, "timeout"),
-			decision: metrics.DecisionError,
+			decision: metrics.DecisionDenied,
 			reason:   metrics.DecisionReasonAuthorizationUnavailable,
 		},
 		{
@@ -349,7 +378,14 @@ func TestAddDecision(t *testing.T) {
 		{
 			name:     "Unauthenticated",
 			resp:     &coctovigilv1.AuthenticateAndAuthorizeResponse{},
-			decision: metrics.DecisionUnauthenticated,
+			decision: metrics.DecisionDenied,
+			reason:   metrics.DecisionReasonUnauthenticated,
+		},
+		{
+			name:     "UnauthenticatedError",
+			err:      status.Error(codes.Unauthenticated, "Session UID not Found"),
+			decision: metrics.DecisionDenied,
+			reason:   metrics.DecisionReasonUnauthenticated,
 		},
 		{
 			name: "SessionNotUsable",
@@ -404,21 +440,55 @@ func TestAddDecision(t *testing.T) {
 				}),
 			},
 			decision: metrics.DecisionDenied,
-			reason:   metrics.DecisionReasonPolicyMatchRiskResponse,
+			reason:   "POLICY_MATCH",
+			source:   metrics.DecisionSourceRiskResponse,
+		},
+		{
+			name: "RiskResponseStepUp",
+			resp: &coctovigilv1.AuthenticateAndAuthorizeResponse{
+				IsAuthenticated: true,
+				AuthorizationDecisionReason: withType(inlinePolicyMatch(&metav1.ObjectReference{
+					ApiVersion: riskAPIVersion, Kind: riskKindResponseAction,
+				}), corev1.AccessLog_Entry_Common_Reason_STEP_UP_REQUIRED),
+			},
+			decision: metrics.DecisionDenied,
+			reason:   "STEP_UP_REQUIRED",
+			source:   metrics.DecisionSourceRiskResponse,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reader := metricstest.New(t)
-			m := NewServiceMetrics(newTestSvc(corev1.Service_Spec_HTTP))
+			m := newTestMetrics(corev1.Service_Spec_HTTP)
 			m.AddDecision(metrics.AccessStageRequest, tc.resp, tc.err)
 			assertDecision(t, reader, metrics.AccessStageRequest, tc.decision, tc.reason)
+
+			source, _ := reader.ListPoints(metrics.AccessDecisions.Definition)[0].Attributes.Value(
+				metrics.AttrDecisionSource)
+			assert.Equal(t, tc.source, source.AsString())
 		})
 	}
 }
 
+func TestAddDecisionAnonymous(t *testing.T) {
+	reader := metricstest.New(t)
+	svc := newTestSvc(corev1.Service_Spec_HTTP)
+	m := NewServiceMetrics(func() *corev1.Service { return svc })
+	resp := &coctovigilv1.AuthenticateAndAuthorizeResponse{IsAuthorized: true}
+
+	m.AddDecision(metrics.AccessStageRequest, resp, nil)
+	svc = newTestSvc(corev1.Service_Spec_HTTP)
+	svc.Spec.IsAnonymous = true
+	for range 2 {
+		m.AddDecision(metrics.AccessStageRequest, resp, nil)
+	}
+
+	assert.Equal(t, 1.0, reader.GetValue(metrics.AccessDecisions.Definition, metrics.AttrServiceAnonymous.Bool(false)))
+	assert.Equal(t, 2.0, reader.GetValue(metrics.AccessDecisions.Definition, metrics.AttrServiceAnonymous.Bool(true)))
+}
+
 func TestAddDecisionCanceled(t *testing.T) {
 	reader := metricstest.New(t)
-	m := NewServiceMetrics(newTestSvc(corev1.Service_Spec_HTTP))
+	m := newTestMetrics(corev1.Service_Spec_HTTP)
 	for _, err := range []error{
 		context.Canceled,
 		errors.Wrap(context.Canceled, "wrapped"),
@@ -465,16 +535,16 @@ func TestAddCommandDecision(t *testing.T) {
 		{name: "Denied", reason: noPolicyMatch, decision: metrics.DecisionDenied, outReason: "NO_POLICY_MATCH"},
 		{
 			name: "Unavailable", err: status.Error(codes.Unavailable, "error"),
-			decision: metrics.DecisionError, outReason: metrics.DecisionReasonAuthorizationUnavailable,
+			decision: metrics.DecisionDenied, outReason: metrics.DecisionReasonAuthorizationUnavailable,
 		},
 		{
 			name: "Error", err: errors.New("error"),
-			decision: metrics.DecisionError, outReason: metrics.DecisionReasonAuthorizationError,
+			decision: metrics.DecisionDenied, outReason: metrics.DecisionReasonAuthorizationError,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reader := metricstest.New(t)
-			m := NewServiceMetrics(newTestSvc(corev1.Service_Spec_POSTGRES))
+			m := newTestMetrics(corev1.Service_Spec_POSTGRES)
 			m.AddCommandDecision(tc.isAuthorized, tc.reason, tc.err)
 			assertDecision(t, reader, metrics.AccessStageCommand, tc.decision, tc.outReason)
 		})
@@ -493,16 +563,16 @@ func TestAddPostAuthorizeDecision(t *testing.T) {
 		{name: "Reason", reason: "SANDBOX_NOT_READY", decision: metrics.DecisionDenied, outReason: "SANDBOX_NOT_READY"},
 		{
 			name: "Unavailable", err: status.Error(codes.Unavailable, "error"),
-			decision: metrics.DecisionError, outReason: metrics.DecisionReasonAuthorizationUnavailable,
+			decision: metrics.DecisionDenied, outReason: metrics.DecisionReasonAuthorizationUnavailable,
 		},
 		{
 			name: "Error", err: errors.New("error"),
-			decision: metrics.DecisionError, outReason: metrics.DecisionReasonAuthorizationError,
+			decision: metrics.DecisionDenied, outReason: metrics.DecisionReasonAuthorizationError,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			reader := metricstest.New(t)
-			m := NewServiceMetrics(newTestSvc(corev1.Service_Spec_SSH))
+			m := newTestMetrics(corev1.Service_Spec_SSH)
 			m.AddPostAuthorizeDecision(metrics.AccessStageConnection, tc.reason, tc.err)
 			assertDecision(t, reader, metrics.AccessStageConnection, tc.decision, tc.outReason)
 		})
@@ -511,7 +581,7 @@ func TestAddPostAuthorizeDecision(t *testing.T) {
 
 func TestAddUpstreamResult(t *testing.T) {
 	reader := metricstest.New(t)
-	m := NewServiceMetrics(newTestSvc(corev1.Service_Spec_HTTP))
+	m := newTestMetrics(corev1.Service_Spec_HTTP)
 
 	m.AddUpstreamResultDuration(2*time.Second, nil)
 	m.AddUpstreamResultDuration(time.Second, errors.Wrap(context.Canceled, "canceled"))
@@ -528,13 +598,13 @@ func TestAddUpstreamResult(t *testing.T) {
 	} {
 		outcomeAttr := metrics.AttrOutcome.String(tc.outcome)
 
-		points := reader.ListPoints(metrics.UpstreamRequests.Definition, outcomeAttr)
+		points := reader.ListPoints(metrics.UpstreamOperations.Definition, outcomeAttr)
 		if assert.Len(t, points, 1, tc.outcome) {
 			assert.Equal(t, 1.0, points[0].Value)
 			assert.Equal(t, tc.reason, getAttributes(points[0])[string(metrics.AttrReason)])
 		}
 
-		points = reader.ListPoints(metrics.UpstreamDuration.Definition, outcomeAttr)
+		points = reader.ListPoints(metrics.UpstreamOperationDuration.Definition, outcomeAttr)
 		if assert.Len(t, points, 1, tc.outcome) {
 			assert.Equal(t, tc.sum, points[0].Value)
 			assert.False(t, points[0].Attributes.HasValue(attribute.Key("octelium.reason")))

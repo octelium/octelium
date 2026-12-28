@@ -281,24 +281,30 @@ func (c *dctx) startDownstreamLoop(ctx context.Context) {
 					continue
 				}
 
+				if pkt.isChangeUser() {
+					c.addCommand(mysqlCommandName(pkt), metrics.DecisionDenied)
+					c.setLog(pkt, false, &corev1.AccessLog_Entry_Common_Reason{
+						Type: corev1.AccessLog_Entry_Common_Reason_NO_POLICY_MATCH,
+					})
+					c.downstreamCh <- errors.Errorf("Cannot change user")
+					return
+				}
+
 				proceed, reason, err := c.authorizeCommand(ctx, pkt)
 				if err != nil {
-					c.addCommand(mysqlCommandName(pkt), metrics.DecisionError)
+					if ctx.Err() == nil {
+						c.addCommand(mysqlCommandName(pkt), metrics.DecisionDenied)
+					}
 					c.downstreamCh <- err
 					return
 				}
 
 				c.setLog(pkt, proceed, reason)
 
-				switch {
-				case pkt.isQuit():
+				if pkt.isQuit() {
 					zap.L().Debug("Got quit msg. Exiting...")
 					c.addCommand(mysqlCommandName(pkt), metrics.DecisionAllowed)
 					c.downstreamCh <- nil
-					return
-				case pkt.isChangeUser():
-					c.addCommand(mysqlCommandName(pkt), metrics.DecisionDenied)
-					c.downstreamCh <- errors.Errorf("Cannot change user")
 					return
 				}
 

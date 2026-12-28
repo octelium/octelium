@@ -35,9 +35,12 @@ import (
 	"github.com/octelium/octelium/cluster/common/metrics/metricstest"
 	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/metricutils"
+	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/octelium/octelium/pkg/utils/utilrand"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
+	sdklog "go.opentelemetry.io/otel/sdk/log"
 )
 
 func newTestFullPacket(seq byte, typ byte) []byte {
@@ -237,7 +240,7 @@ func TestDownstreamLoopMultiPacket(t *testing.T) {
 		downstreamConnSQL: &server.Conn{Conn: packet.NewConn(downstreamConn)},
 		upstreamConnSQL:   packet.NewConn(upstreamConn),
 		downstreamCh:      make(chan error, 1),
-		metrics:           metricutils.NewServiceMetrics(svc),
+		metrics:           metricutils.NewServiceMetrics(func() *corev1.Service { return svc }),
 	}
 
 	go c.startDownstreamLoop(ctx)
@@ -289,6 +292,92 @@ func TestDownstreamLoopMultiPacket(t *testing.T) {
 	assert.Empty(t, metricsReader.ListPoints(metrics.AccessDecisions.Definition))
 }
 
+type tstLogProcessor struct {
+	records chan *corev1.AccessLog
+}
+
+func (p *tstLogProcessor) Enabled(ctx context.Context, param sdklog.EnabledParameters) bool {
+	return true
+}
+
+func (p *tstLogProcessor) OnEmit(ctx context.Context, record *sdklog.Record) error {
+	logE := &corev1.AccessLog{}
+	if err := pbutils.UnmarshalJSONStrict([]byte(record.Body().String()), logE); err != nil {
+		return err
+	}
+	p.records <- logE
+	return nil
+}
+
+func (p *tstLogProcessor) Shutdown(ctx context.Context) error {
+	return nil
+}
+
+func (p *tstLogProcessor) ForceFlush(ctx context.Context) error {
+	return nil
+}
+
+func newTestLogRecorder(t *testing.T) <-chan *corev1.AccessLog {
+	t.Helper()
+
+	previous := otel.GetLoggerProvider()
+	processor := &tstLogProcessor{records: make(chan *corev1.AccessLog, 16)}
+	provider := sdklog.NewLoggerProvider(sdklog.WithProcessor(processor))
+	otel.SetLoggerProvider(provider)
+	t.Cleanup(func() {
+		otel.SetLoggerProvider(previous)
+		assert.Nil(t, provider.Shutdown(context.Background()))
+	})
+
+	return processor.records
+}
+
+func TestDownstreamLoopChangeUser(t *testing.T) {
+	svc := &corev1.Service{
+		Metadata: &metav1.Metadata{Name: "mysql.default", Uid: vutils.UUIDv4()},
+		Spec:     &corev1.Service_Spec{Mode: corev1.Service_Spec_MYSQL},
+		Status: &corev1.Service_Status{
+			NamespaceRef: &metav1.ObjectReference{Name: "default"},
+			RegionRef:    &metav1.ObjectReference{},
+		},
+	}
+	metricsReader := metricstest.New(t)
+	records := newTestLogRecorder(t)
+
+	downstreamConn, downstreamClient := net.Pipe()
+	defer downstreamClient.Close()
+	c := &dctx{
+		id:                vutils.GenerateLogID(),
+		reqCtx:            &corev1.RequestContext{Service: svc},
+		downstreamConnSQL: &server.Conn{Conn: packet.NewConn(downstreamConn)},
+		downstreamCh:      make(chan error, 1),
+		metrics:           metricutils.NewServiceMetrics(func() *corev1.Service { return svc }),
+	}
+	go c.startDownstreamLoop(t.Context())
+
+	assert.Nil(t, downstreamClient.SetDeadline(time.Now().Add(30*time.Second)))
+	_, err := downstreamClient.Write(newPacket(0, []byte{mysql.COM_CHANGE_USER, 'r', 'o', 'o', 't', 0}))
+	assert.Nil(t, err)
+
+	select {
+	case err := <-c.downstreamCh:
+		assert.ErrorContains(t, err, "Cannot change user")
+	case <-time.After(30 * time.Second):
+		t.Fatal("the downstreamLoop never exited")
+	}
+
+	assert.Equal(t, 1.0, metricsReader.GetValue(metrics.DBCommands.Definition,
+		metrics.AttrDBCommand.String("CHANGE_USER"),
+		metrics.AttrDecision.String(metrics.DecisionDenied)))
+	assert.Equal(t, 1.0, metricsReader.GetValue(metrics.DBCommands.Definition))
+
+	require.Len(t, records, 1)
+	logE := <-records
+	assert.Equal(t, corev1.AccessLog_Entry_Info_MySQL_CHANGE_USER, logE.Entry.Info.GetMysql().Type)
+	assert.Equal(t, corev1.AccessLog_Entry_Common_DENIED, logE.Entry.Common.Status)
+	assert.Equal(t, corev1.AccessLog_Entry_Common_Reason_NO_POLICY_MATCH, logE.Entry.Common.Reason.GetType())
+}
+
 func TestAuthorizeCommandNotEvaluated(t *testing.T) {
 	metricsReader := metricstest.New(t)
 	svc := &corev1.Service{
@@ -309,7 +398,7 @@ func TestAuthorizeCommandNotEvaluated(t *testing.T) {
 				},
 			},
 		},
-		metrics: metricutils.NewServiceMetrics(svc),
+		metrics: metricutils.NewServiceMetrics(func() *corev1.Service { return svc }),
 	}
 	assert.True(t, c.isAuthorizingCommands())
 

@@ -82,8 +82,9 @@ type Server struct {
 	vCache    *vcache.Cache
 	lbManager *loadbalancer.LBManager
 
-	lis     net.Listener
-	httpSrv *http.Server
+	lis              net.Listener
+	httpSrv          *http.Server
+	cancelRequestsFn context.CancelFunc
 
 	mu        sync.Mutex
 	isClosed  bool
@@ -114,7 +115,7 @@ func New(ctx context.Context, opts *modes.Opts) (*Server, error) {
 	}
 
 	var err error
-	ret.metricsStore = metricutils.NewServiceMetrics(opts.VCache.GetService())
+	ret.metricsStore = metricutils.NewServiceMetrics(opts.VCache.GetServiceReadOnly)
 
 	cc, err := ret.octeliumC.CoreV1Utils().GetClusterConfig(ctx)
 	if err != nil {
@@ -150,12 +151,18 @@ func (s *Server) Run(ctx context.Context) error {
 		}
 	}
 
+	reqCtx, cancelRequestsFn := context.WithCancel(context.Background())
+	s.cancelRequestsFn = cancelRequestsFn
+
 	s.httpSrv = &http.Server{
 		Handler:           handler,
 		Addr:              addr,
 		ReadHeaderTimeout: readHeaderTimeout,
 		IdleTimeout:       idleTimeout,
 		MaxHeaderBytes:    maxHeaderBytes,
+		BaseContext: func(net.Listener) context.Context {
+			return reqCtx
+		},
 	}
 
 	go func() {
@@ -182,6 +189,8 @@ func (s *Server) Close() error {
 	if s.httpSrv == nil {
 		return nil
 	}
+
+	defer s.cancelRequestsFn()
 
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
 	defer cancel()

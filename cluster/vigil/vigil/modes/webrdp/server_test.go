@@ -226,7 +226,7 @@ func newServer(ctx context.Context, octeliumC octeliumc.ClientInterface, svc *co
 		vCache:       vCache,
 		lbManager:    loadbalancer.NewLbManager(octeliumC, vCache, nil),
 		secretMan:    secretMan,
-		metricsStore: metricutils.NewServiceMetrics(svc),
+		metricsStore: metricutils.NewServiceMetrics(func() *corev1.Service { return svc }),
 	}, nil
 }
 
@@ -802,11 +802,11 @@ func TestWebSocketUsesSelectedConfig(t *testing.T) {
 	default:
 	}
 
-	assert.Equal(t, 1.0, metricsReader.GetValue(cmetrics.UpstreamRequests.Definition))
-	assert.Equal(t, 1.0, metricsReader.GetValue(cmetrics.UpstreamRequests.Definition,
+	assert.Equal(t, 1.0, metricsReader.GetValue(cmetrics.UpstreamOperations.Definition))
+	assert.Equal(t, 1.0, metricsReader.GetValue(cmetrics.UpstreamOperations.Definition,
 		cmetrics.AttrOutcome.String(cmetrics.OutcomeFailure),
 		cmetrics.AttrReason.String(cmetrics.UpstreamReasonReset)))
-	assert.Equal(t, 1, metricsReader.GetCount(cmetrics.UpstreamDuration.Definition))
+	assert.Equal(t, 1, metricsReader.GetCount(cmetrics.UpstreamOperationDuration.Definition))
 }
 
 func TestWebSocketRequiresUpstreamTLSTrust(t *testing.T) {
@@ -912,7 +912,7 @@ func TestWebSocketRequiresUpstreamTLSTrust(t *testing.T) {
 	default:
 	}
 
-	assert.Equal(t, 1.0, metricsReader.GetValue(cmetrics.UpstreamRequests.Definition,
+	assert.Equal(t, 1.0, metricsReader.GetValue(cmetrics.UpstreamOperations.Definition,
 		cmetrics.AttrOutcome.String(cmetrics.OutcomeFailure),
 		cmetrics.AttrReason.String(cmetrics.UpstreamReasonTLS)))
 }

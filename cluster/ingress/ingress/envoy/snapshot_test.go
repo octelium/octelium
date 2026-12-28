@@ -49,6 +49,7 @@ type tstBackend struct {
 	grpc.ClientConnInterface
 	sync.Mutex
 	services []*corev1.Service
+	certs    []*corev1.Secret
 	fail     bool
 	count    int
 }
@@ -75,6 +76,8 @@ func (b *tstBackend) Invoke(ctx context.Context, method string, req, resp any, o
 		proto.Merge(resp.(proto.Message), &corev1.Region{Metadata: &metav1.Metadata{Uid: "region-uid"}})
 	case "ListService":
 		proto.Merge(resp.(proto.Message), &corev1.ServiceList{Items: b.services})
+	case "ListSecret":
+		proto.Merge(resp.(proto.Message), &corev1.SecretList{Items: b.certs})
 	}
 	return nil
 }
@@ -91,6 +94,12 @@ func (b *tstBackend) set(fail bool, names ...string) {
 			Status:   &corev1.Service_Status{Port: 8080, NamespaceRef: &metav1.ObjectReference{Name: "default"}},
 		})
 	}
+}
+
+func (b *tstBackend) setCerts(certs ...*corev1.Secret) {
+	b.Lock()
+	defer b.Unlock()
+	b.certs = certs
 }
 
 func (b *tstBackend) getCount() int {

@@ -575,20 +575,26 @@ func TestProviderRequestMetrics(t *testing.T) {
 			var publisher *authevents.Publisher
 			publisher.Finish(ctx, attempt, err)
 
-			assert.Equal(t, tt.success, reader.GetCount(metrics.AuthnProviderRequestDuration.Definition,
-				metrics.AttrAuthnProviderType.String("GITHUB"), metrics.AttrOutcome.String(metrics.OutcomeSuccess)))
+			assert.Equal(t, tt.success, reader.GetCount(metrics.AuthenticationProviderOperationDuration.Definition,
+				metrics.AttrAuthenticationProviderType.String("GITHUB"), metrics.AttrOutcome.String(metrics.OutcomeSuccess)))
 
 			if tt.outcome == metrics.OutcomeSuccess {
 				assert.Nil(t, err)
-				assert.Equal(t, tt.success, reader.GetCount(metrics.AuthnProviderRequestDuration.Definition))
+				assert.Equal(t, tt.success, reader.GetCount(metrics.AuthenticationProviderOperationDuration.Definition))
+				for _, operation := range []string{
+					metrics.AuthenticationProviderOperationCodeExchange, metrics.AuthenticationProviderOperationUserInfo,
+				} {
+					assert.Equal(t, 1, reader.GetCount(metrics.AuthenticationProviderOperationDuration.Definition,
+						metrics.AttrOperation.String(operation)), operation)
+				}
 				return
 			}
 
 			assert.NotNil(t, err)
-			assert.Equal(t, tt.success+1, reader.GetCount(metrics.AuthnProviderRequestDuration.Definition))
-			assert.Equal(t, 1, reader.GetCount(metrics.AuthnProviderRequestDuration.Definition,
+			assert.Equal(t, tt.success+1, reader.GetCount(metrics.AuthenticationProviderOperationDuration.Definition))
+			assert.Equal(t, 1, reader.GetCount(metrics.AuthenticationProviderOperationDuration.Definition,
 				metrics.AttrOutcome.String(tt.outcome)))
-			assert.Equal(t, float64(1), reader.GetValue(metrics.AuthnAttempts.Definition,
+			assert.Equal(t, float64(1), reader.GetValue(metrics.AuthenticationAttempts.Definition,
 				metrics.AttrOutcome.String(tt.outcome), metrics.AttrReason.String(string(tt.reason))))
 		})
 	}

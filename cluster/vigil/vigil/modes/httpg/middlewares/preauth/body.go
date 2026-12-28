@@ -334,7 +334,7 @@ func writeBodyError(ctx context.Context, w http.ResponseWriter,
 	case errors.Is(err, errBodyTimeout):
 		w.WriteHeader(http.StatusRequestTimeout)
 	case errors.Is(err, middlewares.ErrBodyMemoryExhausted):
-		serviceMetrics.AddConnectionRejection(metrics.ConnectionRejectionReasonBodyBudget)
+		serviceMetrics.AddRejection(metrics.AccessRejectionReasonBodyBudget)
 		zap.L().Warn("Could not read the request body", zap.Error(err))
 		w.Header().Set("Retry-After", "1")
 		w.WriteHeader(http.StatusServiceUnavailable)

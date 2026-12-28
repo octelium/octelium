@@ -185,10 +185,10 @@ func (c *QUICController) Run(ctx context.Context) error {
 		return err
 	}
 
+	c.isRunning.Store(true)
+
 	go c.startLoop(ctx)
 	go c.runFirewallLoop(ctx)
-
-	c.isRunning.Store(true)
 
 	zap.L().Debug("QUIC controller is now running")
 
@@ -203,8 +203,7 @@ func (c *QUICController) runFirewallLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-time.After(firewallCheckPeriod):
-			if err := ensureFirewall(c.fwRules); err != nil {
-				recordRestoreFirewall(ctx, metrics.OutcomeFailure)
+			if err := ensureFirewall(ctx, c.fwRules); err != nil {
 				zap.L().Warn("Could not ensure the QUICv0 firewall rules", zap.Error(err))
 			}
 		}
@@ -213,17 +212,15 @@ func (c *QUICController) runFirewallLoop(ctx context.Context) {
 
 func (c *QUICController) startLoop(ctx context.Context) {
 	for {
-		select {
-		case <-ctx.Done():
-			return
-		default:
-			conn, err := c.lis.Accept(ctx)
-			if err != nil {
-				time.Sleep(100 * time.Millisecond)
-				continue
+		conn, err := c.lis.Accept(ctx)
+		if err != nil {
+			if ctx.Err() == nil {
+				c.isRunning.Store(false)
+				zap.L().Error("The QUICv0 listener has stopped. Clients cannot connect anymore", zap.Error(err))
 			}
-			go c.handleConnection(ctx, conn)
+			return
 		}
+		go c.handleConnection(ctx, conn)
 	}
 }
 

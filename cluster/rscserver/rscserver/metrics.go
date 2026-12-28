@@ -46,7 +46,7 @@ func (s *Server) observeMetrics() {
 		observe(dbMaxConns)
 	})
 
-	metrics.EventSubscriberActive.Observe(func(observe metrics.ObserveFn[int64]) {
+	metrics.ResourceEventSubscriberActive.Observe(func(observe metrics.ObserveFn[int64]) {
 		observe(int64(s.eventHub.countSubscribers()))
 	})
 
@@ -95,7 +95,7 @@ func getOperationOutcome(ctx context.Context, err error) string {
 }
 
 func addEventPublishFailure(ctx context.Context, api, version, kind string) {
-	metrics.EventPublishFailures.Add(ctx, 1, getResourceAttributes(api, version, kind)...)
+	metrics.ResourceEventPublishFailures.Add(ctx, 1, getResourceAttributes(api, version, kind)...)
 }
 
 func addSubscriberClosures(streamKey string, count int, reason string) {
@@ -108,7 +108,7 @@ func addSubscriberClosures(streamKey string, count int, reason string) {
 		attrs = append(attrs, getResourceAttributes(api, version, kind)...)
 	}
 
-	metrics.EventSubscriberClosures.Add(context.Background(), int64(count), attrs...)
+	metrics.ResourceEventSubscriberClosures.Add(context.Background(), int64(count), attrs...)
 }
 
 const (

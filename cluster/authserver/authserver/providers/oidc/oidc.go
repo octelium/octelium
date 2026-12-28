@@ -29,6 +29,7 @@ import (
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/authserver/authserver/providers/utils"
 	"github.com/octelium/octelium/cluster/common/celengine"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	vutils "github.com/octelium/octelium/pkg/utils"
@@ -177,7 +178,7 @@ func (c *Connector) HandleCallback(r *http.Request,
 		return nil, errors.Errorf("No authorization code found")
 	}
 
-	token, err := utils.DoRequest(ctx, c.c, func() (*oauth2.Token, error) {
+	token, err := utils.DoRequest(ctx, c.c, metrics.AuthenticationProviderOperationCodeExchange, func() (*oauth2.Token, error) {
 		return oauth2Config.Exchange(
 			ctx,
 			code,
@@ -219,7 +220,7 @@ func (c *Connector) HandleCallback(r *http.Request,
 	if conf.UseUserInfoEndpoint {
 		zap.L().Debug("Getting userInfo endpoint")
 
-		userInfo, err := utils.DoRequest(ctx, c.c, func() (*oidc.UserInfo, error) {
+		userInfo, err := utils.DoRequest(ctx, c.c, metrics.AuthenticationProviderOperationUserInfo, func() (*oidc.UserInfo, error) {
 			return provider.UserInfo(ctx, oauth2.StaticTokenSource(token))
 		})
 		if err != nil {
@@ -314,7 +315,7 @@ func (c *Connector) AuthenticateAssertion(ctx context.Context,
 }
 
 func (c *Connector) newProvider(ctx context.Context) (*oidc.Provider, error) {
-	return utils.DoRequest(ctx, c.c, func() (*oidc.Provider, error) {
+	return utils.DoRequest(ctx, c.c, metrics.AuthenticationProviderOperationDiscovery, func() (*oidc.Provider, error) {
 		return c.doNewProvider(ctx)
 	})
 }

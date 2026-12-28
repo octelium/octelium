@@ -31,6 +31,7 @@ import (
 	"github.com/octelium/octelium/cluster/authserver/authserver/providers/utils"
 	"github.com/octelium/octelium/cluster/common/authevents"
 	"github.com/octelium/octelium/cluster/common/celengine"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	"github.com/pkg/errors"
@@ -115,7 +116,7 @@ func (c *Connector) AuthenticateAssertion(ctx context.Context, req *authv1.Authe
 
 	switch spec.Type.(type) {
 	case *corev1.IdentityProvider_Spec_OIDCIdentityToken_IssuerURL:
-		provider, err := utils.DoRequest(ctx, c.c, func() (*oidc.Provider, error) {
+		provider, err := utils.DoRequest(ctx, c.c, metrics.AuthenticationProviderOperationDiscovery, func() (*oidc.Provider, error) {
 			return oidc.NewProvider(ctx, spec.GetIssuerURL())
 		})
 		if err != nil {

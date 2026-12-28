@@ -245,12 +245,14 @@ func TestInvalidRequest(t *testing.T) {
 	}
 
 	metricsReader := metricstest.New(t)
-	srv := &Server{metricsStore: metricutils.NewServiceMetrics(&corev1.Service{
-		Metadata: &metav1.Metadata{Name: "dns.default"},
-		Spec:     &corev1.Service_Spec{Mode: corev1.Service_Spec_DNS},
-		Status: &corev1.Service_Status{
-			NamespaceRef: &metav1.ObjectReference{Name: "default"},
-		},
+	srv := &Server{metricsStore: metricutils.NewServiceMetrics(func() *corev1.Service {
+		return &corev1.Service{
+			Metadata: &metav1.Metadata{Name: "dns.default"},
+			Spec:     &corev1.Service_Spec{Mode: corev1.Service_Spec_DNS},
+			Status: &corev1.Service_Status{
+				NamespaceRef: &metav1.ObjectReference{Name: "default"},
+			},
+		}
 	})}
 
 	for _, req := range tests {
@@ -412,7 +414,7 @@ func TestServer(t *testing.T) {
 			metrics.AttrDNSResponseCode.String("REFUSED"),
 			metrics.AttrOutcome.String(metrics.OutcomeRejected)) == 1
 	}, 5*time.Second, 50*time.Millisecond)
-	assert.Equal(t, 1.0, metricsReader.GetValue(metrics.AccessDecisions.Definition, metrics.AttrDecision.String(metrics.DecisionUnauthenticated)))
+	assert.Equal(t, 1.0, metricsReader.GetValue(metrics.AccessDecisions.Definition, metrics.AttrReason.String(metrics.DecisionReasonUnauthenticated)))
 
 	usr, err := tstuser.NewUser(fakeC.OcteliumC, adminSrv, usrSrv, nil)
 	assert.Nil(t, err)
@@ -462,7 +464,7 @@ func TestServer(t *testing.T) {
 			metrics.AttrOutcome.String(metrics.OutcomeSuccess)) == 1
 	}, 5*time.Second, 50*time.Millisecond)
 	assert.Equal(t, 1.0, metricsReader.GetValue(metrics.AccessDecisions.Definition, metrics.AttrDecision.String(metrics.DecisionAllowed)))
-	assert.Equal(t, 1.0, metricsReader.GetValue(metrics.UpstreamRequests.Definition, metrics.AttrOutcome.String(metrics.OutcomeSuccess)))
+	assert.Equal(t, 1.0, metricsReader.GetValue(metrics.UpstreamOperations.Definition, metrics.AttrOutcome.String(metrics.OutcomeSuccess)))
 	assert.Equal(t, 0.0, metricsReader.GetValue(metrics.AccessRequestActive.Definition))
 
 	{

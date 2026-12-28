@@ -255,6 +255,52 @@ func TestLogProcessorShutdownTimeout(t *testing.T) {
 	assert.Equal(t, 0, getLogRecords(r, metrics.LogTypeComponent, metrics.OutcomeFailure))
 }
 
+func TestLogStatsShutdownWhileExporting(t *testing.T) {
+	r := metricstest.New(t)
+
+	s := newLogStats(metrics.LogTypeAccess, logQueueSize)
+	for range 5 {
+		assert.True(t, s.onEnqueue(t.Context()))
+	}
+	s.onDequeue(2)
+	s.onShutdown(t.Context())
+	assert.Equal(t, 5.0, r.GetValue(metrics.LogRecords.Definition,
+		metrics.AttrReason.String(metrics.LogRecordReasonExport)))
+
+	s.onExport(t.Context(), 2, nil)
+	s.onDequeue(3)
+	s.onExport(t.Context(), 3, nil)
+	assert.Equal(t, 5.0, r.GetValue(metrics.LogRecords.Definition))
+}
+
+func TestLogStatsShutdown(t *testing.T) {
+	r := metricstest.New(t)
+
+	const rounds, batches, batchSize = 500, 4, 8
+	for range rounds {
+		s := newLogStats(metrics.LogTypeAccess, logQueueSize)
+		for range batches * batchSize {
+			assert.True(t, s.onEnqueue(t.Context()))
+		}
+
+		var wg sync.WaitGroup
+		for range batches {
+			wg.Go(func() {
+				s.onDequeue(batchSize)
+				s.onExport(t.Context(), batchSize, nil)
+			})
+		}
+		wg.Go(func() {
+			s.onShutdown(t.Context())
+		})
+		wg.Wait()
+		s.onShutdown(t.Context())
+	}
+
+	assert.Equal(t, rounds*batches*batchSize, int(r.GetValue(metrics.LogRecords.Definition)),
+		"every record must be counted exactly once")
+}
+
 func BenchmarkLogProcessor(b *testing.B) {
 	metricstest.New(b)
 

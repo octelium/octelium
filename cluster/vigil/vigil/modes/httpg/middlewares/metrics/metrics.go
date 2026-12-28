@@ -43,8 +43,6 @@ const (
 	maxLLMModelValues   = 64
 
 	maxLLMTokens = 1 << 40
-
-	statusClientClosedRequest = 499
 )
 
 type middleware struct {
@@ -98,8 +96,9 @@ func (m *middleware) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	defer func() {
 		err := recover()
 
-		r.isAborted = err != nil && req.Context().Err() == nil
-		crw.start(getUnsentStatusCode(req, err), false)
+		r.isCanceled = req.Context().Err() != nil
+		r.isAborted = err != nil && !r.isCanceled
+		crw.start(getUnwrittenStatusCode(r), false)
 		r.atRequestEnd(crw.Header())
 
 		if err != nil {
@@ -113,15 +112,12 @@ func (m *middleware) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	m.next.ServeHTTP(crw, req)
 }
 
-func getUnsentStatusCode(req *http.Request, err any) int {
-	switch {
-	case req.Context().Err() != nil:
-		return statusClientClosedRequest
-	case err != nil:
-		return http.StatusInternalServerError
-	default:
-		return http.StatusOK
+func getUnwrittenStatusCode(r *recorder) int {
+	if r.isCanceled || r.isAborted {
+		return 0
 	}
+
+	return http.StatusOK
 }
 
 type recorder struct {
@@ -132,9 +128,10 @@ type recorder struct {
 	scheme             string
 	isKubernetesStream bool
 
-	statusCode int
-	isStream   bool
-	isAborted  bool
+	statusCode      int
+	streamStartedAt time.Time
+	isCanceled      bool
+	isAborted       bool
 }
 
 func (r *recorder) atResponseStart(statusCode int, hdr http.Header, isHijacked bool) {
@@ -146,18 +143,18 @@ func (r *recorder) atResponseStart(statusCode int, hdr http.Header, isHijacked b
 		return
 	}
 
-	r.isStream = true
+	r.streamStartedAt = time.Now()
 	r.recordRequest()
 	r.metrics.AtRequestEnd()
 	r.metrics.AtSessionStart()
 }
 
 func (r *recorder) atRequestEnd(hdr http.Header) {
-	if r.isStream {
-		r.metrics.AtSessionEnd(r.reqCtx.CreatedAt)
-	} else {
+	if r.streamStartedAt.IsZero() {
 		r.recordRequest()
 		r.metrics.AtRequestEnd()
+	} else {
+		r.metrics.AtSessionEnd(r.streamStartedAt)
 	}
 
 	if r.reqCtx.Service == nil || !r.reqCtx.IsAuthorized {
@@ -188,14 +185,18 @@ func (r *recorder) recordUpstream() {
 func (r *recorder) recordRequest() {
 	attrs := []attribute.KeyValue{
 		metrics.AttrHTTPRequestMethod.String(r.method),
-		metrics.AttrHTTPResponseStatusCode.Int(r.statusCode),
 		metrics.AttrURLScheme.String(r.scheme),
+	}
+	if r.isSent() {
+		attrs = append(attrs, metrics.AttrHTTPResponseStatusCode.Int(r.statusCode))
 	}
 	switch {
 	case r.statusCode >= 500:
 		attrs = append(attrs, metrics.AttrErrorType.String(strconv.Itoa(r.statusCode)))
 	case r.isAborted:
 		attrs = append(attrs, metrics.AttrErrorType.String(metrics.HTTPErrorTypeAborted))
+	case !r.isSent():
+		attrs = append(attrs, metrics.AttrErrorType.String(metrics.HTTPErrorTypeCanceled))
 	}
 
 	r.metrics.Record(metrics.HTTPServerRequestDuration, time.Since(r.reqCtx.CreatedAt), attrs...)
@@ -206,12 +207,20 @@ func (r *recorder) recordRequest() {
 	}
 }
 
+func (r *recorder) isSent() bool {
+	return r.statusCode > 0
+}
+
+func (r *recorder) isSuccess() bool {
+	return r.isSent() && r.statusCode < http.StatusBadRequest
+}
+
 func (r *recorder) recordGRPC(hdr http.Header) {
-	statusCode := getGRPCStatusCode(hdr, r.statusCode)
+	statusCode := httputils.GetGRPCStatusCode(hdr, r.statusCode, r.isCanceled)
 
 	r.metrics.Add(metrics.GRPCCalls, 1,
 		metrics.AttrRPCMethod.String(r.getGRPCMethod(statusCode)),
-		metrics.AttrRPCResponseStatusCode.String(getGRPCStatusName(statusCode)))
+		metrics.AttrRPCStatusCode.String(getGRPCStatusName(statusCode)))
 }
 
 func (r *recorder) getGRPCMethod(statusCode code.Code) string {
@@ -221,36 +230,7 @@ func (r *recorder) getGRPCMethod(statusCode code.Code) string {
 	}
 
 	return r.grpcMethods.Get(grpcI.GetServiceFullName()+"/"+grpcI.GetMethod(),
-		statusCode == code.Code_UNIMPLEMENTED)
-}
-
-func getGRPCStatusCode(hdr http.Header, httpStatusCode int) code.Code {
-	raw := hdr.Get("Grpc-Status")
-	if raw == "" {
-		raw = hdr.Get(http.TrailerPrefix + "Grpc-Status")
-	}
-
-	if ret, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 32); err == nil {
-		return code.Code(ret)
-	}
-
-	switch httpStatusCode {
-	case http.StatusBadRequest:
-		return code.Code_INTERNAL
-	case http.StatusUnauthorized:
-		return code.Code_UNAUTHENTICATED
-	case http.StatusForbidden:
-		return code.Code_PERMISSION_DENIED
-	case http.StatusNotFound:
-		return code.Code_UNIMPLEMENTED
-	case http.StatusTooManyRequests, http.StatusBadGateway,
-		http.StatusServiceUnavailable, http.StatusGatewayTimeout:
-		return code.Code_UNAVAILABLE
-	case statusClientClosedRequest:
-		return code.Code_CANCELLED
-	default:
-		return code.Code_UNKNOWN
-	}
+		statusCode != code.Code_OK)
 }
 
 func getGRPCStatusName(arg code.Code) string {
@@ -317,9 +297,8 @@ func (r *recorder) recordMCP() {
 		metrics.AttrMCPError.String(mcpError),
 	}
 	if method == mcpMethodToolsCall {
-		isKnownOnly := mcpError == metrics.MCPErrorProtocol || mcpError == metrics.MCPErrorHTTP
 		attrs = append(attrs, metrics.AttrMCPTool.String(
-			r.mcpTools.Get(r.reqCtx.MCP.GetName(), isKnownOnly)))
+			r.mcpTools.Get(r.reqCtx.MCP.GetName(), !r.isMCPToolKnown(mcpError))))
 	}
 
 	r.metrics.Add(metrics.MCPOperations, 1, attrs...)
@@ -332,10 +311,23 @@ func (r *recorder) getMCPError() string {
 		return metrics.MCPErrorProtocol
 	case resp != nil && resp.IsToolError:
 		return metrics.MCPErrorTool
-	case r.statusCode >= http.StatusBadRequest:
+	case r.isSent() && !r.isSuccess():
 		return metrics.MCPErrorHTTP
-	default:
+	case r.isSent() && ((resp != nil && resp.HasResult) || r.reqCtx.MCP.GetIsNotification()):
 		return metrics.MCPErrorNone
+	default:
+		return metrics.MCPErrorUnknown
+	}
+}
+
+func (r *recorder) isMCPToolKnown(mcpError string) bool {
+	switch mcpError {
+	case metrics.MCPErrorNone:
+		return true
+	case metrics.MCPErrorUnknown:
+		return r.isSuccess() && r.reqCtx.MCPResponse != nil && r.reqCtx.MCPResponse.IsTruncated
+	default:
+		return false
 	}
 }
 
@@ -393,7 +385,7 @@ func (r *recorder) getLLMModel() string {
 		model = r.reqCtx.LLM.GetModel()
 	}
 
-	return r.llmModels.Get(model, r.statusCode >= http.StatusBadRequest)
+	return r.llmModels.Get(model, !r.isSuccess())
 }
 
 var llmFinishReasons = []string{

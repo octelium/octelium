@@ -111,12 +111,13 @@ func (i *iptablesCtl) OnAdd(rules []fwRule) error {
 	return nil
 }
 
-func (i *iptablesCtl) Ensure(rules []fwRule) error {
+func (i *iptablesCtl) Ensure(ctx context.Context, rules []fwRule) error {
 	var isRestored bool
 
 	for _, rule := range rules {
 		exists, err := i.get(rule.isV6).Exists(tableFilter, chainForward, rule.spec...)
 		if err != nil {
+			recordFirewallOperation(ctx, metrics.TunnelOperationCheckFirewall, metrics.OutcomeFailure)
 			return err
 		}
 		if exists {
@@ -127,6 +128,7 @@ func (i *iptablesCtl) Ensure(rules []fwRule) error {
 			zap.Strings("spec", rule.spec))
 
 		if err := i.OnAdd([]fwRule{rule}); err != nil {
+			recordFirewallOperation(ctx, metrics.TunnelOperationRestoreFirewall, metrics.OutcomeFailure)
 			return err
 		}
 
@@ -134,7 +136,7 @@ func (i *iptablesCtl) Ensure(rules []fwRule) error {
 	}
 
 	if isRestored {
-		recordRestoreFirewall(context.Background(), metrics.OutcomeSuccess)
+		recordFirewallOperation(ctx, metrics.TunnelOperationRestoreFirewall, metrics.OutcomeSuccess)
 	}
 
 	return nil
@@ -205,13 +207,14 @@ func setFirewall(rules []fwRule) error {
 	return ipt.OnAdd(rules)
 }
 
-func ensureFirewall(rules []fwRule) error {
+func ensureFirewall(ctx context.Context, rules []fwRule) error {
 	ipt, err := newIPTables()
 	if err != nil {
+		recordFirewallOperation(ctx, metrics.TunnelOperationCheckFirewall, metrics.OutcomeFailure)
 		return err
 	}
 
-	return ipt.Ensure(rules)
+	return ipt.Ensure(ctx, rules)
 }
 
 func unsetFirewall(rules []fwRule) {

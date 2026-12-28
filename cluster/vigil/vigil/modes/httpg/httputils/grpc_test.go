@@ -17,10 +17,12 @@
 package httputils
 
 import (
+	"net/http"
 	"testing"
 
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/stretchr/testify/assert"
+	"google.golang.org/genproto/googleapis/rpc/code"
 )
 
 func TestGetGRPCInfo(t *testing.T) {
@@ -89,4 +91,51 @@ func TestGRPCInfoRejectsEmptyComponents(t *testing.T) {
 			assert.Nil(t, got)
 		})
 	}
+}
+
+func TestGetGRPCStatusCode(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		hdr        map[string]string
+		statusCode int
+		isCanceled bool
+		want       code.Code
+	}{
+		{name: "Header", hdr: map[string]string{"Grpc-Status": "7"}, statusCode: 200, want: code.Code_PERMISSION_DENIED},
+		{name: "Trailer", hdr: map[string]string{http.TrailerPrefix + "Grpc-Status": "8"}, statusCode: 200, want: code.Code_RESOURCE_EXHAUSTED},
+		{name: "Spaces", hdr: map[string]string{"Grpc-Status": " 0 "}, statusCode: 200, want: code.Code_OK},
+		{name: "StatusBeforeCancel", hdr: map[string]string{"Grpc-Status": "0"}, statusCode: 200, isCanceled: true, want: code.Code_OK},
+		{name: "StatusBeforeHTTP", hdr: map[string]string{"Grpc-Status": "5"}, statusCode: 502, want: code.Code_NOT_FOUND},
+		{name: "Canceled", statusCode: 200, isCanceled: true, want: code.Code_CANCELLED},
+		{name: "CanceledUnsent", isCanceled: true, want: code.Code_CANCELLED},
+		{name: "Invalid", hdr: map[string]string{"Grpc-Status": "99999999999"}, statusCode: 200, want: code.Code_UNKNOWN},
+		{name: "Absent", statusCode: 200, want: code.Code_UNKNOWN},
+		{name: "Unsent", want: code.Code_UNKNOWN},
+		{name: "BadRequest", statusCode: 400, want: code.Code_INTERNAL},
+		{name: "Unauthorized", statusCode: 401, want: code.Code_UNAUTHENTICATED},
+		{name: "Forbidden", statusCode: 403, want: code.Code_PERMISSION_DENIED},
+		{name: "NotFound", statusCode: 404, want: code.Code_UNIMPLEMENTED},
+		{name: "TooManyRequests", statusCode: 429, want: code.Code_UNAVAILABLE},
+		{name: "InternalServerError", statusCode: 500, want: code.Code_UNKNOWN},
+		{name: "BadGateway", statusCode: 502, want: code.Code_UNAVAILABLE},
+		{name: "ServiceUnavailable", statusCode: 503, want: code.Code_UNAVAILABLE},
+		{name: "GatewayTimeout", statusCode: 504, want: code.Code_UNAVAILABLE},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			hdr := http.Header{}
+			for k, v := range tc.hdr {
+				hdr.Set(k, v)
+			}
+			assert.Equal(t, tc.want, GetGRPCStatusCode(hdr, tc.statusCode, tc.isCanceled))
+		})
+	}
+}
+
+func TestGetGRPCMessage(t *testing.T) {
+	hdr := http.Header{}
+	assert.Empty(t, GetGRPCMessage(hdr))
+	hdr.Set(http.TrailerPrefix+"Grpc-Message", "trailer")
+	assert.Equal(t, "trailer", GetGRPCMessage(hdr))
+	hdr.Set("Grpc-Message", "header")
+	assert.Equal(t, "header", GetGRPCMessage(hdr))
 }

@@ -17,6 +17,7 @@
 package envoy
 
 import (
+	"cmp"
 	"slices"
 	"strings"
 	"time"
@@ -34,14 +35,20 @@ type certState struct {
 	expirations []*certExpiration
 }
 
+type certSet struct {
+	items []*corev1.Secret
+	certs map[string]*corev1.Secret
+	state *certState
+}
+
 type certExpiration struct {
 	name      string
 	expiresAt time.Time
 }
 
-func (s *Server) getCerts(items []*corev1.Secret) []*corev1.Secret {
+func (s *Server) getCerts(items []*corev1.Secret) *certSet {
 	if s.hasFrontProxy {
-		return items
+		return &certSet{items: items}
 	}
 
 	certs := make(map[string]*corev1.Secret, len(items))
@@ -66,16 +73,22 @@ func (s *Server) getCerts(items []*corev1.Secret) []*corev1.Secret {
 		ret = append(ret, crt)
 	}
 
-	s.certs = certs
-
 	state.expirations = getCertExpirations(ret)
-	s.certState.Store(state)
 
 	if len(ret) == 0 {
-		return items
+		ret = items
 	}
 
-	return ret
+	return &certSet{
+		items: ret,
+		certs: certs,
+		state: state,
+	}
+}
+
+func (s *Server) setCerts(certs *certSet) {
+	s.certs = certs.certs
+	s.certState.Store(certs.state)
 }
 
 func getCertExpirations(certs []*corev1.Secret) []*certExpiration {
@@ -92,8 +105,8 @@ func getCertExpirations(certs []*corev1.Secret) []*certExpiration {
 		})
 	}
 
-	slices.SortStableFunc(ret, func(a, b *certExpiration) int {
-		return a.expiresAt.Compare(b.expiresAt)
+	slices.SortFunc(ret, func(a, b *certExpiration) int {
+		return cmp.Or(a.expiresAt.Compare(b.expiresAt), strings.Compare(a.name, b.name))
 	})
 
 	return ret[:min(len(ret), maxCertExpirations)]

@@ -182,6 +182,10 @@ func TestInventoryLoop(t *testing.T) {
 		synctest.Wait()
 		assert.Equal(t, float64(2), get(), "an incomplete round must not change the numbers")
 
+		time.Sleep(inventoryMaxAge - inventoryInterval)
+		synctest.Wait()
+		assert.Empty(t, reader.ListPoints(metrics.UserCount.Definition), "an old number must not be reported")
+
 		isFailing.Store(false)
 		time.Sleep(inventoryInterval)
 		synctest.Wait()
@@ -228,6 +232,13 @@ func TestSigningKeyMetrics(t *testing.T) {
 		require.Nil(t, w.doRunJWKSecret(ctx))
 		assert.Equal(t, 10*24*time.Hour, getAge(metrics.SigningKeyTypeAccessToken), "only the newest key counts")
 		assert.Len(t, reader.ListPoints(metrics.SigningKeyAge.Definition), 1)
+
+		keys := secrets
+		secrets = nil
+		require.Nil(t, w.doRunJWKSecret(ctx))
+		assert.Empty(t, reader.ListPoints(metrics.SigningKeyAge.Definition), "a deleted key has no age")
+		secrets = keys
+		require.Nil(t, w.doRunJWKSecret(ctx))
 
 		require.Nil(t, w.doRunIdentityAssertionKeys(ctx))
 		assert.Zero(t, getAge(metrics.SigningKeyTypeIdentityAssertion))

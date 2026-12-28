@@ -75,8 +75,8 @@ func (m *ServiceMetrics) AddUpstreamResultDuration(duration time.Duration, err e
 		attrs = append(attrs, metrics.AttrReason.String(reason))
 	}
 
-	m.Add(metrics.UpstreamRequests, 1, attrs...)
-	m.Record(metrics.UpstreamDuration, duration, outcomeAttr)
+	m.Add(metrics.UpstreamOperations, 1, attrs...)
+	m.Record(metrics.UpstreamOperationDuration, duration, outcomeAttr)
 }
 
 func GetUpstreamErrorReason(err error) string {

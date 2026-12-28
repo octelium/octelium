@@ -932,12 +932,14 @@ func TestServeHTTPAvailability(t *testing.T) {
 		m := tstMiddleware(t, svc, h)
 		metricsReader := metricstest.New(t)
 		req, reqCtx := tstRequest(svc, svc.Spec.Config, http.MethodGet, nil)
-		reqCtx.Metrics = metricutils.NewServiceMetrics(&corev1.Service{
-			Metadata: &metav1.Metadata{Name: "svc.default"},
-			Spec:     &corev1.Service_Spec{Mode: corev1.Service_Spec_HTTP},
-			Status: &corev1.Service_Status{
-				NamespaceRef: &metav1.ObjectReference{Name: "default"},
-			},
+		reqCtx.Metrics = metricutils.NewServiceMetrics(func() *corev1.Service {
+			return &corev1.Service{
+				Metadata: &metav1.Metadata{Name: "svc.default"},
+				Spec:     &corev1.Service_Spec{Mode: corev1.Service_Spec_HTTP},
+				Status: &corev1.Service_Status{
+					NamespaceRef: &metav1.ObjectReference{Name: "default"},
+				},
+			}
 		})
 		rec := httptest.NewRecorder()
 		m.ServeHTTP(rec, req)

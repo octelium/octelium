@@ -93,7 +93,7 @@ func New(ctx context.Context, opts *modes.Opts) (*Server, error) {
 		octeliumC:    opts.OcteliumC,
 		lbManager:    opts.LBManager,
 		secretMan:    opts.SecretMan,
-		metricsStore: metricutils.NewServiceMetrics(opts.VCache.GetService()),
+		metricsStore: metricutils.NewServiceMetrics(opts.VCache.GetServiceReadOnly),
 	}
 
 	server.dctxMap.dctxMap = make(map[string]*dctx)
@@ -275,7 +275,7 @@ func (s *Server) handleConn(ctx context.Context, c net.Conn) {
 	if err := s.socksSrv.ServeConn(c); err != nil {
 		var connectErr *connectError
 		if !errors.As(err, &connectErr) {
-			s.metricsStore.AddConnectionRejection(metrics.ConnectionRejectionReasonHandshake)
+			s.metricsStore.AddRejection(metrics.AccessRejectionReasonHandshake)
 		}
 		zap.L().Debug("SOCKS5 connection ended", zap.Error(err))
 	}
@@ -319,7 +319,7 @@ func (s *Server) handleConnect(ctx context.Context, writer io.Writer, req *gosoc
 
 	target, err := newTarget(req)
 	if err != nil {
-		s.metricsStore.AddConnectionRejection(metrics.ConnectionRejectionReasonHandshake)
+		s.metricsStore.AddRejection(metrics.AccessRejectionReasonHandshake)
 		gosocks5.SendReply(writer, statute.RepAddrTypeNotSupported, nil)
 		return err
 	}

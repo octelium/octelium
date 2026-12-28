@@ -30,7 +30,6 @@ import (
 	"github.com/octelium/octelium/cluster/common/metrics/metricstest"
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/octelium/octelium/cluster/common/vutils"
-	"github.com/octelium/octelium/cluster/octovigil/octovigil/acache"
 	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -61,17 +60,22 @@ func newTstMatchCondition(arg string) *corev1.Condition {
 	}
 }
 
-func requireTstDecision(t *testing.T, r *metricstest.Reader, decision string) {
+func requireTstDecision(t *testing.T, r *metricstest.Reader, decision string, isFailure bool) {
 	t.Helper()
 
 	if decision == "" {
-		require.Empty(t, r.ListPoints(metrics.AuthzDecisionDuration.Definition))
+		require.Empty(t, r.ListPoints(metrics.AuthorizationDecisionDuration.Definition))
 		return
 	}
 
-	require.Equal(t, 1, r.GetCount(metrics.AuthzDecisionDuration.Definition))
-	require.Equal(t, 1, r.GetCount(metrics.AuthzDecisionDuration.Definition,
-		metrics.AttrDecision.String(decision)))
+	require.Equal(t, 1, r.GetCount(metrics.AuthorizationDecisionDuration.Definition))
+
+	outcome := metrics.OutcomeSuccess
+	if isFailure {
+		outcome = metrics.OutcomeFailure
+	}
+	require.Equal(t, 1, r.GetCount(metrics.AuthorizationDecisionDuration.Definition,
+		metrics.AttrDecision.String(decision), metrics.AttrOutcome.String(outcome)))
 }
 
 func requireTstFailure(t *testing.T, r *metricstest.Reader, counter *metrics.Counter, reason string) {
@@ -86,13 +90,23 @@ func requireTstFailure(t *testing.T, r *metricstest.Reader, counter *metrics.Cou
 	require.Equal(t, float64(1), r.GetValue(counter.Definition, metrics.AttrReason.String(reason)))
 }
 
+func requireTstEvaluationFailure(t *testing.T, r *metricstest.Reader, stage, reason string) {
+	t.Helper()
+
+	requireTstFailure(t, r, metrics.AuthorizationEvaluationFailures, reason)
+	if reason != "" {
+		require.Equal(t, float64(1), r.GetValue(metrics.AuthorizationEvaluationFailures.Definition,
+			metrics.AttrEvaluationStage.String(stage), metrics.AttrReason.String(reason)))
+	}
+}
+
 func TestDecisionMetrics(t *testing.T) {
 	tcs := []struct {
-		name             string
-		authenticateOnly bool
-		decision         string
-		decisionOnly     string
-		set              func(srv *internalService, coreC *authorizationCoreC)
+		name         string
+		decision     string
+		decisionOnly string
+		isFailure    bool
+		set          func(srv *internalService, coreC *authorizationCoreC)
 	}{
 		{
 			name:     "Allowed",
@@ -106,16 +120,18 @@ func TestDecisionMetrics(t *testing.T) {
 			},
 		},
 		{
-			name:     "Error",
-			decision: metrics.DecisionError,
+			name:      "Error",
+			decision:  metrics.DecisionDenied,
+			isFailure: true,
 			set: func(srv *internalService, coreC *authorizationCoreC) {
 				coreC.service.Spec.Authorization.Policies = []string{"invalid..name"}
 			},
 		},
 		{
 			name:         "ServiceNotFound",
-			decision:     metrics.DecisionError,
-			decisionOnly: metrics.DecisionError,
+			decision:     metrics.DecisionDenied,
+			decisionOnly: metrics.DecisionDenied,
+			isFailure:    true,
 			set: func(srv *internalService, coreC *authorizationCoreC) {
 				assert.Nil(t, srv.s.cache.DeleteService(coreC.service))
 				coreC.errs["service"] = status.Error(codes.Unavailable, "service unavailable")
@@ -123,8 +139,8 @@ func TestDecisionMetrics(t *testing.T) {
 		},
 		{
 			name:         "SessionNotFound",
-			decision:     metrics.DecisionUnauthenticated,
-			decisionOnly: metrics.DecisionUnauthenticated,
+			decision:     metrics.DecisionDenied,
+			decisionOnly: metrics.DecisionDenied,
 			set: func(srv *internalService, coreC *authorizationCoreC) {
 				downstream := coreC.ResourceServiceClient.(*downstreamCoreC)
 				assert.Nil(t, srv.s.cache.DeleteSession(downstream.session))
@@ -162,7 +178,7 @@ func TestDecisionMetrics(t *testing.T) {
 					tc.set(srv, coreC)
 				}
 				fn(srv, coreC.ResourceServiceClient.(*downstreamCoreC).session.Metadata.Uid)
-				requireTstFailure(t, r, metrics.AuthzEvaluationFailures, "")
+				requireTstFailure(t, r, metrics.AuthorizationEvaluationFailures, "")
 				return r
 			}
 
@@ -177,9 +193,9 @@ func TestDecisionMetrics(t *testing.T) {
 					assert.Equal(t, err != nil, resp == nil)
 				})
 				if authenticateOnly {
-					requireTstDecision(t, r, tc.decisionOnly)
+					requireTstDecision(t, r, tc.decisionOnly, tc.isFailure)
 				} else {
-					requireTstDecision(t, r, tc.decision)
+					requireTstDecision(t, r, tc.decision, tc.isFailure)
 				}
 			}
 
@@ -190,7 +206,7 @@ func TestDecisionMetrics(t *testing.T) {
 				})
 				assert.Equal(t, err != nil, resp == nil)
 			})
-			requireTstDecision(t, r, tc.decision)
+			requireTstDecision(t, r, tc.decision, tc.isFailure)
 		})
 	}
 }
@@ -214,7 +230,7 @@ func TestDecisionMetricsCanceled(t *testing.T) {
 		SessionUID: "session",
 	})
 	assert.NotNil(t, err)
-	requireTstDecision(t, r, "")
+	requireTstDecision(t, r, "", false)
 }
 
 func TestAuthenticationFailureMetrics(t *testing.T) {
@@ -237,21 +253,21 @@ func TestAuthenticationFailureMetrics(t *testing.T) {
 		},
 		{
 			name:   "MissingToken",
-			reason: metrics.AuthenticationFailureReasonAccessTokenMissing,
+			reason: metrics.SessionValidationFailureReasonAccessTokenMissing,
 			set: func(t *testing.T, srv *internalService, sess *corev1.Session) string {
 				return ""
 			},
 		},
 		{
 			name:   "InvalidToken",
-			reason: metrics.AuthenticationFailureReasonAccessTokenInvalid,
+			reason: metrics.SessionValidationFailureReasonAccessTokenInvalid,
 			set: func(t *testing.T, srv *internalService, sess *corev1.Session) string {
 				return "invalid"
 			},
 		},
 		{
 			name:   "RefreshToken",
-			reason: metrics.AuthenticationFailureReasonAccessTokenInvalid,
+			reason: metrics.SessionValidationFailureReasonAccessTokenInvalid,
 			set: func(t *testing.T, srv *internalService, sess *corev1.Session) string {
 				tkn, err := jwkCtl.CreateRefreshToken(sess)
 				require.Nil(t, err)
@@ -260,7 +276,7 @@ func TestAuthenticationFailureMetrics(t *testing.T) {
 		},
 		{
 			name:   "ExpiredToken",
-			reason: metrics.AuthenticationFailureReasonAccessTokenExpired,
+			reason: metrics.SessionValidationFailureReasonAccessTokenExpired,
 			set: func(t *testing.T, srv *internalService, sess *corev1.Session) string {
 				sess = pbutils.Clone(sess).(*corev1.Session)
 				sess.Status.Authentication.AccessTokenDuration = &metav1.Duration{
@@ -276,7 +292,7 @@ func TestAuthenticationFailureMetrics(t *testing.T) {
 		},
 		{
 			name:   "ReplacedToken",
-			reason: metrics.AuthenticationFailureReasonAccessTokenReplaced,
+			reason: metrics.SessionValidationFailureReasonAccessTokenReplaced,
 			set: func(t *testing.T, srv *internalService, sess *corev1.Session) string {
 				sess = pbutils.Clone(sess).(*corev1.Session)
 				sess.Status.Authentication.TokenID = vutils.UUIDv4()
@@ -287,7 +303,7 @@ func TestAuthenticationFailureMetrics(t *testing.T) {
 		},
 		{
 			name:   "DeletedSession",
-			reason: metrics.AuthenticationFailureReasonSessionNotFound,
+			reason: metrics.SessionValidationFailureReasonSessionNotFound,
 			set: func(t *testing.T, srv *internalService, sess *corev1.Session) string {
 				sess = pbutils.Clone(sess).(*corev1.Session)
 				sess.Metadata.Uid = vutils.UUIDv4()
@@ -301,11 +317,11 @@ func TestAuthenticationFailureMetrics(t *testing.T) {
 		{
 			name:    "UnknownClientAddress",
 			address: "100.64.0.99",
-			reason:  metrics.AuthenticationFailureReasonSessionNotFound,
+			reason:  metrics.SessionValidationFailureReasonSessionNotFound,
 		},
 		{
 			name:   "ExpiredSession",
-			reason: metrics.AuthenticationFailureReasonSessionExpired,
+			reason: metrics.SessionValidationFailureReasonSessionExpired,
 			set: func(t *testing.T, srv *internalService, sess *corev1.Session) string {
 				sess.Spec.ExpiresAt = pbutils.Timestamp(time.Now().Add(-time.Minute))
 				require.Nil(t, srv.s.cache.SetSession(sess))
@@ -361,11 +377,11 @@ func TestAuthenticationFailureMetrics(t *testing.T) {
 			})
 			require.Nil(t, err)
 			assert.Equal(t, tc.reason == "", resp.IsAuthenticated)
-			requireTstFailure(t, r, metrics.AuthzAuthenticationFailures, tc.reason)
+			requireTstFailure(t, r, metrics.AuthorizationSessionValidationFailures, tc.reason)
 			if tc.reason == "" {
-				requireTstDecision(t, r, metrics.DecisionAllowed)
+				requireTstDecision(t, r, metrics.DecisionAllowed, false)
 			} else {
-				requireTstDecision(t, r, metrics.DecisionUnauthenticated)
+				requireTstDecision(t, r, metrics.DecisionDenied, false)
 			}
 		})
 	}
@@ -379,10 +395,17 @@ func TestAuthorizeSessionNotFoundMetrics(t *testing.T) {
 		ServiceUID: "service",
 		SessionUID: "missing",
 	})
-	assert.ErrorIs(t, err, acache.SessionNotFound)
-	requireTstDecision(t, r, metrics.DecisionUnauthenticated)
-	requireTstFailure(t, r, metrics.AuthzAuthenticationFailures,
-		metrics.AuthenticationFailureReasonSessionNotFound)
+	assert.Equal(t, codes.Unauthenticated, status.Code(err))
+
+	requireTstDecision(t, r, metrics.DecisionDenied, false)
+	requireTstFailure(t, r, metrics.AuthorizationSessionValidationFailures,
+		metrics.SessionValidationFailureReasonSessionNotFound)
+
+	_, err = newIdentityRPCClient(t, srv).Authorize(t.Context(), &coctovigilv1.AuthorizeRequest{
+		ServiceUID: "service",
+		SessionUID: "missing",
+	})
+	assert.Equal(t, codes.Unauthenticated, status.Code(err), "the reason must not be lost in the RPC")
 }
 
 func TestEvaluationFailureMetrics(t *testing.T) {
@@ -439,10 +462,12 @@ func TestEvaluationFailureMetrics(t *testing.T) {
 	}
 
 	tcs := []struct {
-		name     string
-		reason   string
-		decision string
-		set      func(s *Server, svc *corev1.Service)
+		name      string
+		stage     string
+		reason    string
+		decision  string
+		isFailure bool
+		set       func(s *Server, svc *corev1.Service)
 	}{
 		{
 			name:     "None",
@@ -460,52 +485,65 @@ func TestEvaluationFailureMetrics(t *testing.T) {
 			set:      setRule(conditionBody),
 		},
 		{
-			name:     "Rule",
-			reason:   metrics.EvaluationFailureReasonRule,
-			decision: metrics.DecisionError,
-			set:      setRule(conditionInvalid),
+			name:      "Rule",
+			stage:     metrics.EvaluationStageRule,
+			reason:    metrics.EvaluationFailureReasonError,
+			decision:  metrics.DecisionDenied,
+			isFailure: true,
+			set:       setRule(conditionInvalid),
 		},
 		{
 			name:     "EnforcementRuleEnforce",
-			reason:   metrics.EvaluationFailureReasonEnforcementRule,
+			stage:    metrics.EvaluationStageEnforcementRule,
+			reason:   metrics.EvaluationFailureReasonError,
 			decision: metrics.DecisionAllowed,
 			set:      setEnforcementRule(corev1.Policy_Spec_EnforcementRule_ENFORCE, conditionInvalid),
 		},
 		{
 			name:     "EnforcementRuleIgnore",
-			reason:   metrics.EvaluationFailureReasonEnforcementRule,
+			stage:    metrics.EvaluationStageEnforcementRule,
+			reason:   metrics.EvaluationFailureReasonError,
 			decision: metrics.DecisionAllowed,
 			set:      setEnforcementRule(corev1.Policy_Spec_EnforcementRule_IGNORE, conditionInvalid),
 		},
 		{
-			name:     "EnforcementRuleBody",
-			reason:   metrics.EvaluationFailureReasonBodyOmitted,
-			decision: metrics.DecisionError,
-			set:      setEnforcementRule(corev1.Policy_Spec_EnforcementRule_ENFORCE, conditionBody),
+			name:      "EnforcementRuleBody",
+			stage:     metrics.EvaluationStageEnforcementRule,
+			reason:    metrics.EvaluationFailureReasonBodyOmitted,
+			decision:  metrics.DecisionDenied,
+			isFailure: true,
+			set:       setEnforcementRule(corev1.Policy_Spec_EnforcementRule_ENFORCE, conditionBody),
 		},
 		{
 			name:     "PolicyTrigger",
-			reason:   metrics.EvaluationFailureReasonPolicyTrigger,
+			stage:    metrics.EvaluationStagePolicyTrigger,
+			reason:   metrics.EvaluationFailureReasonError,
 			decision: metrics.DecisionAllowed,
 			set:      setPolicyTrigger(conditionInvalid),
 		},
 		{
-			name:     "PolicyTriggerBody",
-			reason:   metrics.EvaluationFailureReasonBodyOmitted,
-			decision: metrics.DecisionError,
-			set:      setPolicyTrigger(conditionBody),
+			name:      "PolicyTriggerBody",
+			stage:     metrics.EvaluationStagePolicyTrigger,
+			reason:    metrics.EvaluationFailureReasonBodyOmitted,
+			decision:  metrics.DecisionDenied,
+			isFailure: true,
+			set:       setPolicyTrigger(conditionBody),
 		},
 		{
-			name:     "DynamicConfig",
-			reason:   metrics.EvaluationFailureReasonDynamicConfig,
-			decision: metrics.DecisionError,
-			set:      setDynamicConfig(conditionInvalid),
+			name:      "DynamicConfig",
+			stage:     metrics.EvaluationStageDynamicConfig,
+			reason:    metrics.EvaluationFailureReasonError,
+			decision:  metrics.DecisionDenied,
+			isFailure: true,
+			set:       setDynamicConfig(conditionInvalid),
 		},
 		{
-			name:     "DynamicConfigBody",
-			reason:   metrics.EvaluationFailureReasonBodyOmitted,
-			decision: metrics.DecisionError,
-			set:      setDynamicConfig(conditionBody),
+			name:      "DynamicConfigBody",
+			stage:     metrics.EvaluationStageDynamicConfig,
+			reason:    metrics.EvaluationFailureReasonBodyOmitted,
+			decision:  metrics.DecisionDenied,
+			isFailure: true,
+			set:       setDynamicConfig(conditionBody),
 		},
 	}
 
@@ -526,13 +564,13 @@ func TestEvaluationFailureMetrics(t *testing.T) {
 				di, err := srv.s.GetDownstreamInfo(t.Context(), "100.64.0.2")
 				require.Nil(t, err)
 				srv.s.DoAuthorize(t.Context(), srv.s.getReqCtx(di, req.Request.Request, coreC.service), nil)
-				requireTstFailure(t, r, metrics.AuthzEvaluationFailures, "")
-				requireTstDecision(t, r, "")
+				requireTstFailure(t, r, metrics.AuthorizationEvaluationFailures, "")
+				requireTstDecision(t, r, "", false)
 			}
 
 			srv.AuthenticateAndAuthorize(t.Context(), req)
-			requireTstFailure(t, r, metrics.AuthzEvaluationFailures, tc.reason)
-			requireTstDecision(t, r, tc.decision)
+			requireTstEvaluationFailure(t, r, tc.stage, tc.reason)
+			requireTstDecision(t, r, tc.decision, tc.isFailure)
 		})
 	}
 
@@ -546,8 +584,8 @@ func TestEvaluationFailureMetrics(t *testing.T) {
 
 		_, err := srv.AuthenticateAndAuthorize(ctx, req)
 		assert.NotNil(t, err)
-		requireTstFailure(t, r, metrics.AuthzEvaluationFailures, metrics.EvaluationFailureReasonTimeout)
-		requireTstDecision(t, r, metrics.DecisionError)
+		requireTstEvaluationFailure(t, r, metrics.EvaluationStageRule, metrics.EvaluationFailureReasonTimeout)
+		requireTstDecision(t, r, metrics.DecisionDenied, true)
 	})
 
 	t.Run("Canceled", func(t *testing.T) {
@@ -560,8 +598,8 @@ func TestEvaluationFailureMetrics(t *testing.T) {
 
 		_, err := srv.AuthenticateAndAuthorize(ctx, req)
 		assert.NotNil(t, err)
-		requireTstFailure(t, r, metrics.AuthzEvaluationFailures, "")
-		requireTstDecision(t, r, "")
+		requireTstFailure(t, r, metrics.AuthorizationEvaluationFailures, "")
+		requireTstDecision(t, r, "", false)
 	})
 
 	t.Run("Evaluate", func(t *testing.T) {
@@ -584,7 +622,7 @@ func TestEvaluationFailureMetrics(t *testing.T) {
 			},
 		})
 		assert.NotNil(t, err)
-		requireTstFailure(t, r, metrics.AuthzEvaluationFailures, "")
+		requireTstFailure(t, r, metrics.AuthorizationEvaluationFailures, "")
 	})
 }
 

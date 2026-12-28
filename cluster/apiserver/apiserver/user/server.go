@@ -31,6 +31,8 @@ import (
 	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/pkg/common/pbutils"
 	"go.uber.org/zap"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 )
 
 const (
@@ -104,11 +106,11 @@ func (cs *connectedSession) setCloseReason(reason string) {
 
 func (cs *connectedSession) setDisconnected() {
 	if cs.isReplacing.Load() {
-		cs.setCloseReason(metrics.ConnectionClosureReasonDisplaced)
+		cs.setCloseReason(metrics.ClientConnectionClosureReasonDisplaced)
 		return
 	}
 
-	cs.setCloseReason(metrics.ConnectionClosureReasonDisconnected)
+	cs.setCloseReason(metrics.ClientConnectionClosureReasonDisconnected)
 }
 
 func (cs *connectedSession) close(reason string) {
@@ -126,7 +128,7 @@ func (cs *connectedSession) enqueue(msg *userv1.ConnectResponse) bool {
 }
 
 func (cs *connectedSession) displace() {
-	cs.setCloseReason(metrics.ConnectionClosureReasonDisplaced)
+	cs.setCloseReason(metrics.ClientConnectionClosureReasonDisplaced)
 	cs.enqueue(&userv1.ConnectResponse{
 		CreatedAt: pbutils.Now(),
 		Event: &userv1.ConnectResponse_Disconnect_{
@@ -152,6 +154,9 @@ func (cs *connectedSession) runSendLoop() {
 			if err := cs.send(msg); err != nil {
 				zap.L().Debug("Could not send message to Session stream, closing",
 					zap.String("sessUID", cs.sess.Metadata.Uid), zap.Error(err))
+				if cs.ctx.Err() == nil && status.Code(err) != codes.Unavailable {
+					cs.setCloseReason(metrics.ClientConnectionClosureReasonSend)
+				}
 				cs.cancel()
 				return
 			}
@@ -163,7 +168,7 @@ func (cs *connectedSession) send(msg *userv1.ConnectResponse) (err error) {
 	defer vutils.RecoverErr(&err)
 
 	timer := time.AfterFunc(sessionSendTimeout, func() {
-		cs.close(metrics.ConnectionClosureReasonUnresponsive)
+		cs.close(metrics.ClientConnectionClosureReasonUnresponsive)
 	})
 	defer timer.Stop()
 
@@ -248,7 +253,7 @@ func (s *connServer) BroadcastMessage(msg *userv1.ConnectResponse) error {
 		if !conn.enqueue(msg) {
 			zap.L().Warn("Session send queue is full",
 				zap.String("sessUID", conn.sess.Metadata.Uid))
-			conn.close(metrics.ConnectionClosureReasonUnresponsive)
+			conn.close(metrics.ClientConnectionClosureReasonUnresponsive)
 		}
 	}
 
@@ -284,7 +289,7 @@ func (s *connServer) BroadcastMessageByL3Mode(
 		if !conn.enqueue(msg) {
 			zap.L().Warn("Session send queue is full",
 				zap.String("sessUID", conn.sess.Metadata.Uid))
-			conn.close(metrics.ConnectionClosureReasonUnresponsive)
+			conn.close(metrics.ClientConnectionClosureReasonUnresponsive)
 		}
 	}
 
@@ -312,7 +317,7 @@ func (s *connServer) SendMessage(msg *userv1.ConnectResponse, sessUID string) er
 	if !conn.enqueue(msg) {
 		zap.L().Warn("Session send queue is full. Dropping msg",
 			zap.String("sessUID", sessUID))
-		conn.close(metrics.ConnectionClosureReasonUnresponsive)
+		conn.close(metrics.ClientConnectionClosureReasonUnresponsive)
 	}
 
 	return nil
@@ -344,7 +349,7 @@ func (s *connServer) SendMessageToConnection(msg *userv1.ConnectResponse, sessUI
 	if !cs.enqueue(msg) {
 		zap.L().Warn("Session send queue is full. Dropping msg",
 			zap.String("sessUID", sessUID))
-		cs.close(metrics.ConnectionClosureReasonUnresponsive)
+		cs.close(metrics.ClientConnectionClosureReasonUnresponsive)
 	}
 
 	return nil

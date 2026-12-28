@@ -564,23 +564,26 @@ func (i *iptablesCtl) OnDelete(hasV4, hasV6 bool) error {
 	return err
 }
 
-func ensureFirewall(gw *corev1.Gateway, cc *corev1.ClusterConfig) error {
+func ensureFirewall(ctx context.Context, gw *corev1.Gateway, cc *corev1.ClusterConfig) error {
 	ipt, err := newIPTables()
 	if err != nil {
+		recordOperation(ctx, metrics.TunnelOperationCheckFirewall, err)
 		return err
 	}
 
-	return ipt.Ensure(gw, cc)
+	return ipt.Ensure(ctx, gw, cc)
 }
 
-func (i *iptablesCtl) Ensure(gw *corev1.Gateway, cc *corev1.ClusterConfig) error {
+func (i *iptablesCtl) Ensure(ctx context.Context, gw *corev1.Gateway, cc *corev1.ClusterConfig) error {
 	isMissingV4, err := isFirewallMissing(i.iptv4, gw.Status.Cidr.V4)
 	if err != nil {
+		recordOperation(ctx, metrics.TunnelOperationCheckFirewall, err)
 		return err
 	}
 
 	isMissingV6, err := isFirewallMissing(i.iptv6, gw.Status.Cidr.V6)
 	if err != nil {
+		recordOperation(ctx, metrics.TunnelOperationCheckFirewall, err)
 		return err
 	}
 
@@ -593,17 +596,15 @@ func (i *iptablesCtl) Ensure(gw *corev1.Gateway, cc *corev1.ClusterConfig) error
 
 	i.OnDelete(isMissingV4, isMissingV6)
 
-	if err := i.OnAdd(gw, cc, isMissingV4, isMissingV6); err != nil {
-		return err
-	}
+	err = i.OnAdd(gw, cc, isMissingV4, isMissingV6)
+	recordOperation(ctx, metrics.TunnelOperationRestoreFirewall, err)
 
-	recordOperation(context.Background(), metrics.TunnelOperationRestoreFirewall, nil)
-
-	return nil
+	return err
 }
 
 type firewallDrops struct {
 	total atomic.Uint64
+	isSet atomic.Bool
 	last  [4]uint64
 }
 
@@ -638,6 +639,8 @@ func (d *firewallDrops) set(gw *corev1.Gateway) error {
 		d.total.Add(drops - d.last[i])
 		d.last[i] = drops
 	}
+
+	d.isSet.Store(true)
 
 	return nil
 }

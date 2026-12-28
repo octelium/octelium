@@ -22,6 +22,7 @@ import (
 	"os"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	osuser "os/user"
@@ -779,6 +780,26 @@ func TestWgEnqueueClosed(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWgEnqueueTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reader := metricstest.New(t)
+		getFailures := func() float64 {
+			return reader.GetValue(metrics.TunnelOperations.Definition, tunnelTypeAttr,
+				metrics.AttrOperation.String(metrics.TunnelOperationRemove),
+				metrics.AttrOutcome.String(metrics.OutcomeFailure))
+		}
+
+		ctl := &Wg{opCh: make(chan *op), doneCh: make(chan struct{})}
+		assert.ErrorContains(t, ctl.enqueue(opTypeRemove, nil), "enqueuing")
+		assert.Equal(t, 1.0, getFailures())
+
+		ctl.opCh = make(chan *op, 1)
+		assert.ErrorContains(t, ctl.enqueue(opTypeRemove, nil), "waiting")
+		assert.Equal(t, 1.0, getFailures(), "a queued operation is counted when it is applied")
+		assert.Len(t, ctl.opCh, 1)
+	})
 }
 
 type tstWGClient struct {

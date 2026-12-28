@@ -785,12 +785,14 @@ func TestGuardrailResults(t *testing.T) {
 				body:     newToolCallBody(args),
 				plugins:  []*corev1.Service_Spec_Config_MCP_Plugin{plugin},
 				upstream: tc.upstream,
-				metrics: metricutils.NewServiceMetrics(&corev1.Service{
-					Metadata: &metav1.Metadata{Name: "mcp.default"},
-					Spec:     &corev1.Service_Spec{Mode: corev1.Service_Spec_MCP},
-					Status: &corev1.Service_Status{
-						NamespaceRef: &metav1.ObjectReference{Name: "default"},
-					},
+				metrics: metricutils.NewServiceMetrics(func() *corev1.Service {
+					return &corev1.Service{
+						Metadata: &metav1.Metadata{Name: "mcp.default"},
+						Spec:     &corev1.Service_Spec{Mode: corev1.Service_Spec_MCP},
+						Status: &corev1.Service_Status{
+							NamespaceRef: &metav1.ObjectReference{Name: "default"},
+						},
+					}
 				}),
 			})
 			assert.Equal(t, tc.statusCode, res.code)

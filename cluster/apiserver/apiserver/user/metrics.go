@@ -36,7 +36,7 @@ type activeConnectionKey struct {
 }
 
 func (s *connServer) observeActiveConnections() {
-	metrics.ConnectionActive.Observe(func(observe metrics.ObserveFn[int64]) {
+	metrics.ClientConnectionActive.Observe(func(observe metrics.ObserveFn[int64]) {
 		counts := s.countActiveConnections()
 
 		for _, connType := range []corev1.Session_Status_Connection_Type{
@@ -74,16 +74,16 @@ func (s *connServer) countActiveConnections() map[activeConnectionKey]int64 {
 }
 
 func (s *connServer) recordConnectionClosure(cs *connectedSession) {
-	reason := metrics.ConnectionClosureReasonClient
+	reason := metrics.ClientConnectionClosureReasonClient
 	if closeReason := cs.closeReason.Load(); closeReason != nil {
 		reason = *closeReason
 	} else if cs.isReplacing.Load() {
-		reason = metrics.ConnectionClosureReasonDisplaced
+		reason = metrics.ClientConnectionClosureReasonDisplaced
 	} else if s.isShuttingDown.Load() {
-		reason = metrics.ConnectionClosureReasonShutdown
+		reason = metrics.ClientConnectionClosureReasonShutdown
 	}
 
-	metrics.ConnectionClosures.Add(context.Background(), 1, metrics.AttrReason.String(reason))
+	metrics.ClientConnectionClosures.Add(context.Background(), 1, metrics.AttrReason.String(reason))
 }
 
 func recordConnectionSetup(ctx context.Context, connType corev1.Session_Status_Connection_Type,
@@ -91,7 +91,7 @@ func recordConnectionSetup(ctx context.Context, connType corev1.Session_Status_C
 	outcome, reason := getConnectionSetupResult(ctx, err)
 	outcomeAttr := metrics.AttrOutcome.String(outcome)
 
-	metrics.ConnectionSetupDuration.RecordSince(ctx, startedAt, outcomeAttr)
+	metrics.ClientConnectionSetupDuration.RecordSince(ctx, startedAt, outcomeAttr)
 
 	attrs := append(make([]attribute.KeyValue, 0, 3),
 		metrics.AttrTunnelType.String(connType.String()), outcomeAttr)
@@ -99,7 +99,7 @@ func recordConnectionSetup(ctx context.Context, connType corev1.Session_Status_C
 		attrs = append(attrs, metrics.AttrReason.String(reason))
 	}
 
-	metrics.ConnectionSetups.Add(ctx, 1, attrs...)
+	metrics.ClientConnectionSetups.Add(ctx, 1, attrs...)
 }
 
 func getConnectionSetupResult(ctx context.Context, err error) (string, string) {
@@ -107,13 +107,13 @@ func getConnectionSetupResult(ctx context.Context, err error) (string, string) {
 	case err == nil:
 		return metrics.OutcomeSuccess, ""
 	case errors.Is(err, errSetupReplaced):
-		return metrics.OutcomeCancelled, metrics.ConnectionSetupReasonReplaced
+		return metrics.OutcomeCancelled, metrics.ClientConnectionSetupReasonReplaced
 	case ctx.Err() != nil:
 		return metrics.OutcomeCancelled, ""
 	case errors.Is(err, errSetupTimeout):
-		return metrics.OutcomeFailure, metrics.ConnectionSetupReasonQueueTimeout
+		return metrics.OutcomeFailure, metrics.ClientConnectionSetupReasonQueueTimeout
 	case errors.Is(err, errSendState):
-		return metrics.OutcomeFailure, metrics.ConnectionSetupReasonSend
+		return metrics.OutcomeFailure, metrics.ClientConnectionSetupReasonSend
 	}
 
 	switch status.Code(err) {
@@ -122,8 +122,8 @@ func getConnectionSetupResult(ctx context.Context, err error) (string, string) {
 		codes.PermissionDenied,
 		codes.Unauthenticated,
 		codes.FailedPrecondition:
-		return metrics.OutcomeRejected, metrics.ConnectionSetupReasonInvalidRequest
+		return metrics.OutcomeRejected, metrics.ClientConnectionSetupReasonInvalidRequest
 	default:
-		return metrics.OutcomeFailure, metrics.ConnectionSetupReasonInternal
+		return metrics.OutcomeFailure, metrics.ClientConnectionSetupReasonInternal
 	}
 }

@@ -27,6 +27,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -144,13 +146,13 @@ func (r *attemptReader) next(t *testing.T) attemptResult {
 	t.Helper()
 
 	var ret []attemptResult
-	for _, point := range r.ListPoints(metrics.AuthnAttempts.Definition) {
+	for _, point := range r.ListPoints(metrics.AuthenticationAttempts.Definition) {
 		res := attemptResult{}
 		for _, attr := range point.Attributes.ToSlice() {
 			switch attr.Key {
-			case metrics.AttrAuthnType:
+			case metrics.AttrAuthenticationType:
 				res.typ = attr.Value.AsString()
-			case metrics.AttrAuthnMethod:
+			case metrics.AttrAuthenticationMethod:
 				res.method = attr.Value.AsString()
 			case metrics.AttrOutcome:
 				res.outcome = attr.Value.AsString()
@@ -176,7 +178,7 @@ func (r *attemptReader) none(t *testing.T) {
 	t.Helper()
 
 	var count, last float64
-	for _, point := range r.ListPoints(metrics.AuthnAttempts.Definition) {
+	for _, point := range r.ListPoints(metrics.AuthenticationAttempts.Definition) {
 		count += point.Value
 	}
 	for _, val := range r.last {
@@ -397,7 +399,7 @@ func TestAttemptMetricsOAuth2Assertion(t *testing.T) {
 		typ: "IDENTITY_PROVIDER", method: "OIDC_IDENTITY_TOKEN", outcome: "FAILURE", reason: "INTERNAL_ERROR",
 	}, reader.next(t))
 
-	assert.Empty(t, reader.ListPoints(metrics.AuthnProviderRequestDuration.Definition))
+	assert.Empty(t, reader.ListPoints(metrics.AuthenticationProviderOperationDuration.Definition))
 }
 
 func TestAttemptMetricsCallback(t *testing.T) {
@@ -528,8 +530,8 @@ func TestAttemptMetricsProviderUnavailable(t *testing.T) {
 	reader := newAttemptReader(t)
 
 	getRequestCount := func(typ, outcome string) int {
-		return reader.GetCount(metrics.AuthnProviderRequestDuration.Definition,
-			metrics.AttrAuthnProviderType.String(typ), metrics.AttrOutcome.String(outcome))
+		return reader.GetCount(metrics.AuthenticationProviderOperationDuration.Definition,
+			metrics.AttrAuthenticationProviderType.String(typ), metrics.AttrOutcome.String(outcome))
 	}
 
 	githubIDP := newTestIdentityProvider(t, ctx, srv, corev1.IdentityProvider_Status_GITHUB)
@@ -732,8 +734,8 @@ func TestRegistrationMetrics(t *testing.T) {
 			metrics.OutcomeFailure:   failure,
 			metrics.OutcomeCancelled: 0,
 		} {
-			assert.Equal(t, float64(count), reader.GetValue(metrics.AuthnRegistrations.Definition,
-				metrics.AttrAuthnRegistrationType.String(typ), metrics.AttrOutcome.String(outcome)), "%s", outcome)
+			assert.Equal(t, float64(count), reader.GetValue(metrics.AuthenticationRegistrations.Definition,
+				metrics.AttrAuthenticationRegistrationType.String(typ), metrics.AttrOutcome.String(outcome)), "%s", outcome)
 		}
 	}
 
@@ -873,8 +875,8 @@ func TestRegistrationMetrics(t *testing.T) {
 		check("FIDO", 1, 0, 0)
 	}
 
-	assert.Equal(t, float64(9), reader.GetValue(metrics.AuthnRegistrations.Definition))
-	assert.Empty(t, reader.ListPoints(metrics.AuthnAttempts.Definition))
+	assert.Equal(t, float64(9), reader.GetValue(metrics.AuthenticationRegistrations.Definition))
+	assert.Empty(t, reader.ListPoints(metrics.AuthenticationAttempts.Definition))
 }
 
 func TestFailingProvidersMetric(t *testing.T) {
@@ -884,7 +886,7 @@ func TestFailingProvidersMetric(t *testing.T) {
 
 	check := func(count int) {
 		t.Helper()
-		points := reader.ListPoints(metrics.AuthnProviderFailingCount.Definition)
+		points := reader.ListPoints(metrics.AuthenticationProviderFailingCount.Definition)
 		if assert.Len(t, points, 1) {
 			assert.Equal(t, float64(count), points[0].Value)
 			assert.Equal(t, 0, points[0].Attributes.Len())
@@ -934,6 +936,70 @@ func TestFailingProvidersMetric(t *testing.T) {
 	assert.Nil(t, err)
 	assert.Nil(t, srv.setIdentityProviders(ctx))
 	check(0)
+}
+
+func TestConcurrentProviderUpdates(t *testing.T) {
+	ctx := t.Context()
+	reader := metricstest.New(t)
+	srv, _, _ := newWebAuthnTestEnv(t)
+
+	startedCh, releaseCh := make(chan struct{}, 1), make(chan struct{})
+	var count atomic.Int64
+	metadataSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if count.Add(1) == 1 {
+			startedCh <- struct{}{}
+			<-releaseCh
+		}
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer metadataSrv.Close()
+
+	idp := newTestIdentityProvider(t, ctx, srv, corev1.IdentityProvider_Status_GITHUB)
+	_, err := srv.octeliumC.CoreC().CreateIdentityProvider(ctx, &corev1.IdentityProvider{
+		Metadata: &metav1.Metadata{
+			Name: utilrand.GetRandomStringCanonical(8),
+		},
+		Spec: &corev1.IdentityProvider_Spec{
+			Type: &corev1.IdentityProvider_Spec_Saml{
+				Saml: &corev1.IdentityProvider_Spec_SAML{
+					MetadataType: &corev1.IdentityProvider_Spec_SAML_MetadataURL{
+						MetadataURL: metadataSrv.URL,
+					},
+				},
+			},
+		},
+		Status: &corev1.IdentityProvider_Status{
+			Type: corev1.IdentityProvider_Status_SAML,
+		},
+	})
+	assert.Nil(t, err)
+
+	var wg sync.WaitGroup
+	set := func() {
+		assert.Nil(t, srv.setIdentityProviders(ctx))
+	}
+	wg.Go(set)
+	<-startedCh
+
+	_, err = srv.octeliumC.CoreC().DeleteIdentityProvider(ctx, &rmetav1.DeleteOptions{Uid: idp.Metadata.Uid})
+	assert.Nil(t, err)
+	requested := srv.providersC.requested.Load()
+	const updates = 10
+	for range updates {
+		wg.Go(set)
+	}
+	assert.Eventually(t, func() bool {
+		return srv.providersC.requested.Load() == requested+updates
+	}, 5*time.Second, time.Millisecond)
+	close(releaseCh)
+	wg.Wait()
+
+	assert.Empty(t, srv.webProvidersC.connectors, "an old list must not replace the latest one")
+	assert.Equal(t, int64(2), count.Load(), "waiting updates must share one rebuild")
+	assert.Equal(t, 1.0, reader.GetValue(metrics.AuthenticationProviderFailingCount.Definition))
+
+	set()
+	assert.Equal(t, int64(3), count.Load())
 }
 
 func TestPanicMetrics(t *testing.T) {
@@ -996,5 +1062,5 @@ func TestShutdownPublishesAuthFailures(t *testing.T) {
 	for range 3 {
 		assert.Equal(t, authevents.ReasonRevokedCredential, sub.next(t).Reason)
 	}
-	assert.Empty(t, reader.ListPoints(metrics.AuthnEventDrops.Definition))
+	assert.Empty(t, reader.ListPoints(metrics.AuthenticationEventDrops.Definition))
 }

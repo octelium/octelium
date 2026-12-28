@@ -31,12 +31,15 @@ const (
 	AttrTunnelType         = attribute.Key("octelium.tunnel.type")
 	AttrLogType            = attribute.Key("octelium.log.type")
 
-	AttrServiceName   = attribute.Key("octelium.service.name")
-	AttrServiceMode   = attribute.Key("octelium.service.mode")
-	AttrServiceConfig = attribute.Key("octelium.service.config")
-	AttrNamespaceName = attribute.Key("octelium.namespace.name")
-	AttrDecision      = attribute.Key("octelium.decision")
-	AttrAccessStage   = attribute.Key("octelium.access.stage")
+	AttrServiceName      = attribute.Key("octelium.service.name")
+	AttrServiceMode      = attribute.Key("octelium.service.mode")
+	AttrServiceConfig    = attribute.Key("octelium.service.config")
+	AttrServiceAnonymous = attribute.Key("octelium.service.anonymous")
+	AttrNamespaceName    = attribute.Key("octelium.namespace.name")
+	AttrDecision         = attribute.Key("octelium.decision")
+	AttrDecisionSource   = attribute.Key("octelium.decision.source")
+	AttrAccessStage      = attribute.Key("octelium.access.stage")
+	AttrEvaluationStage  = attribute.Key("octelium.evaluation.stage")
 
 	AttrPluginType   = attribute.Key("octelium.plugin.type")
 	AttrPluginLeg    = attribute.Key("octelium.plugin.leg")
@@ -72,10 +75,10 @@ const (
 	AttrDeviceState    = attribute.Key("octelium.device.state")
 	AttrSigningKeyType = attribute.Key("octelium.signing_key.type")
 
-	AttrAuthnType             = attribute.Key("octelium.authn.type")
-	AttrAuthnMethod           = attribute.Key("octelium.authn.method")
-	AttrAuthnProviderType     = attribute.Key("octelium.authn.provider.type")
-	AttrAuthnRegistrationType = attribute.Key("octelium.authn.registration.type")
+	AttrAuthenticationType             = attribute.Key("octelium.authentication.type")
+	AttrAuthenticationMethod           = attribute.Key("octelium.authentication.method")
+	AttrAuthenticationProviderType     = attribute.Key("octelium.authentication.provider.type")
+	AttrAuthenticationRegistrationType = attribute.Key("octelium.authentication.registration.type")
 
 	AttrTunnelPeerState = attribute.Key("octelium.tunnel.peer.state")
 
@@ -87,7 +90,7 @@ const (
 	AttrDBResponseStatusCode   = semconv.DBResponseStatusCodeKey
 	AttrRPCSystemName          = semconv.RPCSystemNameKey
 	AttrRPCMethod              = semconv.RPCMethodKey
-	AttrRPCResponseStatusCode  = semconv.RPCResponseStatusCodeKey
+	AttrRPCStatusCode          = attribute.Key("rpc.status_code")
 	AttrHTTPRequestMethod      = semconv.HTTPRequestMethodKey
 	AttrHTTPResponseStatusCode = semconv.HTTPResponseStatusCodeKey
 	AttrURLScheme              = semconv.URLSchemeKey

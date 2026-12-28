@@ -269,15 +269,15 @@ func getEffectiveDevice(dev *corev1.Device, sess *corev1.Session, now time.Time)
 
 func (s *Server) getConnectionIdentifier(r *coctovigilv1.DoAuthenticateAndAuthorizeRequest) (string, *jwkctl.AccessTokenClaims, error) {
 	if r == nil {
-		return "", nil, newUnauthenticatedErr(metrics.AuthenticationFailureReasonAccessTokenMissing, "Nil req")
+		return "", nil, newUnauthenticatedErr(metrics.SessionValidationFailureReasonAccessTokenMissing, "Nil req")
 	}
 
 	if r.Service == nil {
-		return "", nil, newUnauthenticatedErr(metrics.AuthenticationFailureReasonAccessTokenMissing, "Nil Service")
+		return "", nil, newUnauthenticatedErr(metrics.SessionValidationFailureReasonAccessTokenMissing, "Nil Service")
 	}
 
 	if r.Request == nil {
-		return "", nil, newUnauthenticatedErr(metrics.AuthenticationFailureReasonAccessTokenMissing, "Nil DownstreamRequest")
+		return "", nil, newUnauthenticatedErr(metrics.SessionValidationFailureReasonAccessTokenMissing, "Nil DownstreamRequest")
 	}
 
 	svc := r.Service
@@ -295,10 +295,10 @@ func (s *Server) getConnectionIdentifier(r *coctovigilv1.DoAuthenticateAndAuthor
 				switch {
 				case errors.Is(err, jwkctl.ErrTokenExpired):
 					return "", nil, newUnauthenticatedErr(
-						metrics.AuthenticationFailureReasonAccessTokenExpired, err.Error())
+						metrics.SessionValidationFailureReasonAccessTokenExpired, err.Error())
 				case err != nil:
 					return "", nil, newUnauthenticatedErr(
-						metrics.AuthenticationFailureReasonAccessTokenInvalid, err.Error())
+						metrics.SessionValidationFailureReasonAccessTokenInvalid, err.Error())
 				}
 
 				return claims.SessionUID, claims, nil
@@ -306,7 +306,7 @@ func (s *Server) getConnectionIdentifier(r *coctovigilv1.DoAuthenticateAndAuthor
 		}
 	}
 
-	return "", nil, newUnauthenticatedErr(metrics.AuthenticationFailureReasonAccessTokenMissing,
+	return "", nil, newUnauthenticatedErr(metrics.SessionValidationFailureReasonAccessTokenMissing,
 		"Could not find Connection identifier. This is not client connection and there are no auth headers")
 }
 
@@ -383,7 +383,7 @@ func (e *unauthenticatedError) Unwrap() error {
 }
 
 var errSessionNotFound = newUnauthenticatedErr(
-	metrics.AuthenticationFailureReasonSessionNotFound, "The Session is not found")
+	metrics.SessionValidationFailureReasonSessionNotFound, "The Session is not found")
 
 func (s *Server) Authenticate(ctx context.Context, req *coctovigilv1.DoAuthenticateAndAuthorizeRequest) (*acache.DownstreamInfo, error) {
 	return s.authenticate(ctx, req)
@@ -415,13 +415,13 @@ func (s *Server) authenticate(ctx context.Context, req *coctovigilv1.DoAuthentic
 
 		if !isValidTokenClaims(tknClaims, di.Session) {
 			return nil, newUnauthenticatedErr(
-				metrics.AuthenticationFailureReasonAccessTokenReplaced, "Token claims are not valid")
+				metrics.SessionValidationFailureReasonAccessTokenReplaced, "Token claims are not valid")
 		}
 	}
 
 	if ucorev1.ToSession(di.Session).IsExpired() {
 		return nil, newUnauthenticatedErr(
-			metrics.AuthenticationFailureReasonSessionExpired, "The Session is expired")
+			metrics.SessionValidationFailureReasonSessionExpired, "The Session is expired")
 	}
 
 	return di, nil
@@ -553,7 +553,7 @@ func (s *Server) AuthenticateAndAuthorize(ctx context.Context, req *coctovigilv1
 			zap.L().Debug("Could not authenticate", zap.Error(err))
 			var authErr *unauthenticatedError
 			if errors.As(err, &authErr) {
-				addAuthenticationFailure(ctx, authErr.reason)
+				addSessionValidationFailure(ctx, authErr.reason)
 				return ret, nil
 			}
 			return nil, err
@@ -578,7 +578,7 @@ func (s *Server) AuthenticateAndAuthorize(ctx context.Context, req *coctovigilv1
 	if isAuthorized {
 		if err := s.setServiceConfig(ctx, ret); err != nil {
 			zap.L().Warn("Could not setServiceConfig", zap.Error(err))
-			addEvaluationFailure(ctx, metrics.EvaluationFailureReasonDynamicConfig, err)
+			addEvaluationFailure(ctx, metrics.EvaluationStageDynamicConfig, err)
 			return nil, err
 		}
 	}

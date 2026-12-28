@@ -225,17 +225,17 @@ func TestAttemptMetrics(t *testing.T) {
 			assert.False(t, p.Finish(reqCtx, attempt, tc.err))
 
 			attrs := []attribute.KeyValue{
-				metrics.AttrAuthnType.String(tc.typ.String()),
+				metrics.AttrAuthenticationType.String(tc.typ.String()),
 				metrics.AttrOutcome.String(tc.outcome),
 			}
 			if tc.method != "" {
-				attrs = append(attrs, metrics.AttrAuthnMethod.String(tc.method))
+				attrs = append(attrs, metrics.AttrAuthenticationMethod.String(tc.method))
 			}
 			if tc.reason != "" {
 				attrs = append(attrs, metrics.AttrReason.String(tc.reason))
 			}
 
-			points := reader.ListPoints(metrics.AuthnAttempts.Definition)
+			points := reader.ListPoints(metrics.AuthenticationAttempts.Definition)
 			if assert.Len(t, points, 1) {
 				assert.Equal(t, float64(1), points[0].Value)
 				assert.Equal(t, attribute.NewSet(attrs...), points[0].Attributes)
@@ -248,12 +248,12 @@ func TestAttemptMetrics(t *testing.T) {
 
 		var p *Publisher
 		assert.False(t, p.Finish(ctx, nil, grpcutils.Internal("")))
-		assert.Empty(t, reader.ListPoints(metrics.AuthnAttempts.Definition))
+		assert.Empty(t, reader.ListPoints(metrics.AuthenticationAttempts.Definition))
 	}
 }
 
 func getEventDrops(reader *metricstest.Reader, reason string) int {
-	return int(reader.GetValue(metrics.AuthnEventDrops.Definition, metrics.AttrReason.String(reason)))
+	return int(reader.GetValue(metrics.AuthenticationEventDrops.Definition, metrics.AttrReason.String(reason)))
 }
 
 func TestPublisherMetrics(t *testing.T) {
@@ -281,8 +281,8 @@ func TestPublisherMetrics(t *testing.T) {
 			finish(p, 10)
 			synctest.Wait()
 
-			assert.Equal(t, float64(10), reader.GetValue(metrics.AuthnAttempts.Definition))
-			assert.Empty(t, reader.ListPoints(metrics.AuthnEventDrops.Definition))
+			assert.Equal(t, float64(10), reader.GetValue(metrics.AuthenticationAttempts.Definition))
+			assert.Empty(t, reader.ListPoints(metrics.AuthenticationEventDrops.Definition))
 		})
 	})
 
@@ -293,8 +293,8 @@ func TestPublisherMetrics(t *testing.T) {
 		_, attempt := NewAttempt(t.Context(), corev1.Session_Status_Authentication_Info_REFRESH_TOKEN, nil)
 		assert.False(t, p.Finish(t.Context(), attempt, grpcutils.Unauthenticated("")))
 
-		assert.Equal(t, float64(1), reader.GetValue(metrics.AuthnAttempts.Definition))
-		assert.Empty(t, reader.ListPoints(metrics.AuthnEventDrops.Definition))
+		assert.Equal(t, float64(1), reader.GetValue(metrics.AuthenticationAttempts.Definition))
+		assert.Empty(t, reader.ListPoints(metrics.AuthenticationEventDrops.Definition))
 	})
 
 	t.Run("rate limited", func(t *testing.T) {
@@ -306,13 +306,13 @@ func TestPublisherMetrics(t *testing.T) {
 			for range keyLimit + 3 {
 				p.Finish(t.Context(), attempt, grpcutils.Unauthenticated(""))
 			}
-			assert.Equal(t, 3, getEventDrops(reader, metrics.AuthnEventDropReasonRateLimited))
+			assert.Equal(t, 3, getEventDrops(reader, metrics.AuthenticationEventDropReasonRateLimited))
 
 			p.verifiedLimiter = rate.NewLimiter(0, 0)
 			finish(p, 5)
-			assert.Equal(t, 8, getEventDrops(reader, metrics.AuthnEventDropReasonRateLimited))
-			assert.Equal(t, float64(8), reader.GetValue(metrics.AuthnEventDrops.Definition))
-			assert.Equal(t, float64(keyLimit+8), reader.GetValue(metrics.AuthnAttempts.Definition))
+			assert.Equal(t, 8, getEventDrops(reader, metrics.AuthenticationEventDropReasonRateLimited))
+			assert.Equal(t, float64(8), reader.GetValue(metrics.AuthenticationEventDrops.Definition))
+			assert.Equal(t, float64(keyLimit+8), reader.GetValue(metrics.AuthenticationAttempts.Definition))
 		})
 	})
 
@@ -322,8 +322,8 @@ func TestPublisherMetrics(t *testing.T) {
 		p.verifiedLimiter = rate.NewLimiter(rate.Inf, 0)
 
 		finish(p, publisherQueueSize+7)
-		assert.Equal(t, 7, getEventDrops(reader, metrics.AuthnEventDropReasonQueueFull))
-		assert.Equal(t, float64(7), reader.GetValue(metrics.AuthnEventDrops.Definition))
+		assert.Equal(t, 7, getEventDrops(reader, metrics.AuthenticationEventDropReasonQueueFull))
+		assert.Equal(t, float64(7), reader.GetValue(metrics.AuthenticationEventDrops.Definition))
 	})
 
 	for _, tc := range []struct {
@@ -335,19 +335,19 @@ func TestPublisherMetrics(t *testing.T) {
 		{
 			name:    "no subscriber",
 			pubSubC: &fakePubSub{noIDs: true},
-			reason:  metrics.AuthnEventDropReasonNoSubscriber,
+			reason:  metrics.AuthenticationEventDropReasonNoSubscriber,
 			paused:  true,
 		},
 		{
 			name:    "unimplemented",
 			pubSubC: &fakePubSub{err: status.Error(codes.Unimplemented, "")},
-			reason:  metrics.AuthnEventDropReasonNoSubscriber,
+			reason:  metrics.AuthenticationEventDropReasonNoSubscriber,
 			paused:  true,
 		},
 		{
 			name:    "publish failed",
 			pubSubC: &fakePubSub{err: status.Error(codes.Unavailable, "")},
-			reason:  metrics.AuthnEventDropReasonPublishFailed,
+			reason:  metrics.AuthenticationEventDropReasonUnconfirmed,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -363,7 +363,7 @@ func TestPublisherMetrics(t *testing.T) {
 				finish(p, 3)
 				synctest.Wait()
 				assert.Equal(t, 7, getEventDrops(reader, tc.reason))
-				assert.Equal(t, float64(7), reader.GetValue(metrics.AuthnEventDrops.Definition))
+				assert.Equal(t, float64(7), reader.GetValue(metrics.AuthenticationEventDrops.Definition))
 
 				published := 0
 				for _, req := range tc.pubSubC.getReqs() {
@@ -377,6 +377,32 @@ func TestPublisherMetrics(t *testing.T) {
 			})
 		})
 	}
+}
+
+func TestPublisherPartialMetrics(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reader := metricstest.New(t)
+		pubSubC := &fakePubSub{maxID: 3}
+		p := NewPublisher(&PublisherOpts{OcteliumC: &fakeOcteliumC{pubSubC: pubSubC}})
+		newFailures := func(count int) []*Failure {
+			var ret []*Failure
+			for range count {
+				ret = append(ret, &Failure{Info: &corev1.Session_Status_Authentication_Info{}})
+			}
+			return ret
+		}
+
+		p.publish(t.Context(), newFailures(5))
+		assert.Equal(t, 2, getEventDrops(reader, metrics.AuthenticationEventDropReasonNoSubscriber))
+		assert.Zero(t, p.pausedUntil.Load(), "a part of the events was stored")
+
+		p.publish(t.Context(), newFailures(3))
+		assert.Equal(t, float64(2), reader.GetValue(metrics.AuthenticationEventDrops.Definition))
+
+		p.publish(t.Context(), []*Failure{{Reason: "\xff"}})
+		assert.Equal(t, 1, getEventDrops(reader, metrics.AuthenticationEventDropReasonInvalid))
+		assert.Len(t, pubSubC.getReqs(), 2)
+	})
 }
 
 type blockingPubSub struct {
@@ -417,7 +443,7 @@ func TestPublisherShutdown(t *testing.T) {
 			published += len(req.Messages)
 		}
 		assert.Equal(t, count, published)
-		assert.Empty(t, reader.ListPoints(metrics.AuthnEventDrops.Definition))
+		assert.Empty(t, reader.ListPoints(metrics.AuthenticationEventDrops.Definition))
 	})
 
 	t.Run("not running", func(t *testing.T) {
@@ -459,7 +485,7 @@ func TestPublisherShutdown(t *testing.T) {
 			p.Shutdown(ctx)
 			assert.Equal(t, 5*time.Second, time.Since(startedAt))
 			assert.Equal(t, publisherQueueSize+1, pubSubC.count)
-			assert.Equal(t, publisherQueueSize+1, getEventDrops(reader, metrics.AuthnEventDropReasonPublishFailed))
+			assert.Equal(t, publisherQueueSize+1, getEventDrops(reader, metrics.AuthenticationEventDropReasonUnconfirmed))
 		})
 	})
 }

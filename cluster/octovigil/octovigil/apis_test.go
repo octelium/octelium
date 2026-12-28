@@ -565,15 +565,15 @@ func TestAuthenticateOnlyRPC(t *testing.T) {
 			assert.Empty(t, resp.ServiceConfigName)
 
 			if tc.isAuthenticated {
-				assert.Empty(t, r.ListPoints(metrics.AuthzDecisionDuration.Definition))
-				assert.Empty(t, r.ListPoints(metrics.AuthzAuthenticationFailures.Definition))
+				assert.Empty(t, r.ListPoints(metrics.AuthorizationDecisionDuration.Definition))
+				assert.Empty(t, r.ListPoints(metrics.AuthorizationSessionValidationFailures.Definition))
 				return
 			}
 
-			assert.Equal(t, 1, r.GetCount(metrics.AuthzDecisionDuration.Definition))
-			assert.Equal(t, 1, r.GetCount(metrics.AuthzDecisionDuration.Definition,
-				metrics.AttrDecision.String(metrics.DecisionUnauthenticated)))
-			assert.Equal(t, float64(1), r.GetValue(metrics.AuthzAuthenticationFailures.Definition))
+			assert.Equal(t, 1, r.GetCount(metrics.AuthorizationDecisionDuration.Definition))
+			assert.Equal(t, 1, r.GetCount(metrics.AuthorizationDecisionDuration.Definition,
+				metrics.AttrDecision.String(metrics.DecisionDenied), metrics.AttrOutcome.String(metrics.OutcomeSuccess)))
+			assert.Equal(t, float64(1), r.GetValue(metrics.AuthorizationSessionValidationFailures.Definition))
 		})
 	}
 }
@@ -602,7 +602,7 @@ func TestAuthorizeRPC(t *testing.T) {
 		}
 		resp, err := srv.Authorize(t.Context(), &coctovigilv1.AuthorizeRequest{ServiceUID: "service", SessionUID: "missing"})
 		assert.Nil(t, resp)
-		assert.ErrorIs(t, err, acache.SessionNotFound)
+		assert.Equal(t, codes.Unauthenticated, status.Code(err))
 		downstream.errs["user"] = status.Error(codes.Unavailable, "user unavailable")
 		assert.Nil(t, srv.s.cache.DeleteUser(downstream.user))
 		resp, err = srv.Authorize(t.Context(), &coctovigilv1.AuthorizeRequest{ServiceUID: "service", SessionUID: downstream.session.Metadata.Uid})

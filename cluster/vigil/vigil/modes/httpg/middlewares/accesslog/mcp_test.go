@@ -17,6 +17,7 @@
 package accesslog
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -209,4 +210,59 @@ func TestMCPErrorMessageVisibility(t *testing.T) {
 			DisableResponseBody: true,
 		},
 	}))
+}
+
+func TestMCPResponseInfo(t *testing.T) {
+	const sse = "text/event-stream"
+
+	for _, tc := range []struct {
+		name        string
+		contentType string
+		body        string
+		want        *middlewares.MCPResponseInfo
+	}{
+		{name: "result", body: mcpRespBody, want: &middlewares.MCPResponseInfo{HasResult: true}},
+		{name: "empty", want: &middlewares.MCPResponseInfo{}},
+		{name: "invalid", body: `{"jsonrpc":"2.0","id":1,"res`, want: &middlewares.MCPResponseInfo{}},
+		{
+			name: "error", body: `{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"unknown"}}`,
+			want: &middlewares.MCPResponseInfo{HasResult: true, IsProtocolError: true, ErrorCode: -32601},
+		},
+		{
+			name: "toolError", body: `{"jsonrpc":"2.0","id":1,"result":{"isError":true,"content":[]}}`,
+			want: &middlewares.MCPResponseInfo{HasResult: true, IsToolError: true},
+		},
+		{
+			name: "truncated", body: fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":{"a":"%s"}}`, strings.Repeat("x", 1<<20)),
+			want: &middlewares.MCPResponseInfo{IsTruncated: true},
+		},
+		{
+			name: "stream", contentType: sse,
+			body: "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\ndata: " + mcpRespBody + "\n\n",
+			want: &middlewares.MCPResponseInfo{HasResult: true, EventCount: 2},
+		},
+		{
+			name: "streamWithoutResult", contentType: sse,
+			body: "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}\n\n",
+			want: &middlewares.MCPResponseInfo{EventCount: 1},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			reqCtx := newMCPReqCtx(t, nil)
+			md := &middleware{
+				next: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					contentType := tc.contentType
+					if contentType == "" {
+						contentType = "application/json"
+					}
+					w.Header().Set("Content-Type", contentType)
+					w.Write([]byte(tc.body))
+				}),
+			}
+
+			md.serveMCP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost,
+				"http://my-mcp.example.com/mcp", strings.NewReader(mcpReqBody)), reqCtx)
+			assert.Equal(t, tc.want, reqCtx.MCPResponse)
+		})
+	}
 }

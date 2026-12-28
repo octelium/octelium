@@ -353,8 +353,8 @@ func TestRequestPanic(t *testing.T) {
 			assert.Equal(t, map[bool]float64{
 				true:  1,
 				false: 0,
-			}[tc.isCommitted], r.GetValue(metrics.EventSubscriberClosures.Definition,
-				metrics.AttrReason.String(metrics.EventSubscriberClosureReasonOther)))
+			}[tc.isCommitted], r.GetValue(metrics.ResourceEventSubscriberClosures.Definition,
+				metrics.AttrReason.String(metrics.ResourceEventSubscriberClosureReasonOther)))
 
 			_, isCached, err := srv.doGetCache(ctx,
 				&rmetav1.GetOptions{Uid: usr.Metadata.Uid}, api, version, kind)

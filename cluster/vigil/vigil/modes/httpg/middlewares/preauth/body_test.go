@@ -606,7 +606,7 @@ func TestWriteBodyError(t *testing.T) {
 	svc := newTestBodyService(tstServiceHTTP)
 	svc.Metadata = &metav1.Metadata{Name: "svc.default"}
 	svc.Status = &corev1.Service_Status{NamespaceRef: &metav1.ObjectReference{Name: "default"}}
-	serviceMetrics := metricutils.NewServiceMetrics(svc)
+	serviceMetrics := metricutils.NewServiceMetrics(func() *corev1.Service { return svc })
 
 	canceledCtx, cancel := context.WithCancel(t.Context())
 	cancel()
@@ -636,8 +636,8 @@ func TestWriteBodyError(t *testing.T) {
 		assert.Equal(t, errors.Is(tc.err, middlewares.ErrBodyMemoryExhausted), w.Header().Get("Retry-After") != "")
 	}
 
-	assert.Equal(t, 1.0, metricsReader.GetValue(metrics.AccessConnectionRejections.Definition, metrics.AttrReason.String(metrics.ConnectionRejectionReasonBodyBudget)))
-	assert.Equal(t, 1.0, metricsReader.GetValue(metrics.AccessConnectionRejections.Definition))
+	assert.Equal(t, 1.0, metricsReader.GetValue(metrics.AccessRejections.Definition, metrics.AttrReason.String(metrics.AccessRejectionReasonBodyBudget)))
+	assert.Equal(t, 1.0, metricsReader.GetValue(metrics.AccessRejections.Definition))
 }
 
 func TestHasPreAuthPlugin(t *testing.T) {

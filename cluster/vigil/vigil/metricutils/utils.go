@@ -40,6 +40,8 @@ func GetServiceAttributes(svc *corev1.Service) []attribute.KeyValue {
 }
 
 type ServiceMetrics struct {
+	getService func() *corev1.Service
+
 	attrs []attribute.KeyValue
 	set   attribute.Set
 
@@ -49,12 +51,14 @@ type ServiceMetrics struct {
 	receivedPackets atomic.Int64
 }
 
-func NewServiceMetrics(svc *corev1.Service) *ServiceMetrics {
+func NewServiceMetrics(getService func() *corev1.Service) *ServiceMetrics {
+	svc := getService()
 	attrs := GetServiceAttributes(svc)
 
 	ret := &ServiceMetrics{
-		attrs: attrs,
-		set:   attribute.NewSet(attrs...),
+		getService: getService,
+		attrs:      attrs,
+		set:        attribute.NewSet(attrs...),
 	}
 
 	ret.observeTransferred(metrics.AccessIO, &ret.sentBytes, &ret.receivedBytes)
@@ -168,8 +172,8 @@ func (m *ServiceMetrics) AtSessionEnd(startedAt time.Time) {
 	metrics.AccessSessionDuration.RecordSet(ctx, time.Since(startedAt).Seconds(), m.set)
 }
 
-func (m *ServiceMetrics) AddConnectionRejection(reason string) {
-	m.Add(metrics.AccessConnectionRejections, 1, metrics.AttrReason.String(reason))
+func (m *ServiceMetrics) AddRejection(reason string) {
+	m.Add(metrics.AccessRejections, 1, metrics.AttrReason.String(reason))
 }
 
 func (m *ServiceMetrics) AddUpstreamFailover(config, reason string) {
@@ -189,13 +193,16 @@ func (m *ServiceMetrics) AddDecision(stage string,
 	switch {
 	case errors.Is(err, context.Canceled), grpcerr.IsCanceled(err):
 	case err != nil:
-		m.addDecision(stage, metrics.DecisionError, getErrorReason(err))
+		m.addDecision(stage, metrics.DecisionDenied, getErrorReason(err))
 	case resp.GetIsAuthorized():
-		m.addDecision(stage, metrics.DecisionAllowed, getReason(resp.AuthorizationDecisionReason, false))
+		m.addDecision(stage, metrics.DecisionAllowed, getReason(resp.AuthorizationDecisionReason))
 	case !resp.GetIsAuthenticated() && resp.GetRequestContext() == nil:
-		m.addDecision(stage, metrics.DecisionUnauthenticated, "")
+		m.addDecision(stage, metrics.DecisionDenied, metrics.DecisionReasonUnauthenticated)
+	case isRiskResponse(resp.AuthorizationDecisionReason):
+		m.addDecision(stage, metrics.DecisionDenied, getReason(resp.AuthorizationDecisionReason),
+			metrics.AttrDecisionSource.String(metrics.DecisionSourceRiskResponse))
 	default:
-		m.addDecision(stage, metrics.DecisionDenied, getReason(resp.AuthorizationDecisionReason, true))
+		m.addDecision(stage, metrics.DecisionDenied, getReason(resp.AuthorizationDecisionReason))
 	}
 }
 
@@ -211,7 +218,7 @@ func (m *ServiceMetrics) AddCommandDecision(isAuthorized bool,
 func (m *ServiceMetrics) AddPostAuthorizeDecision(stage, reason string, err error) {
 	switch {
 	case err != nil:
-		m.addDecision(stage, metrics.DecisionError, getErrorReason(err))
+		m.addDecision(stage, metrics.DecisionDenied, getErrorReason(err))
 	case reason == "":
 		m.addDecision(stage, metrics.DecisionDenied, metrics.DecisionReasonPostAuthorize)
 	default:
@@ -220,18 +227,25 @@ func (m *ServiceMetrics) AddPostAuthorizeDecision(stage, reason string, err erro
 }
 
 func getErrorReason(err error) string {
-	if grpcerr.IsUnavailable(err) || grpcerr.IsDeadlineExceeded(err) || errors.Is(err, context.DeadlineExceeded) {
+	switch {
+	case grpcerr.IsUnauthenticated(err):
+		return metrics.DecisionReasonUnauthenticated
+	case grpcerr.IsUnavailable(err), grpcerr.IsDeadlineExceeded(err), errors.Is(err, context.DeadlineExceeded):
 		return metrics.DecisionReasonAuthorizationUnavailable
+	default:
+		return metrics.DecisionReasonAuthorizationError
 	}
-
-	return metrics.DecisionReasonAuthorizationError
 }
 
-func (m *ServiceMetrics) addDecision(stage, decision, reason string) {
-	attrs := []attribute.KeyValue{
-		metrics.AttrAccessStage.String(stage),
-		metrics.AttrDecision.String(decision),
+func (m *ServiceMetrics) addDecision(stage, decision, reason string, attrs ...attribute.KeyValue) {
+	if m == nil {
+		return
 	}
+
+	attrs = append(attrs,
+		metrics.AttrServiceAnonymous.Bool(m.getService().GetSpec().GetIsAnonymous()),
+		metrics.AttrAccessStage.String(stage),
+		metrics.AttrDecision.String(decision))
 	if reason != "" {
 		attrs = append(attrs, metrics.AttrReason.String(reason))
 	}
@@ -244,20 +258,16 @@ const (
 	riskKindResponseAction = "ResponseAction"
 )
 
-func getReason(reason *corev1.AccessLog_Entry_Common_Reason, isDenied bool) string {
-	switch reason.GetType() {
-	case corev1.AccessLog_Entry_Common_Reason_TYPE_UNKNOWN_REASON:
-		return ""
-	case corev1.AccessLog_Entry_Common_Reason_POLICY_MATCH:
-		policyMatch := reason.GetDetails().GetPolicyMatch()
-		ref := policyMatch.GetInlinePolicy().GetResourceRef()
-
-		switch {
-		case !isDenied:
-		case ref.GetApiVersion() == riskAPIVersion && ref.GetKind() == riskKindResponseAction:
-			return metrics.DecisionReasonPolicyMatchRiskResponse
-		}
+func getReason(reason *corev1.AccessLog_Entry_Common_Reason) string {
+	if typ := reason.GetType(); typ != corev1.AccessLog_Entry_Common_Reason_TYPE_UNKNOWN_REASON {
+		return typ.String()
 	}
 
-	return reason.GetType().String()
+	return ""
+}
+
+func isRiskResponse(reason *corev1.AccessLog_Entry_Common_Reason) bool {
+	ref := reason.GetDetails().GetPolicyMatch().GetInlinePolicy().GetResourceRef()
+
+	return ref.GetApiVersion() == riskAPIVersion && ref.GetKind() == riskKindResponseAction
 }

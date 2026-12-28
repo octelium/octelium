@@ -104,7 +104,7 @@ func New(ctx context.Context, opts *modes.Opts) (*Server, error) {
 		lbManager:    opts.LBManager,
 		secretMan:    opts.SecretMan,
 		opts:         opts,
-		metricsStore: metricutils.NewServiceMetrics(opts.VCache.GetService()),
+		metricsStore: metricutils.NewServiceMetrics(opts.VCache.GetServiceReadOnly),
 	}
 
 	octeliumC := opts.OcteliumC
@@ -295,7 +295,7 @@ func (s *Server) handleConn(ctx context.Context, c net.Conn) {
 	_ = c.SetDeadline(time.Time{})
 	if err != nil {
 		zap.L().Debug("Could not establish a newServerConn")
-		s.metricsStore.AddConnectionRejection(metrics.ConnectionRejectionReasonHandshake)
+		s.metricsStore.AddRejection(metrics.AccessRejectionReasonHandshake)
 		c.Close()
 		return
 	}

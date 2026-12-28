@@ -27,7 +27,7 @@ import (
 )
 
 func (s *server) observeFailingProviders() {
-	metrics.AuthnProviderFailingCount.Observe(func(observe metrics.ObserveFn[int64]) {
+	metrics.AuthenticationProviderFailingCount.Observe(func(observe metrics.ObserveFn[int64]) {
 		observe(s.failingProviders.Load())
 	})
 }
@@ -37,8 +37,8 @@ func addRegistration(ctx context.Context, typ string, err error) {
 		return
 	}
 
-	metrics.AuthnRegistrations.Add(ctx, 1,
-		metrics.AttrAuthnRegistrationType.String(typ),
+	metrics.AuthenticationRegistrations.Add(ctx, 1,
+		metrics.AttrAuthenticationRegistrationType.String(typ),
 		metrics.AttrOutcome.String(getRegistrationOutcome(ctx, err)))
 }
 
