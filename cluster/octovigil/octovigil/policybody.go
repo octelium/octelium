@@ -22,7 +22,10 @@ import (
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/cluster/common/celengine"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
+	"github.com/pkg/errors"
 )
+
+var errBodyOmitted = errors.New("The request body is omitted")
 
 func isBodyOmitted(i *corev1.RequestContext) bool {
 	return ucorev1.GetRequestHTTP(i.GetRequest()).GetIsBodyOmitted()

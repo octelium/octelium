@@ -29,6 +29,8 @@ import (
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/admin"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/user"
+	"github.com/octelium/octelium/cluster/common/metrics"
+	"github.com/octelium/octelium/cluster/common/metrics/metricstest"
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/octelium/octelium/cluster/common/tests/tstuser"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
@@ -37,7 +39,6 @@ import (
 	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -132,9 +133,9 @@ func TestRequestPanic(t *testing.T) {
 	}
 
 	tcs := []struct {
-		name     string
-		noMetric bool
-		setup    func(s *Server, coreC *authorizationCoreC, svc *corev1.Service)
+		name          string
+		skipAuthorize bool
+		setup         func(s *Server, coreC *authorizationCoreC, svc *corev1.Service)
 	}{
 		{
 			name: "ServiceInlinePolicy",
@@ -200,8 +201,8 @@ func TestRequestPanic(t *testing.T) {
 			},
 		},
 		{
-			name:     "DynamicConfig",
-			noMetric: true,
+			name:          "DynamicConfig",
+			skipAuthorize: true,
 			setup: func(s *Server, coreC *authorizationCoreC, svc *corev1.Service) {
 				svc.Spec.DynamicConfig = &corev1.Service_Spec_DynamicConfig{
 					Rules: []*corev1.Service_Spec_DynamicConfig_Rule{nil},
@@ -217,7 +218,7 @@ func TestRequestPanic(t *testing.T) {
 				name = tc.name + "/Anonymous"
 			}
 			t.Run(name, func(t *testing.T) {
-				reader := setTestMeterProvider(t)
+				r := metricstest.New(t)
 				srv, coreC, downstream := newIdentityService(t)
 				s := srv.s
 
@@ -259,7 +260,9 @@ func TestRequestPanic(t *testing.T) {
 					requirePanicErr(t, err)
 				}
 
-				if !tc.noMetric && !anonymous {
+				countErr := count
+				if !tc.skipAuthorize && !anonymous {
+					countErr = 2 * count
 					for range count {
 						resp, err := client.Authorize(t.Context(), &coctovigilv1.AuthorizeRequest{
 							ServiceUID: svc.Metadata.Uid,
@@ -270,34 +273,11 @@ func TestRequestPanic(t *testing.T) {
 					}
 				}
 
-				var metrics metricdata.ResourceMetrics
-				assert.Nil(t, reader.Collect(t.Context(), &metrics))
-				assert.Equal(t, int64(0), findSumDataPoint(t, &metrics, "authorization.req.active").Value)
-
-				countErr := int64(0)
-				for _, sm := range metrics.ScopeMetrics {
-					for _, m := range sm.Metrics {
-						if m.Name != "authorization.req.total" {
-							continue
-						}
-						for _, dp := range m.Data.(metricdata.Sum[int64]).DataPoints {
-							if val, ok := dp.Attributes.Value("req.error"); ok && val.AsBool() {
-								countErr += dp.Value
-								val, ok = dp.Attributes.Value("req.authorized")
-								assert.True(t, ok)
-								assert.False(t, val.AsBool())
-							}
-						}
-					}
-				}
-				switch {
-				case tc.noMetric:
-					assert.Equal(t, int64(0), countErr)
-				case anonymous:
-					assert.Equal(t, int64(count), countErr)
-				default:
-					assert.Equal(t, int64(2*count), countErr)
-				}
+				assert.Equal(t, countErr, r.GetCount(metrics.AuthzDecisionDuration.Definition,
+					metrics.AttrDecision.String(metrics.DecisionError)))
+				assert.Equal(t, 1, r.GetCount(metrics.AuthzDecisionDuration.Definition,
+					metrics.AttrDecision.String(metrics.DecisionAllowed)))
+				assert.Equal(t, float64(countErr), r.GetValue(metrics.PanicRecoveries.Definition))
 
 				s.octeliumC, s.celEngine = octeliumC, celEngine
 				assert.Nil(t, s.policyTriggerCtl.DeletePolicyTrigger(&corev1.PolicyTrigger{

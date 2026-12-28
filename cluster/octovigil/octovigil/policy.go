@@ -27,6 +27,7 @@ import (
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/common/apivalidation"
 	"github.com/octelium/octelium/cluster/common/celengine"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/octelium/octelium/pkg/grpcerr"
@@ -614,6 +615,10 @@ func (s *Server) getDecisionRule(ctx context.Context, req *getDecisionRuleReq) (
 			var err error
 			isMatched, err = s.celEngine.EvalCondition(ctx, rule.Condition, inputMap)
 			if err != nil {
+				zap.L().Warn("Could not evaluate the Policy rule",
+					zap.Any("policyMatch", s.getMatchedDecisionReason(req.rule).Details.GetPolicyMatch()),
+					zap.Error(err))
+				addEvaluationFailure(ctx, metrics.EvaluationFailureReasonRule, err)
 				return nil, err
 			}
 		}
@@ -692,7 +697,8 @@ func (s *Server) shouldEnforcePolicy(ctx context.Context, req *shouldEnforcePoli
 		func(rule *corev1.Policy_Spec_EnforcementRule) bool {
 			return celengine.IsBodyCondition(rule.GetCondition())
 		}) {
-		return false, errors.Errorf("Cannot evaluate the Policy enforcement rules without the request body")
+		addEvaluationFailure(ctx, metrics.EvaluationFailureReasonEnforcementRule, errBodyOmitted)
+		return false, errors.Wrap(errBodyOmitted, "Cannot evaluate the Policy enforcement rules")
 	}
 
 	var enforceRules []*corev1.Policy_Spec_EnforcementRule
@@ -716,6 +722,7 @@ func (s *Server) shouldEnforcePolicy(ctx context.Context, req *shouldEnforcePoli
 		if err != nil {
 			zap.L().Error("Could not getDecisionEnforcementRule",
 				zap.Any("rule", rule), zap.Error(err))
+			addEvaluationFailure(ctx, metrics.EvaluationFailureReasonEnforcementRule, err)
 			continue
 		}
 		if res.decision == matchDecisionMATCH_YES {
@@ -730,6 +737,9 @@ func (s *Server) shouldEnforcePolicy(ctx context.Context, req *shouldEnforcePoli
 			attrs:     req.attrs,
 		})
 		if err != nil {
+			zap.L().Error("Could not getDecisionEnforcementRule",
+				zap.Any("rule", rule), zap.Error(err))
+			addEvaluationFailure(ctx, metrics.EvaluationFailureReasonEnforcementRule, err)
 			continue
 		}
 		if res.decision == matchDecisionMATCH_YES {

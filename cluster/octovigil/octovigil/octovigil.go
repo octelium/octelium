@@ -37,6 +37,7 @@ import (
 	"github.com/octelium/octelium/cluster/common/grpcutils"
 	"github.com/octelium/octelium/cluster/common/healthcheck"
 	"github.com/octelium/octelium/cluster/common/jwkctl"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/octovigilc"
 	"github.com/octelium/octelium/cluster/common/oscope"
@@ -50,8 +51,6 @@ import (
 	"github.com/octelium/octelium/pkg/grpcerr"
 	"github.com/octelium/octelium/pkg/utils/ldflags"
 	"github.com/pkg/errors"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/metric"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 
@@ -65,7 +64,10 @@ import (
 	usercontroller "github.com/octelium/octelium/cluster/octovigil/octovigil/controllers/users"
 )
 
-const watchResyncInterval = 10 * time.Minute
+const (
+	watchResyncInterval = 10 * time.Minute
+	shutdownTimeout     = 5 * time.Second
+)
 
 type Server struct {
 	octeliumC octeliumc.ClientInterface
@@ -82,7 +84,6 @@ type Server struct {
 	grpcSrv          *grpc.Server
 	ccCtl            *ccctl.Controller
 	policyTriggerCtl *policyTriggerCtl
-	commonMetrics    *commonMetrics
 
 	coreSrv *admin.Server
 }
@@ -190,11 +191,6 @@ func New(ctx context.Context, octeliumC octeliumc.ClientInterface) (*Server, err
 		return nil, err
 	}
 
-	ret.commonMetrics, err = newCommonMetrics(ctx)
-	if err != nil {
-		return nil, err
-	}
-
 	return ret, nil
 }
 
@@ -273,15 +269,15 @@ func getEffectiveDevice(dev *corev1.Device, sess *corev1.Session, now time.Time)
 
 func (s *Server) getConnectionIdentifier(r *coctovigilv1.DoAuthenticateAndAuthorizeRequest) (string, *jwkctl.AccessTokenClaims, error) {
 	if r == nil {
-		return "", nil, errors.Errorf("Nil req")
+		return "", nil, newUnauthenticatedErr(metrics.AuthenticationFailureReasonAccessTokenMissing, "Nil req")
 	}
 
 	if r.Service == nil {
-		return "", nil, errors.Errorf("Nil Service")
+		return "", nil, newUnauthenticatedErr(metrics.AuthenticationFailureReasonAccessTokenMissing, "Nil Service")
 	}
 
 	if r.Request == nil {
-		return "", nil, errors.Errorf("Nil DownstreamRequest")
+		return "", nil, newUnauthenticatedErr(metrics.AuthenticationFailureReasonAccessTokenMissing, "Nil DownstreamRequest")
 	}
 
 	svc := r.Service
@@ -296,8 +292,13 @@ func (s *Server) getConnectionIdentifier(r *coctovigilv1.DoAuthenticateAndAuthor
 		if hdr := s.getHTTPHeadersFromReq(req); hdr != nil {
 			if tkn, err := s.getAccessTokenFromHTTPHeader(hdr); err == nil {
 				claims, err := s.jwkCtl.VerifyAccessToken(tkn)
-				if err != nil {
-					return "", nil, err
+				switch {
+				case errors.Is(err, jwkctl.ErrTokenExpired):
+					return "", nil, newUnauthenticatedErr(
+						metrics.AuthenticationFailureReasonAccessTokenExpired, err.Error())
+				case err != nil:
+					return "", nil, newUnauthenticatedErr(
+						metrics.AuthenticationFailureReasonAccessTokenInvalid, err.Error())
 				}
 
 				return claims.SessionUID, claims, nil
@@ -305,7 +306,8 @@ func (s *Server) getConnectionIdentifier(r *coctovigilv1.DoAuthenticateAndAuthor
 		}
 	}
 
-	return "", nil, errors.Errorf("Could not find Connection identifier. This is not client connection and there are no auth headers")
+	return "", nil, newUnauthenticatedErr(metrics.AuthenticationFailureReasonAccessTokenMissing,
+		"Could not find Connection identifier. This is not client connection and there are no auth headers")
 }
 
 func (s *Server) getHTTPHeadersFromReq(req *coctovigilv1.DownstreamRequest) map[string]string {
@@ -360,6 +362,29 @@ func (s *Server) getAccessTokenFromHTTPHeader(hdr map[string]string) (string, er
 
 var UnauthenticatedErr = errors.New("Vigil Unauthenticated error")
 
+type unauthenticatedError struct {
+	reason  string
+	message string
+}
+
+func newUnauthenticatedErr(reason, message string) error {
+	return &unauthenticatedError{
+		reason:  reason,
+		message: message,
+	}
+}
+
+func (e *unauthenticatedError) Error() string {
+	return fmt.Sprintf("%s: %s", e.message, UnauthenticatedErr.Error())
+}
+
+func (e *unauthenticatedError) Unwrap() error {
+	return UnauthenticatedErr
+}
+
+var errSessionNotFound = newUnauthenticatedErr(
+	metrics.AuthenticationFailureReasonSessionNotFound, "The Session is not found")
+
 func (s *Server) Authenticate(ctx context.Context, req *coctovigilv1.DoAuthenticateAndAuthorizeRequest) (*acache.DownstreamInfo, error) {
 	return s.authenticate(ctx, req)
 }
@@ -368,13 +393,13 @@ func (s *Server) authenticate(ctx context.Context, req *coctovigilv1.DoAuthentic
 
 	sessID, tknClaims, err := s.getConnectionIdentifier(req)
 	if err != nil {
-		return nil, errors.Wrap(UnauthenticatedErr, fmt.Sprintf("Could not get connection identifier: %+v", err))
+		return nil, err
 	}
 
 	di, err := s.getDownstreamInfo(ctx, sessID)
 	if err != nil {
 		if errors.Is(err, acache.SessionNotFound) {
-			return nil, UnauthenticatedErr
+			return nil, errSessionNotFound
 		}
 		return nil, errors.Errorf("Could not get downstream info from identifier: %+v", err)
 	}
@@ -383,18 +408,20 @@ func (s *Server) authenticate(ctx context.Context, req *coctovigilv1.DoAuthentic
 		di, err = s.getDownstreamInfoFromSessionUID(ctx, tknClaims.SessionUID)
 		if err != nil {
 			if errors.Is(err, acache.SessionNotFound) {
-				return nil, UnauthenticatedErr
+				return nil, errSessionNotFound
 			}
 			return nil, errors.Errorf("Could not get downstream info from Session UID: %+v", err)
 		}
 
 		if !isValidTokenClaims(tknClaims, di.Session) {
-			return nil, errors.Wrap(UnauthenticatedErr, "Token claims are not valid")
+			return nil, newUnauthenticatedErr(
+				metrics.AuthenticationFailureReasonAccessTokenReplaced, "Token claims are not valid")
 		}
 	}
 
 	if ucorev1.ToSession(di.Session).IsExpired() {
-		return nil, errors.Wrap(UnauthenticatedErr, "The Session is expired")
+		return nil, newUnauthenticatedErr(
+			metrics.AuthenticationFailureReasonSessionExpired, "The Session is expired")
 	}
 
 	return di, nil
@@ -524,7 +551,9 @@ func (s *Server) AuthenticateAndAuthorize(ctx context.Context, req *coctovigilv1
 		downstreamInfo, err := s.authenticate(ctx, req)
 		if err != nil {
 			zap.L().Debug("Could not authenticate", zap.Error(err))
-			if errors.Is(err, UnauthenticatedErr) {
+			var authErr *unauthenticatedError
+			if errors.As(err, &authErr) {
+				addAuthenticationFailure(ctx, authErr.reason)
 				return ret, nil
 			}
 			return nil, err
@@ -538,7 +567,7 @@ func (s *Server) AuthenticateAndAuthorize(ctx context.Context, req *coctovigilv1
 		return ret, nil
 	}
 
-	isAuthorized, reason, err := s.isAuthorizedWithMetrics(ctx, ret.RequestContext, req.Additional)
+	isAuthorized, reason, err := s.isAuthorized(ctx, ret.RequestContext, req.Additional)
 	if err != nil {
 		return nil, err
 	}
@@ -549,32 +578,12 @@ func (s *Server) AuthenticateAndAuthorize(ctx context.Context, req *coctovigilv1
 	if isAuthorized {
 		if err := s.setServiceConfig(ctx, ret); err != nil {
 			zap.L().Warn("Could not setServiceConfig", zap.Error(err))
+			addEvaluationFailure(ctx, metrics.EvaluationFailureReasonDynamicConfig, err)
 			return nil, err
 		}
 	}
 
 	return ret, nil
-}
-
-func (s *Server) isAuthorizedWithMetrics(ctx context.Context,
-	req *corev1.RequestContext, additional *coctovigilv1.Authorization) (bool, *corev1.AccessLog_Entry_Common_Reason, error) {
-	startedAt := time.Now()
-	s.commonMetrics.atAuthorizationRequestStart()
-	isAuthorized, reason, err := s.isAuthorized(ctx, req, additional)
-
-	attrs := []attribute.KeyValue{
-		attribute.Bool("req.authorized", isAuthorized),
-		attribute.Bool("req.error", err != nil),
-		attribute.String("namespace", req.GetNamespace().GetMetadata().GetName()),
-		attribute.String("service", req.GetService().GetMetadata().GetName()),
-	}
-
-	if !isAuthorized {
-		attrs = append(attrs, attribute.String("reason", reason.GetType().String()))
-	}
-
-	s.commonMetrics.atAuthorizationRequestEnd(startedAt, metric.WithAttributeSet(attribute.NewSet(attrs...)))
-	return isAuthorized, reason, err
 }
 
 func (s *Server) setServiceConfig(ctx context.Context, resp *coctovigilv1.AuthenticateAndAuthorizeResponse) error {
@@ -598,7 +607,7 @@ func (s *Server) setServiceConfig(ctx context.Context, resp *coctovigilv1.Authen
 
 	for _, rule := range svc.Spec.DynamicConfig.Rules {
 		if isBodyOmitted(reqCtx) && celengine.IsBodyCondition(rule.Condition) {
-			return errors.Errorf("Cannot evaluate the DynamicConfig rule condition without the request body")
+			return errors.Wrap(errBodyOmitted, "Cannot evaluate the DynamicConfig rule condition")
 		}
 
 		isMatch, err := s.celEngine.EvalCondition(ctx, rule.Condition, inputMap)
@@ -610,7 +619,7 @@ func (s *Server) setServiceConfig(ctx context.Context, resp *coctovigilv1.Authen
 		if isMatch {
 			if isBodyOmitted(reqCtx) && (celengine.IsBodyExpression(rule.GetEval()) ||
 				celengine.IsBodyExpression(rule.GetOpa())) {
-				return errors.Errorf("Cannot evaluate the DynamicConfig rule without the request body")
+				return errors.Wrap(errBodyOmitted, "Cannot evaluate the DynamicConfig rule")
 			}
 
 			switch rule.Type.(type) {
@@ -658,7 +667,7 @@ func (s *Server) DoAuthorize(ctx context.Context,
 		return nil, err
 	}
 
-	isAuthorized, reason, err := s.isAuthorized(ctx, req, additional)
+	isAuthorized, reason, err := s.isAuthorized(withEvaluationTest(ctx), req, additional)
 	if err != nil {
 		return nil, err
 	}
@@ -773,6 +782,7 @@ func (s *Server) isAuthorized(ctx context.Context,
 					req.Session.Status.Authentication.Info.Downstream != nil &&
 					req.Session.Status.Authentication.Info.Downstream.IpAddress != "" {
 					if ipAddr != req.Session.Status.Authentication.Info.Downstream.IpAddress {
+						reason.Type = corev1.AccessLog_Entry_Common_Reason_SESSION_IP_ADDRESS_MISMATCH
 						return false, reason, nil
 					}
 				}
@@ -871,8 +881,23 @@ func Run(ctx context.Context) error {
 	<-ctx.Done()
 
 	zap.L().Debug("Received TERM signal. Shutting down...")
+	s.shutdown(shutdownTimeout)
 
 	return nil
+}
+
+func (s *Server) shutdown(timeout time.Duration) {
+	doneCh := make(chan struct{})
+	go func() {
+		s.grpcSrv.GracefulStop()
+		close(doneCh)
+	}()
+
+	select {
+	case <-doneCh:
+	case <-time.After(timeout):
+		zap.L().Warn("Timed out waiting for gRPC server to stop")
+	}
 }
 
 func (s *Server) runWatchers(ctx context.Context, resyncInterval time.Duration) error {

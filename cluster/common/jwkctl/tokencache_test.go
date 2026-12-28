@@ -876,7 +876,7 @@ func TestVerifyAccessTokenCacheExpiry(t *testing.T) {
 				assert.False(t, ok)
 				assert.Nil(t, assertSameAccessTokenVerification(t, c, tknStr))
 				_, err = c.VerifyAccessToken(tknStr)
-				assert.ErrorContains(t, err, "Token is expired")
+				assert.ErrorIs(t, err, ErrTokenExpired)
 				assert.Nil(t, c.accessTokenCache.get(tknStr))
 				assert.Equal(t, 0, c.accessTokenCache.len())
 
@@ -1120,9 +1120,9 @@ func TestVerifyAccessTokenCacheKeyLockWait(t *testing.T) {
 				return err
 			}
 
-			assert.ErrorContains(t, verifyWhileLocked(expiring, expiresAt, func() {
+			assert.ErrorIs(t, verifyWhileLocked(expiring, expiresAt, func() {
 				time.Sleep(time.Until(expiresAt) + 10*time.Millisecond)
-			}), "Token is expired")
+			}), ErrTokenExpired)
 
 			deadline := time.Now().Add(time.Minute)
 			assert.Nil(t, verifyWhileLocked(tknStr, deadline, func() {}))

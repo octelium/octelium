@@ -20,63 +20,73 @@ import (
 	"context"
 	"time"
 
-	"github.com/octelium/octelium/cluster/common/otelutils"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/metric"
+	"github.com/octelium/octelium/apis/cluster/coctovigilv1"
+	"github.com/octelium/octelium/cluster/common/metrics"
+	"github.com/octelium/octelium/cluster/octovigil/octovigil/acache"
+	"github.com/pkg/errors"
 )
 
-type commonMetrics struct {
-	TotalRequests      metric.Int64Counter
-	ActiveRequests     metric.Int64UpDownCounter
-	RequestDuration    metric.Float64Histogram
-	CommonAttributeSet attribute.Set
-}
-
-func newCommonMetrics(ctx context.Context) (*commonMetrics, error) {
-	ret := &commonMetrics{}
-	var err error
-
-	meter := otelutils.GetMeter()
-
-	ret.ActiveRequests, err = meter.Int64UpDownCounter(
-		"authorization.req.active", metric.WithDescription("Number of active requests"))
-	if err != nil {
-		return nil, err
-	}
-
-	ret.TotalRequests, err = meter.Int64Counter("authorization.req.total",
-		metric.WithDescription("Total number of requests"))
-	if err != nil {
-		return nil, err
-	}
-
-	ret.RequestDuration, err = meter.Float64Histogram("authorization.req.duration",
-		metric.WithUnit("us"), metric.WithDescription("Request duration in microseconds"))
-	if err != nil {
-		return nil, err
-	}
-
-	return ret, nil
-}
-
-func (m *commonMetrics) atAuthorizationRequestStart() {
-	m.ActiveRequests.Add(context.Background(), 1, metric.WithAttributeSet(m.CommonAttributeSet))
-}
-
-func (m *commonMetrics) atAuthorizationRequestEnd(startTime time.Time, additionalAttrSet metric.MeasurementOption) {
-
-	ctx := context.Background()
-	m.ActiveRequests.Add(ctx, -1,
-		metric.WithAttributeSet(m.CommonAttributeSet))
-
-	durationUs := float64(time.Since(startTime).Nanoseconds()) / 1000
-
-	if additionalAttrSet == nil {
-		m.RequestDuration.Record(ctx, durationUs, metric.WithAttributeSet(m.CommonAttributeSet))
-		m.TotalRequests.Add(ctx, 1, metric.WithAttributeSet(m.CommonAttributeSet))
+func recordDecision(ctx context.Context, startedAt time.Time, decision string) {
+	if decision == "" ||
+		(decision == metrics.DecisionError && errors.Is(ctx.Err(), context.Canceled)) {
 		return
 	}
 
-	m.RequestDuration.Record(ctx, durationUs, metric.WithAttributeSet(m.CommonAttributeSet), additionalAttrSet)
-	m.TotalRequests.Add(ctx, 1, metric.WithAttributeSet(m.CommonAttributeSet), additionalAttrSet)
+	metrics.AuthzDecisionDuration.RecordSince(ctx, startedAt, metrics.AttrDecision.String(decision))
+}
+
+func getAuthenticateAndAuthorizeDecision(req *coctovigilv1.AuthenticateAndAuthorizeRequest,
+	resp *coctovigilv1.AuthenticateAndAuthorizeResponse) string {
+	switch {
+	case resp == nil:
+		return metrics.DecisionError
+	case resp.IsAuthorized:
+		return metrics.DecisionAllowed
+	case !resp.IsAuthenticated && resp.RequestContext == nil:
+		return metrics.DecisionUnauthenticated
+	case req.AuthenticateOnly:
+		return ""
+	default:
+		return metrics.DecisionDenied
+	}
+}
+
+func getAuthorizeDecision(resp *coctovigilv1.AuthorizeResponse, err error) string {
+	switch {
+	case errors.Is(err, acache.SessionNotFound):
+		return metrics.DecisionUnauthenticated
+	case resp == nil:
+		return metrics.DecisionError
+	case resp.IsAuthorized:
+		return metrics.DecisionAllowed
+	default:
+		return metrics.DecisionDenied
+	}
+}
+
+func addAuthenticationFailure(ctx context.Context, reason string) {
+	metrics.AuthzAuthenticationFailures.Add(ctx, 1, metrics.AttrReason.String(reason))
+}
+
+type evaluationTestKey struct{}
+
+func withEvaluationTest(ctx context.Context) context.Context {
+	return context.WithValue(ctx, evaluationTestKey{}, true)
+}
+
+func addEvaluationFailure(ctx context.Context, reason string, err error) {
+	if isTest, _ := ctx.Value(evaluationTestKey{}).(bool); isTest {
+		return
+	}
+
+	switch {
+	case errors.Is(ctx.Err(), context.Canceled):
+		return
+	case errors.Is(ctx.Err(), context.DeadlineExceeded):
+		reason = metrics.EvaluationFailureReasonTimeout
+	case errors.Is(err, errBodyOmitted):
+		reason = metrics.EvaluationFailureReasonBodyOmitted
+	}
+
+	metrics.AuthzEvaluationFailures.Add(ctx, 1, metrics.AttrReason.String(reason))
 }

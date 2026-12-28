@@ -516,6 +516,8 @@ func (c *Controller) uidToBytes(uid string) ([]byte, error) {
 	return ret, nil
 }
 
+var ErrTokenExpired = errors.New("Token is expired")
+
 var rgxT0 = regexp.MustCompile(`^[A-Za-z0-9-_]{150,256}$`)
 
 func (c *Controller) parseToken(tknStr string) (*authv1.TokenT0, error) {
@@ -627,7 +629,7 @@ func (c *Controller) doParseToken(tknStr string) (*authv1.TokenT0, *jwtKey, erro
 	}
 
 	if tkn.Content.ExpiresAt.IsValid() && time.Now().After(tkn.Content.ExpiresAt.AsTime()) {
-		return nil, nil, errors.Errorf("Token is expired")
+		return nil, nil, ErrTokenExpired
 	}
 
 	return tkn, key, nil

@@ -20,6 +20,7 @@ import (
 	"context"
 	"runtime/debug"
 
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
@@ -38,6 +39,7 @@ func recoverRequest(method string, err *error) {
 		zap.String("method", method),
 		zap.Any("panic", r),
 		zap.ByteString("stack", debug.Stack()))
+	metrics.PanicRecoveries.Add(context.Background(), 1)
 
 	*err = errPanic
 }

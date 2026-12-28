@@ -3171,6 +3171,9 @@ func TestClientlessForwardedAddress(t *testing.T) {
 			resp, err := srv.s.DoAuthorize(t.Context(), req, nil)
 			assert.Nil(t, err)
 			assert.Equal(t, address != "192.0.2.2", resp.IsAuthorized)
+			if !resp.IsAuthorized {
+				assert.Equal(t, corev1.AccessLog_Entry_Common_Reason_SESSION_IP_ADDRESS_MISMATCH, resp.Reason.Type)
+			}
 		})
 	}
 }

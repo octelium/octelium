@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/octelium/octelium/apis/main/corev1"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/pkg/errors"
 	"go.uber.org/zap"
 )
@@ -63,13 +64,15 @@ func (s *Server) getRulesFromPolicyTrigger(ctx context.Context,
 	pt *corev1.PolicyTrigger, usedPolicies *[]string) ([]*policyRule, error) {
 
 	if isBodyOmitted(i) && isBodyPreCondition(pt.Status.PreCondition) {
-		return nil, errors.Errorf("Cannot evaluate the PolicyTrigger preCondition without the request body")
+		addEvaluationFailure(ctx, metrics.EvaluationFailureReasonPolicyTrigger, errBodyOmitted)
+		return nil, errors.Wrap(errBodyOmitted, "Cannot evaluate the PolicyTrigger preCondition")
 	}
 
 	isMatched, err := s.doEvalPreCondition(ctx, i, inputMap, pt.Status.PreCondition)
 	if err != nil {
 		zap.L().Error("Could not getRulesFromPolicyTrigger. Ignoring it...",
 			zap.Any("trigger", pt), zap.Error(err))
+		addEvaluationFailure(ctx, metrics.EvaluationFailureReasonPolicyTrigger, err)
 		return nil, nil
 	}
 	if !isMatched {

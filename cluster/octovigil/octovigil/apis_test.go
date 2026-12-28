@@ -36,12 +36,13 @@ import (
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/admin"
 	"github.com/octelium/octelium/cluster/common/celengine"
+	"github.com/octelium/octelium/cluster/common/metrics"
+	"github.com/octelium/octelium/cluster/common/metrics/metricstest"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/cluster/octovigil/octovigil/acache"
 	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/stretchr/testify/assert"
-	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/credentials/insecure"
@@ -389,8 +390,6 @@ func newAuthorizationService(t *testing.T) (*internalService, *authorizationCore
 	var err error
 	srv.s.celEngine, err = celengine.New(t.Context(), &celengine.Opts{})
 	assert.Nil(t, err)
-	srv.s.commonMetrics, err = newCommonMetrics(t.Context())
-	assert.Nil(t, err)
 	srv.s.coreSrv, err = admin.NewServer(t.Context(), &admin.Opts{OcteliumC: srv.s.octeliumC, IsEmbedded: true})
 	assert.Nil(t, err)
 	srv.s.policyTriggerCtl = &policyTriggerCtl{ptMap: make(map[string]*corev1.PolicyTrigger)}
@@ -549,7 +548,7 @@ func TestAuthenticateOnlyRPC(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			reader := setTestMeterProvider(t)
+			r := metricstest.New(t)
 			srv, coreC := newAuthorizationService(t)
 			if tc.set != nil {
 				tc.set(srv, coreC)
@@ -565,13 +564,16 @@ func TestAuthenticateOnlyRPC(t *testing.T) {
 			assert.Nil(t, resp.Config)
 			assert.Empty(t, resp.ServiceConfigName)
 
-			var metrics metricdata.ResourceMetrics
-			assert.Nil(t, reader.Collect(t.Context(), &metrics))
-			for _, scope := range metrics.ScopeMetrics {
-				for _, m := range scope.Metrics {
-					assert.NotEqual(t, "authorization.req.total", m.Name)
-				}
+			if tc.isAuthenticated {
+				assert.Empty(t, r.ListPoints(metrics.AuthzDecisionDuration.Definition))
+				assert.Empty(t, r.ListPoints(metrics.AuthzAuthenticationFailures.Definition))
+				return
 			}
+
+			assert.Equal(t, 1, r.GetCount(metrics.AuthzDecisionDuration.Definition))
+			assert.Equal(t, 1, r.GetCount(metrics.AuthzDecisionDuration.Definition,
+				metrics.AttrDecision.String(metrics.DecisionUnauthenticated)))
+			assert.Equal(t, float64(1), r.GetValue(metrics.AuthzAuthenticationFailures.Definition))
 		})
 	}
 }

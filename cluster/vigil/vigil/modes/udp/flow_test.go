@@ -121,14 +121,14 @@ func assertUDPAccessLog(t *testing.T, logE *corev1.AccessLog, typ corev1.AccessL
 	assert.Equal(t, sessUID, logE.Entry.Common.SessionRef.GetUid())
 }
 
-func getUDPAuthorizationCount(t *testing.T, reader *sdkmetric.ManualReader) int64 {
+func getUDPEvaluationFailureCount(t *testing.T, reader *sdkmetric.ManualReader) int64 {
 	t.Helper()
 	var rm metricdata.ResourceMetrics
 	require.Nil(t, reader.Collect(t.Context(), &rm))
 	var ret int64
 	for _, scope := range rm.ScopeMetrics {
 		for _, m := range scope.Metrics {
-			if m.Name != "authorization.req.total" {
+			if m.Name != metrics.AuthzEvaluationFailures.Name {
 				continue
 			}
 			sum, ok := m.Data.(metricdata.Sum[int64])
@@ -243,6 +243,18 @@ func isTestUDPDctxClosed(c *dctx) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.isClosed
+}
+
+func getTestUDPRefreshedAt(c *dctx) time.Time {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.refreshedAt
+}
+
+func isTestUDPReauthorized(c *dctx) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.refreshedAt.After(c.createdAt)
 }
 
 func waitTestUDPAuthorization(t *testing.T, c *dctx) bool {
@@ -527,7 +539,8 @@ func TestUDPFlowAuthorization(t *testing.T) {
 	require.Eventually(t, func() bool {
 		return current.packetsFromClient.Load() == 80 && current.bytesFromClient.Load() == received
 	}, time.Second, time.Millisecond)
-	assert.Equal(t, int64(1), getUDPAuthorizationCount(t, reader))
+	assert.Equal(t, int64(1), getUDPDecisionCount(t, reader, metrics.DecisionAllowed))
+	assert.False(t, isTestUDPReauthorized(current))
 	assert.Zero(t, getUDPDecisionCount(t, reader, metrics.DecisionDenied))
 
 	start := nextUDPAccessLog(t, records, svcUID)
@@ -603,7 +616,8 @@ func TestUDPFlowLease(t *testing.T) {
 		exchangeUDPTestDatagram(t, client, upstream, fmt.Appendf(nil, "request-%d", i), fmt.Appendf(nil, "reply-%d", i))
 	}
 	assert.Same(t, current, getTestUDPDctx(srv, client.LocalAddr()))
-	assert.Equal(t, int64(1), getUDPAuthorizationCount(t, reader))
+	assert.Equal(t, int64(1), getUDPDecisionCount(t, reader, metrics.DecisionAllowed))
+	assert.False(t, isTestUDPReauthorized(current))
 	start := nextUDPAccessLog(t, records, svcUID)
 	assertUDPAccessLog(t, start, corev1.AccessLog_Entry_Info_UDP_START, corev1.AccessLog_Entry_Common_ALLOWED, sess.Metadata.Uid)
 	assertNoUDPAccessLog(t, records, svcUID)
@@ -612,7 +626,7 @@ func TestUDPFlowLease(t *testing.T) {
 		svc.Metadata.Labels = map[string]string{"updated": "true"}
 	})
 	sendUDPDenied(t, srv, client, upstream, []byte("denied"))
-	assert.Equal(t, int64(2), getUDPAuthorizationCount(t, reader))
+	assert.Equal(t, int64(1), getUDPDecisionCount(t, reader, metrics.DecisionAllowed))
 	assert.Equal(t, int64(1), getUDPDecisionCount(t, reader, metrics.DecisionDenied))
 	logs := []*corev1.AccessLog{nextUDPAccessLog(t, records, svcUID), nextUDPAccessLog(t, records, svcUID)}
 	if logs[0].Entry.Info.GetUdp().GetType() == corev1.AccessLog_Entry_Info_UDP_END {
@@ -657,6 +671,7 @@ func TestUDPFlowRefresh(t *testing.T) {
 		isClosed        bool
 		denied          int64
 		unauthenticated int64
+		failures        int64
 	}{
 		{
 			name: "Allowed",
@@ -669,6 +684,7 @@ func TestUDPFlowRefresh(t *testing.T) {
 			update: func(t *testing.T, srv *Server) {
 				setTestUDPSessionLabel(t, srv, "error")
 			},
+			failures: 1,
 		},
 		{
 			name: "Denied",
@@ -713,7 +729,7 @@ func TestUDPFlowRefresh(t *testing.T) {
 			exchangeUDPTestDatagram(t, client, upstream, []byte("request"), []byte("reply"))
 			current := getTestUDPDctx(srv, client.LocalAddr())
 			require.NotNil(t, current)
-			assert.Equal(t, int64(1), getUDPAuthorizationCount(t, reader))
+			assert.False(t, isTestUDPReauthorized(current))
 			tc.update(t, srv)
 			time.Sleep(150 * time.Millisecond)
 			sendUDPForwarded(t, client, upstream, []byte("refresh"))
@@ -737,7 +753,8 @@ func TestUDPFlowRefresh(t *testing.T) {
 				}
 				return
 			}
-			assert.Equal(t, int64(2), getUDPAuthorizationCount(t, reader))
+			assert.True(t, isTestUDPReauthorized(current))
+			assert.Equal(t, tc.failures, getUDPEvaluationFailureCount(t, reader))
 			exchangeUDPTestDatagram(t, client, upstream, []byte("after refresh"), []byte("reply"))
 			assert.Same(t, current, getTestUDPDctx(srv, client.LocalAddr()))
 		})
@@ -759,9 +776,10 @@ func TestUDPFlowExpired(t *testing.T) {
 	time.Sleep(350 * time.Millisecond)
 	exchangeUDPTestDatagram(t, client, upstream, []byte("reauthorized"), []byte("reply"))
 	assert.Same(t, current, getTestUDPDctx(srv, client.LocalAddr()))
-	assert.Equal(t, int64(2), getUDPAuthorizationCount(t, reader))
+	assert.True(t, isTestUDPReauthorized(current))
+	refreshedAt := getTestUDPRefreshedAt(current)
 	exchangeUDPTestDatagram(t, client, upstream, []byte("renewed"), []byte("reply"))
-	assert.Equal(t, int64(2), getUDPAuthorizationCount(t, reader))
+	assert.Equal(t, refreshedAt, getTestUDPRefreshedAt(current))
 
 	setTestUDPSessionLabel(t, srv, "error")
 	time.Sleep(350 * time.Millisecond)
@@ -769,13 +787,13 @@ func TestUDPFlowExpired(t *testing.T) {
 		_, err := client.Write(fmt.Appendf(nil, "error-%d", i))
 		require.Nil(t, err)
 		require.Eventually(t, func() bool {
-			return getUDPAuthorizationCount(t, reader) == int64(3+i)
+			return getUDPEvaluationFailureCount(t, reader) == int64(1+i)
 		}, 3*time.Second, time.Millisecond)
 		assert.False(t, waitTestUDPAuthorization(t, current))
 		assertUDPNotForwarded(t, upstream)
 		assert.Same(t, current, getTestUDPDctx(srv, client.LocalAddr()))
 	}
-	assert.Equal(t, int64(5), getUDPAuthorizationCount(t, reader))
+	assert.Equal(t, int64(3), getUDPEvaluationFailureCount(t, reader))
 	assert.Zero(t, getUDPDecisionCount(t, reader, metrics.DecisionDenied))
 	assert.Equal(t, int64(3), current.packetsFromClient.Load())
 
@@ -1006,7 +1024,6 @@ func TestUDPFlowFlushPending(t *testing.T) {
 
 func TestUDPFlowServiceUpdate(t *testing.T) {
 	setTestUDPTimeouts(t, time.Hour, time.Hour)
-	reader := setTestMeterProvider(t)
 	upstream, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	require.Nil(t, err)
 	defer upstream.Close()
@@ -1021,9 +1038,10 @@ func TestUDPFlowServiceUpdate(t *testing.T) {
 	})
 	exchangeUDPTestDatagram(t, client, upstream, []byte("updated"), []byte("reply"))
 	assert.Same(t, current, getTestUDPDctx(srv, client.LocalAddr()))
-	assert.Equal(t, int64(2), getUDPAuthorizationCount(t, reader))
+	assert.True(t, isTestUDPReauthorized(current))
+	refreshedAt := getTestUDPRefreshedAt(current)
 	exchangeUDPTestDatagram(t, client, upstream, []byte("cached"), []byte("reply"))
-	assert.Equal(t, int64(2), getUDPAuthorizationCount(t, reader))
+	assert.Equal(t, refreshedAt, getTestUDPRefreshedAt(current))
 
 	updateTestUDPService(t, srv, func(svc *corev1.Service) {
 		svc.Spec.IsDisabled = true
@@ -1031,12 +1049,13 @@ func TestUDPFlowServiceUpdate(t *testing.T) {
 	_, err = client.Write([]byte("disabled"))
 	require.Nil(t, err)
 	assertUDPNotForwarded(t, upstream)
+	assert.Equal(t, refreshedAt, getTestUDPRefreshedAt(current))
 	updateTestUDPService(t, srv, func(svc *corev1.Service) {
 		svc.Spec.IsDisabled = false
 	})
 	exchangeUDPTestDatagram(t, client, upstream, []byte("enabled"), []byte("reply"))
 	assert.Same(t, current, getTestUDPDctx(srv, client.LocalAddr()))
-	assert.Equal(t, int64(3), getUDPAuthorizationCount(t, reader))
+	assert.True(t, getTestUDPRefreshedAt(current).After(refreshedAt))
 
 	done := make(chan struct{})
 	updated := make(chan struct{})

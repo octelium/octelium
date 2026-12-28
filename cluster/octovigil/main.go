@@ -27,5 +27,7 @@ func init() {
 }
 
 func main() {
-	components.RunComponent(octovigil.Run, nil)
+	components.RunComponent(octovigil.Run, &components.RunComponentOpts{
+		CancelOnSIGTERM: true,
+	})
 }

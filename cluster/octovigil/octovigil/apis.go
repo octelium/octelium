@@ -30,6 +30,7 @@ import (
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/common/celengine"
 	"github.com/octelium/octelium/cluster/common/grpcutils"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/octovigil/octovigil/acache"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/octelium/octelium/pkg/common/pbutils"
@@ -54,7 +55,12 @@ func validateAuthorization(authorization *coctovigilv1.Authorization) error {
 
 func (s *internalService) AuthenticateAndAuthorize(
 	ctx context.Context, req *coctovigilv1.AuthenticateAndAuthorizeRequest) (
-	*coctovigilv1.AuthenticateAndAuthorizeResponse, error) {
+	resp *coctovigilv1.AuthenticateAndAuthorizeResponse, err error) {
+	startedAt := time.Now()
+	defer func() {
+		recordDecision(ctx, startedAt, getAuthenticateAndAuthorizeDecision(req, resp))
+	}()
+
 	if req == nil {
 		return nil, grpcutils.InvalidArg("Nil request")
 	}
@@ -78,7 +84,7 @@ func (s *internalService) AuthenticateAndAuthorize(
 		s.s.cache.SetFetchedService(svc)
 	}
 
-	resp, err := s.s.AuthenticateAndAuthorize(ctx, &coctovigilv1.DoAuthenticateAndAuthorizeRequest{
+	resp, err = s.s.AuthenticateAndAuthorize(ctx, &coctovigilv1.DoAuthenticateAndAuthorizeRequest{
 		Service:          svc,
 		Request:          req.Request,
 		Additional:       req.Additional,
@@ -229,7 +235,12 @@ func (s *internalService) GetDownstreamFromSessionUID(
 
 func (s *internalService) Authorize(
 	ctx context.Context, req *coctovigilv1.AuthorizeRequest) (
-	*coctovigilv1.AuthorizeResponse, error) {
+	resp *coctovigilv1.AuthorizeResponse, err error) {
+	startedAt := time.Now()
+	defer func() {
+		recordDecision(ctx, startedAt, getAuthorizeDecision(resp, err))
+	}()
+
 	if req == nil {
 		return nil, grpcutils.InvalidArg("Nil request")
 	}
@@ -255,10 +266,13 @@ func (s *internalService) Authorize(
 
 	di, err := s.s.getDownstreamInfo(ctx, req.SessionUID)
 	if err != nil {
+		if errors.Is(err, acache.SessionNotFound) {
+			addAuthenticationFailure(ctx, metrics.AuthenticationFailureReasonSessionNotFound)
+		}
 		return nil, err
 	}
 
-	isAuthorized, reason, err := s.s.isAuthorizedWithMetrics(ctx,
+	isAuthorized, reason, err := s.s.isAuthorized(ctx,
 		s.s.getReqCtx(di, req.Request, svc), req.Additional)
 	if err != nil {
 		return nil, err
@@ -286,7 +300,7 @@ func (s *internalService) Evaluate(
 			return nil, grpcutils.InvalidArg("Invalid inlinePolicy")
 		}
 	}
-	ctx = celengine.WithOPAInputCache(ctx)
+	ctx = celengine.WithOPAInputCache(withEvaluationTest(ctx))
 
 	reqCtxMap, err := pbutils.ConvertToMap(req.Ctx)
 	if err != nil {
