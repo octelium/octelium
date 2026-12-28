@@ -40,6 +40,7 @@ import (
 	"github.com/octelium/octelium/cluster/common/urscsrv"
 	"github.com/octelium/octelium/cluster/common/utilnet"
 	"github.com/octelium/octelium/cluster/common/vutils"
+	"github.com/octelium/octelium/cluster/nocturne/nocturne/metricutils"
 	"github.com/octelium/octelium/pkg/grpcerr"
 	"github.com/pkg/errors"
 
@@ -57,6 +58,7 @@ type Controller struct {
 	podLister corelisters.PodLister
 	podSynced cache.InformerSynced
 	queue     workqueue.TypedRateLimitingInterface[string]
+	metrics   *metricutils.Reconciler
 
 	octeliumC octeliumc.ClientInterface
 	regionRef *metav1.ObjectReference
@@ -75,6 +77,8 @@ func NewController(
 		octeliumC: octeliumC,
 		regionRef: regionRef,
 	}
+
+	c.metrics = metricutils.NewReconciler(metricutils.K8sAPIVersion, "Pod", c.queue)
 
 	podInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
 		AddFunc: c.handlePod,
@@ -173,7 +177,7 @@ func (c *Controller) Run(ctx context.Context, workers int) {
 func (c *Controller) runWorker(ctx context.Context) {
 	for {
 		svcName, shutdown := c.queue.Get()
-		if shutdown {
+		if shutdown || ctx.Err() != nil {
 			return
 		}
 
@@ -183,7 +187,10 @@ func (c *Controller) runWorker(ctx context.Context) {
 			reconcileCtx, cancel := context.WithTimeout(ctx, reconcileTimeout)
 			defer cancel()
 
-			if err := c.reconcile(reconcileCtx, svcName); err != nil {
+			startedAt := time.Now()
+			err := c.reconcile(reconcileCtx, svcName)
+			c.metrics.AddResult(ctx, svcName, startedAt, err)
+			if err != nil {
 				zap.L().Warn("Could not reconcile",
 					zap.String("svcName", svcName),
 					zap.Error(err))

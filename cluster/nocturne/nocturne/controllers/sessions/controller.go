@@ -23,8 +23,10 @@ import (
 
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/upstream"
+	"github.com/octelium/octelium/cluster/nocturne/nocturne/metricutils"
 	"github.com/octelium/octelium/pkg/grpcerr"
 	"go.uber.org/zap"
 )
@@ -44,16 +46,19 @@ type Controller struct {
 	orphans map[upstream.ConnIndex]int
 
 	lastSeen map[string]lastSeenObservation
+
+	staleConnectionSweep *metricutils.Sweep
 }
 
 func NewController(
 	octeliumC octeliumc.ClientInterface,
 ) *Controller {
 	return &Controller{
-		octeliumC: octeliumC,
-		indexes:   make(map[string][]upstream.ConnIndex),
-		orphans:   make(map[upstream.ConnIndex]int),
-		lastSeen:  make(map[string]lastSeenObservation),
+		octeliumC:            octeliumC,
+		indexes:              make(map[string][]upstream.ConnIndex),
+		orphans:              make(map[upstream.ConnIndex]int),
+		lastSeen:             make(map[string]lastSeenObservation),
+		staleConnectionSweep: metricutils.NewSweep(metrics.SweepTypeStaleConnection),
 	}
 }
 
@@ -115,6 +120,8 @@ func (c *Controller) deleteIndexesByUID(uid string) {
 }
 
 func (c *Controller) Run(ctx context.Context) {
+	c.staleConnectionSweep.Observe()
+
 	tickerCh := time.NewTicker(reconcileInterval)
 	defer tickerCh.Stop()
 
@@ -137,6 +144,7 @@ func (c *Controller) reconcile(ctx context.Context) error {
 	}
 
 	c.disconnectStaleConnections(ctx, sessList, time.Now())
+	c.staleConnectionSweep.SetCompleted()
 
 	owned := c.getOwnedIndexes(ctx, sessList)
 

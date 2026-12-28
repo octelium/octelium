@@ -101,8 +101,12 @@ func (c *Controller) selectStaleConnections(sessList []*corev1.Session, now time
 func (c *Controller) disconnectStaleConnections(ctx context.Context,
 	sessList []*corev1.Session, now time.Time) {
 	for _, sess := range c.selectStaleConnections(sessList, now) {
-		if err := c.disconnectStaleConnection(ctx, sess.Metadata.Uid,
-			getConnectionLastSeenAt(sess.Status.Connection)); err != nil {
+		isDisconnected, err := c.disconnectStaleConnection(ctx, sess.Metadata.Uid,
+			getConnectionLastSeenAt(sess.Status.Connection))
+		if isDisconnected || err != nil {
+			c.staleConnectionSweep.AddItem(ctx, err)
+		}
+		if err != nil {
 			zap.L().Warn("Could not disconnect the stale Connection",
 				zap.String("sess", sess.Metadata.Name), zap.Error(err))
 		}
@@ -110,19 +114,19 @@ func (c *Controller) disconnectStaleConnections(ctx context.Context,
 }
 
 func (c *Controller) disconnectStaleConnection(ctx context.Context,
-	uid string, lastSeenAt *timestamppb.Timestamp) error {
+	uid string, lastSeenAt *timestamppb.Timestamp) (bool, error) {
 	for attempt := 1; ; attempt++ {
 		sess, err := c.octeliumC.CoreC().GetSession(ctx, &rmetav1.GetOptions{Uid: uid})
 		if err != nil {
 			if grpcerr.IsNotFound(err) {
-				return nil
+				return false, nil
 			}
-			return err
+			return false, err
 		}
 
 		if !isConnectionStale(sess, time.Now()) ||
 			!pbutils.IsEqual(getConnectionLastSeenAt(sess.Status.Connection), lastSeenAt) {
-			return nil
+			return false, nil
 		}
 
 		conn := sess.Status.Connection
@@ -132,18 +136,18 @@ func (c *Controller) disconnectStaleConnection(ctx context.Context,
 		if _, err := c.octeliumC.CoreC().UpdateSession(ctx, sess); err != nil {
 			switch {
 			case grpcerr.IsNotFound(err):
-				return nil
+				return false, nil
 			case grpcerr.IsResourceChanged(err) && attempt < disconnectMaxAttempts:
 				continue
 			default:
-				return err
+				return false, err
 			}
 		}
 
 		zap.L().Info("Disconnected a stale Connection",
 			zap.String("sess", sess.Metadata.Name), zap.Time("lastSeenAt", lastSeenAt.AsTime()))
 
-		return upstream.RemoveAllAddressFromConnection(ctx, c.octeliumC, &corev1.Session{
+		return true, upstream.RemoveAllAddressFromConnection(ctx, c.octeliumC, &corev1.Session{
 			Metadata: sess.Metadata,
 			Status: &corev1.Session_Status{
 				Connection: conn,

@@ -30,6 +30,7 @@ import (
 	"github.com/octelium/octelium/cluster/common/apivalidation"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/vutils"
+	"github.com/octelium/octelium/cluster/nocturne/nocturne/metricutils"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/octelium/octelium/pkg/grpcerr"
 	utils_cert "github.com/octelium/octelium/pkg/utils/cert"
@@ -98,16 +99,25 @@ func setCert(ctx context.Context, octeliumC octeliumc.ClientInterface, secret *k
 	}
 
 	if secret.Name == "cert-cluster" {
-		return doSetCert(ctx, octeliumC, secret)
+		return addResult(ctx, octeliumC, secret, doSetCert)
 	}
 
 	if arg, ok := strings.CutPrefix(secret.Name, "cert-ns-"); ok && arg != "" {
 		if err := apivalidation.ValidateName(arg, 0, 0); err == nil {
-			return doSetCertNS(ctx, octeliumC, secret)
+			return addResult(ctx, octeliumC, secret, doSetCertNS)
 		}
 	}
 
 	return nil
+}
+
+func addResult(ctx context.Context, octeliumC octeliumc.ClientInterface, secret *k8scorev1.Secret,
+	setFn func(ctx context.Context, octeliumC octeliumc.ClientInterface, secret *k8scorev1.Secret) error) error {
+	startedAt := time.Now()
+	err := setFn(ctx, octeliumC, secret)
+	metricutils.AddReconcileResult(ctx, metricutils.K8sAPIVersion, "Secret", startedAt, err)
+
+	return err
 }
 
 func validateCert(ctx context.Context, octeliumC octeliumc.ClientInterface, secret *k8scorev1.Secret) error {

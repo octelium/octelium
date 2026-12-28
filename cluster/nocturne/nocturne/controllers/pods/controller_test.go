@@ -31,11 +31,15 @@ import (
 	"github.com/octelium/octelium/apis/rsc/rcorev1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/admin"
+	"github.com/octelium/octelium/cluster/common/metrics"
+	"github.com/octelium/octelium/cluster/common/metrics/metricstest"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/octelium/octelium/cluster/common/vutils"
+	"github.com/octelium/octelium/cluster/nocturne/nocturne/metricutils"
 	"github.com/octelium/octelium/pkg/utils/utilrand"
 	"github.com/stretchr/testify/assert"
+	"go.opentelemetry.io/otel/attribute"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -645,6 +649,7 @@ func newTstController(t *testing.T, coreC rcorev1.ResourceServiceClient, pods ..
 		octeliumC: &fakeOcteliumC{coreC: coreC},
 		regionRef: &metav1.ObjectReference{Uid: "region-uid"},
 	}
+	c.metrics = metricutils.NewReconciler(metricutils.K8sAPIVersion, "Pod", c.queue)
 	t.Cleanup(c.queue.ShutDown)
 	return c
 }
@@ -979,6 +984,63 @@ func TestPodWorkerRetry(t *testing.T) {
 		assert.Zero(t, c.queue.Len())
 		c.queue.ShutDown()
 		<-done
+	})
+}
+
+func TestPodMetrics(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reader := metricstest.New(t)
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var updates atomic.Int32
+		blockCh := make(chan struct{})
+		coreC := &fakeCoreC{
+			getService: func(ctx context.Context, in *rmetav1.GetOptions) (*corev1.Service, error) {
+				<-blockCh
+				if in.Name == "deleted.default" {
+					return nil, status.Error(codes.NotFound, "not found")
+				}
+				return &corev1.Service{
+					Metadata: &metav1.Metadata{Name: in.Name},
+					Status:   &corev1.Service_Status{},
+				}, nil
+			},
+			updateService: func(ctx context.Context, in *corev1.Service) (*corev1.Service, error) {
+				switch updates.Add(1) {
+				case 1:
+					return nil, status.Error(codes.OutOfRange, "resource changed")
+				case 2:
+					return nil, errors.New("could not update Service")
+				}
+				return in, nil
+			},
+		}
+		c := newTstController(t, coreC,
+			newTstPod("uid", "svc.default", `[{"name":"octelium/octelium","ips":["100.64.0.1"]}]`))
+		c.enqueue("deleted.default")
+		c.enqueue("svc.default")
+		go c.runWorker(ctx)
+		synctest.Wait()
+
+		attrs := []attribute.KeyValue{
+			metrics.AttrResourceAPIVersion.String("k8s/core/v1"),
+			metrics.AttrResourceKind.String("Pod"),
+		}
+		get := func(outcome string) float64 {
+			return reader.GetValue(metrics.ReconcileOperations.Definition,
+				append(attrs, metrics.AttrOutcome.String(outcome))...)
+		}
+		assert.Equal(t, float64(1), reader.GetValue(metrics.ReconcileQueueSize.Definition, attrs...))
+
+		close(blockCh)
+		time.Sleep(time.Second)
+		synctest.Wait()
+		assert.Equal(t, float64(1), get(metrics.OutcomeRejected))
+		assert.Equal(t, float64(1), get(metrics.OutcomeFailure))
+		assert.Equal(t, float64(2), get(metrics.OutcomeSuccess))
+		assert.Equal(t, 4, reader.GetCount(metrics.ReconcileDuration.Definition, attrs...))
+		assert.Zero(t, reader.GetValue(metrics.ReconcileQueueSize.Definition))
+		assert.Zero(t, reader.GetValue(metrics.ReconcileFailingCount.Definition))
 	})
 }
 

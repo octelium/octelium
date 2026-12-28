@@ -25,6 +25,8 @@ import (
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/common/ccctl"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
+	"github.com/octelium/octelium/cluster/nocturne/nocturne/metricutils"
+	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/octelium/octelium/pkg/grpcerr"
@@ -45,6 +47,7 @@ type Controller struct {
 	octeliumC octeliumc.ClientInterface
 	ccCtl     *ccctl.Controller
 	queue     workqueue.TypedRateLimitingInterface[string]
+	metrics   *metricutils.Reconciler
 }
 
 func NewController(ctx context.Context, octeliumC octeliumc.ClientInterface) (*Controller, error) {
@@ -53,6 +56,8 @@ func NewController(ctx context.Context, octeliumC octeliumc.ClientInterface) (*C
 		queue: workqueue.NewTypedRateLimitingQueue(
 			workqueue.NewTypedItemExponentialFailureRateLimiter[string](retryMinInterval, retryMaxInterval)),
 	}
+
+	ret.metrics = metricutils.NewReconciler(ucorev1.APIVersion, ucorev1.KindClusterConfig, ret.queue)
 
 	var err error
 	ret.ccCtl, err = ccctl.New(ctx, octeliumC, &ccctl.Opts{
@@ -102,14 +107,17 @@ func (c *Controller) runResync(ctx context.Context) {
 func (c *Controller) runWorker(ctx context.Context) {
 	for {
 		name, shutdown := c.queue.Get()
-		if shutdown {
+		if shutdown || ctx.Err() != nil {
 			return
 		}
 
 		func() {
 			defer c.queue.Done(name)
 
-			if err := c.reconcile(ctx); err != nil {
+			startedAt := time.Now()
+			err := c.reconcile(ctx)
+			c.metrics.AddResult(ctx, name, startedAt, err)
+			if err != nil {
 				zap.L().Warn("Could not set the ClusterConfig PolicyTrigger. Trying again...",
 					zap.Int("attempt", c.queue.NumRequeues(name)+1),
 					zap.Error(err))

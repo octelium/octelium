@@ -29,6 +29,8 @@ import (
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/admin"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/user"
+	"github.com/octelium/octelium/cluster/common/metrics"
+	"github.com/octelium/octelium/cluster/common/metrics/metricstest"
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/octelium/octelium/cluster/common/tests/tstuser"
 	"github.com/octelium/octelium/cluster/common/upstream"
@@ -276,6 +278,7 @@ func (c *racingCoreC) UpdateSession(ctx context.Context,
 func TestDisconnectStaleConnections(t *testing.T) {
 
 	ctx := context.Background()
+	reader := metricstest.New(t)
 
 	tst, err := tests.Initialize(nil)
 	assert.Nil(t, err, "%+v", err)
@@ -432,6 +435,10 @@ func TestDisconnectStaleConnections(t *testing.T) {
 		cur := getSess(recentlySeen.Metadata.Uid)
 		assert.True(t, cur.Status.IsConnected)
 		assert.Equal(t, recentlySeen.Metadata.ResourceVersion, cur.Metadata.ResourceVersion)
+		assert.Equal(t, float64(3), reader.GetValue(metrics.SweepItems.Definition))
+		assert.Equal(t, float64(3), reader.GetValue(metrics.SweepItems.Definition,
+			metrics.AttrSweepType.String(metrics.SweepTypeStaleConnection),
+			metrics.AttrOutcome.String(metrics.OutcomeSuccess)), "only disconnected Sessions must be counted")
 	})
 
 	t.Run("deleted", func(t *testing.T) {
@@ -439,9 +446,10 @@ func TestDisconnectStaleConnections(t *testing.T) {
 		_, err := fakeC.OcteliumC.CoreC().DeleteSession(ctx, &rmetav1.DeleteOptions{Uid: sess.Metadata.Uid})
 		assert.Nil(t, err, "%+v", err)
 
-		err = c.disconnectStaleConnection(ctx, sess.Metadata.Uid,
+		isDisconnected, err := c.disconnectStaleConnection(ctx, sess.Metadata.Uid,
 			getConnectionLastSeenAt(sess.Status.Connection))
 		assert.Nil(t, err, "%+v", err)
+		assert.False(t, isDisconnected)
 
 		err = c.OnDelete(ctx, sess)
 		assert.Nil(t, err, "%+v", err)
@@ -456,9 +464,10 @@ func TestDisconnectStaleConnections(t *testing.T) {
 			updateSess(cur)
 		})
 
-		err := c.disconnectStaleConnection(ctx, sess.Metadata.Uid,
+		isDisconnected, err := c.disconnectStaleConnection(ctx, sess.Metadata.Uid,
 			getConnectionLastSeenAt(sess.Status.Connection))
 		assert.Nil(t, err, "%+v", err)
+		assert.False(t, isDisconnected)
 		assert.Equal(t, 1, coreC.getUpdates())
 
 		cur := getSess(sess.Metadata.Uid)
@@ -477,9 +486,10 @@ func TestDisconnectStaleConnections(t *testing.T) {
 			updateSess(cur)
 		})
 
-		err := c.disconnectStaleConnection(ctx, sess.Metadata.Uid,
+		isDisconnected, err := c.disconnectStaleConnection(ctx, sess.Metadata.Uid,
 			getConnectionLastSeenAt(sess.Status.Connection))
 		assert.Nil(t, err, "%+v", err)
+		assert.True(t, isDisconnected)
 		assert.Equal(t, 2, coreC.getUpdates())
 
 		cur := getSess(sess.Metadata.Uid)
@@ -534,7 +544,8 @@ func TestDisconnectStaleConnectionErrors(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			coreC := &fakeStaleCoreC{sess: sess, getErr: tc.getErr, updateErr: tc.updateErr}
 			c := NewController(&fakeOcteliumC{coreC: coreC})
-			err := c.disconnectStaleConnection(ctx, sess.Metadata.Uid, lastSeenAt)
+			isDisconnected, err := c.disconnectStaleConnection(ctx, sess.Metadata.Uid, lastSeenAt)
+			assert.False(t, isDisconnected)
 			switch {
 			case tc.name == "ConflictLimit":
 				assert.Equal(t, codes.OutOfRange, status.Code(err))
@@ -547,6 +558,7 @@ func TestDisconnectStaleConnectionErrors(t *testing.T) {
 		})
 	}
 
+	reader := metricstest.New(t)
 	coreC := &fakeStaleCoreC{getErr: errTst}
 	c := NewController(&fakeOcteliumC{coreC: coreC})
 	sessList := []*corev1.Session{sess, newConnectedSession(corev1.Session_Status_Connection_WIREGUARD)}
@@ -555,6 +567,9 @@ func TestDisconnectStaleConnectionErrors(t *testing.T) {
 	assert.Len(t, c.lastSeen, 1)
 	c.disconnectStaleConnections(ctx, sessList, now.Add(staleConnectionGrace))
 	assert.Zero(t, coreC.updates)
+	assert.Equal(t, float64(1), reader.GetValue(metrics.SweepItems.Definition,
+		metrics.AttrSweepType.String(metrics.SweepTypeStaleConnection),
+		metrics.AttrOutcome.String(metrics.OutcomeFailure)))
 }
 
 func TestStaleConnectionGraceAfterReconnect(t *testing.T) {

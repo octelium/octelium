@@ -32,8 +32,10 @@ import (
 	"github.com/octelium/octelium/cluster/common/components"
 	"github.com/octelium/octelium/cluster/common/k8sretry"
 	"github.com/octelium/octelium/cluster/common/k8sutils"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/vutils"
+	"github.com/octelium/octelium/cluster/nocturne/nocturne/metricutils"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/octelium/octelium/pkg/grpcerr"
 	"go.uber.org/zap"
@@ -61,6 +63,7 @@ type Controller struct {
 	spiffeTrustDomain string
 
 	queue            workqueue.TypedRateLimitingInterface[string]
+	metrics          *metricutils.Reconciler
 	k8sUpstreamStore *k8sUpstreamStore
 
 	deletedServicesMu sync.Mutex
@@ -70,7 +73,7 @@ type Controller struct {
 const ns = vutils.K8sNS
 
 func NewController(octeliumC octeliumc.ClientInterface, k8sC kubernetes.Interface) *Controller {
-	return &Controller{
+	ret := &Controller{
 		octeliumC:         octeliumC,
 		k8sC:              k8sC,
 		hasSPIFFE:         os.Getenv("OCTELIUM_ENABLE_SPIFFE_CSI") == "true",
@@ -81,6 +84,10 @@ func NewController(octeliumC octeliumc.ClientInterface, k8sC kubernetes.Interfac
 		k8sUpstreamStore: newK8sUpstreamStore(k8sC),
 		deletedServices:  make(map[string]map[string]*corev1.Service),
 	}
+
+	ret.metrics = metricutils.NewReconciler(ucorev1.APIVersion, ucorev1.KindService, ret.queue)
+
+	return ret
 }
 
 func (c *Controller) Run(ctx context.Context, workers int) {
@@ -101,14 +108,17 @@ func (c *Controller) Run(ctx context.Context, workers int) {
 func (c *Controller) runWorker(ctx context.Context) {
 	for {
 		svcName, shutdown := c.queue.Get()
-		if shutdown {
+		if shutdown || ctx.Err() != nil {
 			return
 		}
 
 		func() {
 			defer c.queue.Done(svcName)
 
-			if err := c.doReconcile(ctx, svcName); err != nil {
+			startedAt := time.Now()
+			err := c.doReconcile(ctx, svcName)
+			c.metrics.AddResult(ctx, svcName, startedAt, err)
+			if err != nil {
 				zap.L().Warn("Could not reconcile Service. Trying again...",
 					zap.String("svc", svcName),
 					zap.Int("attempt", c.queue.NumRequeues(svcName)+1),
@@ -125,6 +135,7 @@ func (c *Controller) runWorker(ctx context.Context) {
 func (c *Controller) doReconcile(ctx context.Context, svcName string) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
+			metrics.PanicRecoveries.Add(ctx, 1)
 			zap.L().Error("Recovered from a panic while reconciling the Service",
 				zap.String("svc", svcName),
 				zap.Any("panic", r),

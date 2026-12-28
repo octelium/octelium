@@ -124,18 +124,18 @@ func TestRunIdentityAssertionKeysLoop(t *testing.T) {
 		time.Sleep(identityAssertionKeysRetryInterval)
 		synctest.Wait()
 		l, c = get()
-		assert.Equal(t, 3, l)
+		assert.Equal(t, 4, l)
 		assert.Equal(t, 1, c, "the first key must be created")
 
 		time.Sleep(identityAssertionKeysInterval - time.Second)
 		synctest.Wait()
 		l, c = get()
-		assert.Equal(t, 3, l, "a successful rotation must wait for the regular interval")
+		assert.Equal(t, 4, l, "a successful rotation must wait for the regular interval")
 
 		time.Sleep(time.Second)
 		synctest.Wait()
 		l, c = get()
-		assert.Equal(t, 4, l)
+		assert.Equal(t, 6, l)
 		assert.Equal(t, 1, c, "an existing key must not be rotated before the rotation interval")
 
 		cancel()

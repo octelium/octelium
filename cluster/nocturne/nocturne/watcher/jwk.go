@@ -65,6 +65,8 @@ func (w *Watcher) doRunJWKSecret(ctx context.Context) error {
 		return err
 	}
 
+	setKeyCreatedAt(&w.accessTokenKeyCreatedAt, secrets.Items)
+
 	for _, secret := range secrets.Items {
 		if err := w.doProcessJWKSecret(ctx, secret); err != nil {
 			zap.L().Warn("Could not doProcessJWKSecret",

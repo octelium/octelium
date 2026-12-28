@@ -29,6 +29,8 @@ import (
 	"github.com/octelium/octelium/apis/rsc/rcorev1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/common/identityassertion"
+	"github.com/octelium/octelium/cluster/common/metrics"
+	"github.com/octelium/octelium/cluster/common/metrics/metricstest"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
@@ -225,6 +227,8 @@ type fakeCoreC struct {
 	listSession       func(*rmetav1.ListOptions) (*corev1.SessionList, error)
 	listCredential    func(*rmetav1.ListOptions) (*corev1.CredentialList, error)
 	listAuthenticator func(*rmetav1.ListOptions) (*corev1.AuthenticatorList, error)
+	listUser          func(*rmetav1.ListOptions) (*corev1.UserList, error)
+	listDevice        func(*rmetav1.ListOptions) (*corev1.DeviceList, error)
 	listSecret        func(*rmetav1.ListOptions) (*corev1.SecretList, error)
 	createSecret      func(*corev1.Secret) (*corev1.Secret, error)
 	deleteSession     func(*rmetav1.DeleteOptions) (*rmetav1.OperationResult, error)
@@ -245,6 +249,16 @@ func (c *fakeCoreC) ListCredential(ctx context.Context,
 func (c *fakeCoreC) ListAuthenticator(ctx context.Context,
 	in *rmetav1.ListOptions, opts ...grpc.CallOption) (*corev1.AuthenticatorList, error) {
 	return c.listAuthenticator(in)
+}
+
+func (c *fakeCoreC) ListUser(ctx context.Context,
+	in *rmetav1.ListOptions, opts ...grpc.CallOption) (*corev1.UserList, error) {
+	return c.listUser(in)
+}
+
+func (c *fakeCoreC) ListDevice(ctx context.Context,
+	in *rmetav1.ListOptions, opts ...grpc.CallOption) (*corev1.DeviceList, error) {
+	return c.listDevice(in)
 }
 
 func (c *fakeCoreC) ListSecret(ctx context.Context,
@@ -274,14 +288,16 @@ func (c *fakeCoreC) CreateSecret(ctx context.Context,
 
 func TestWatcherLoops(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		interval time.Duration
-		run      func(*Watcher, context.Context)
+		name      string
+		interval  time.Duration
+		run       func(*Watcher, context.Context)
+		sweepType string
+		outcome   string
 	}{
-		{"Session", 5 * time.Minute, (*Watcher).runSessions},
-		{"Credential", 7 * time.Minute, (*Watcher).runCredentials},
-		{"Authenticator", 15 * time.Minute, (*Watcher).runAuthenticator},
-		{"JWK", 10 * time.Minute, (*Watcher).runJWKSecret},
+		{"Session", 5 * time.Minute, (*Watcher).runSessions, metrics.SweepTypeExpiredSession, metrics.OutcomeSuccess},
+		{"Credential", 7 * time.Minute, (*Watcher).runCredentials, metrics.SweepTypeExpiredCredential, metrics.OutcomeFailure},
+		{"Authenticator", 15 * time.Minute, (*Watcher).runAuthenticator, "", ""},
+		{"JWK", 10 * time.Minute, (*Watcher).runJWKSecret, "", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -403,7 +419,13 @@ func TestWatcherLoops(t *testing.T) {
 						return &corev1.SecretList{}, nil
 					},
 				}
+				reader := metricstest.New(t)
 				w := InitWatcher(&fakeOcteliumC{coreC: coreC})
+				w.observeMetrics()
+				getAge := func() time.Duration {
+					return time.Duration(reader.GetValue(metrics.SweepAge.Definition,
+						metrics.AttrSweepType.String(tc.sweepType))) * time.Second
+				}
 				done := make(chan struct{})
 				go func() {
 					tc.run(w, ctx)
@@ -414,6 +436,9 @@ func TestWatcherLoops(t *testing.T) {
 				time.Sleep(tc.interval)
 				synctest.Wait()
 				assert.Equal(t, []uint32{0}, getPages())
+				if tc.sweepType != "" {
+					assert.Equal(t, tc.interval, getAge(), "a failed sweep must not reset the age")
+				}
 				time.Sleep(tc.interval)
 				synctest.Wait()
 				if tc.name == "JWK" {
@@ -422,6 +447,12 @@ func TestWatcherLoops(t *testing.T) {
 				} else {
 					assert.Equal(t, []uint32{0, 0, 1}, getPages())
 					assert.Equal(t, []string{"expired"}, getDeleted())
+				}
+				if tc.sweepType != "" {
+					assert.Zero(t, getAge())
+					assert.Equal(t, float64(1), reader.GetValue(metrics.SweepItems.Definition))
+					assert.Equal(t, float64(1), reader.GetValue(metrics.SweepItems.Definition,
+						metrics.AttrSweepType.String(tc.sweepType), metrics.AttrOutcome.String(tc.outcome)))
 				}
 				cancel()
 				<-done
@@ -446,12 +477,14 @@ func TestWatcherRunOnlyInDefaultRegion(t *testing.T) {
 		lists  map[string]int
 	}{
 		{"default", map[string]int{"Session": 3, "Credential": 2, "Authenticator": 1, "Secret": 1,
-			"IdentityAssertionKey": 2, "IdentityAssertionKeyCreate": 2}},
+			"IdentityAssertionKey": 4, "IdentityAssertionKeyCreate": 2,
+			"SessionCount": 24, "UserCount": 8, "DeviceCount": 12}},
 		{"eu", map[string]int{}},
 	} {
 		t.Run(tc.region, func(t *testing.T) {
 			t.Setenv("OCTELIUM_REGION_NAME", tc.region)
 			synctest.Test(t, func(t *testing.T) {
+				reader := metricstest.New(t)
 				ctx, cancel := context.WithCancel(context.Background())
 				defer cancel()
 				var mu sync.Mutex
@@ -462,9 +495,21 @@ func TestWatcherRunOnlyInDefaultRegion(t *testing.T) {
 					lists[kind]++
 				}
 				coreC := &fakeCoreC{
-					listSession: func(*rmetav1.ListOptions) (*corev1.SessionList, error) {
-						list("Session")
+					listSession: func(in *rmetav1.ListOptions) (*corev1.SessionList, error) {
+						if in.ItemsPerPage == 1 {
+							list("SessionCount")
+						} else {
+							list("Session")
+						}
 						return &corev1.SessionList{}, nil
+					},
+					listUser: func(*rmetav1.ListOptions) (*corev1.UserList, error) {
+						list("UserCount")
+						return &corev1.UserList{}, nil
+					},
+					listDevice: func(*rmetav1.ListOptions) (*corev1.DeviceList, error) {
+						list("DeviceCount")
+						return &corev1.DeviceList{}, nil
 					},
 					listCredential: func(*rmetav1.ListOptions) (*corev1.CredentialList, error) {
 						list("Credential")
@@ -493,6 +538,19 @@ func TestWatcherRunOnlyInDefaultRegion(t *testing.T) {
 				mu.Lock()
 				assert.Equal(t, tc.lists, lists)
 				mu.Unlock()
+				if len(tc.lists) == 0 {
+					for _, def := range []*metrics.Definition{
+						metrics.UserCount.Definition, metrics.SessionCount.Definition, metrics.DeviceCount.Definition,
+						metrics.SweepAge.Definition, metrics.SigningKeyAge.Definition,
+					} {
+						assert.Empty(t, reader.ListPoints(def), "%s must only be reported in the default Region", def.Name)
+					}
+				} else {
+					assert.Len(t, reader.ListPoints(metrics.UserCount.Definition), 2)
+					assert.Len(t, reader.ListPoints(metrics.SessionCount.Definition), 6)
+					assert.Len(t, reader.ListPoints(metrics.DeviceCount.Definition), 3)
+					assert.Len(t, reader.ListPoints(metrics.SweepAge.Definition), 2)
+				}
 				cancel()
 			})
 		})
@@ -541,7 +599,12 @@ func TestSessionCleanupErrors(t *testing.T) {
 			return nil, errors.New("could not delete Session")
 		},
 	}
+	reader := metricstest.New(t)
 	w := InitWatcher(&fakeOcteliumC{coreC: coreC})
 	assert.Nil(t, w.doCheckSession(context.Background(), sess))
 	assert.Equal(t, 2, calls)
+	assert.Equal(t, float64(1), reader.GetValue(metrics.SweepItems.Definition), "a Session must be counted once")
+	assert.Equal(t, float64(1), reader.GetValue(metrics.SweepItems.Definition,
+		metrics.AttrSweepType.String(metrics.SweepTypeExpiredSession),
+		metrics.AttrOutcome.String(metrics.OutcomeFailure)))
 }

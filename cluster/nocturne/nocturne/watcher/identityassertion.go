@@ -43,7 +43,7 @@ func (w *Watcher) runIdentityAssertionKeys(ctx context.Context) {
 				return
 			}
 
-			if err := identityassertion.Rotate(ctx, w.octeliumC, time.Now()); err != nil {
+			if err := w.doRunIdentityAssertionKeys(ctx); err != nil {
 				zap.L().Warn("Could not rotate the identity assertion keys", zap.Error(err))
 				interval = identityAssertionKeysRetryInterval
 			} else {
@@ -51,4 +51,19 @@ func (w *Watcher) runIdentityAssertionKeys(ctx context.Context) {
 			}
 		}
 	}
+}
+
+func (w *Watcher) doRunIdentityAssertionKeys(ctx context.Context) error {
+	if err := identityassertion.Rotate(ctx, w.octeliumC, time.Now()); err != nil {
+		return err
+	}
+
+	secrets, err := identityassertion.ListKeySecrets(ctx, w.octeliumC)
+	if err != nil {
+		return err
+	}
+
+	setKeyCreatedAt(&w.identityAssertionKeyCreatedAt, secrets)
+
+	return nil
 }

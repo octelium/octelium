@@ -29,6 +29,8 @@ import (
 	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/apis/rsc/rcorev1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
+	"github.com/octelium/octelium/cluster/common/metrics"
+	"github.com/octelium/octelium/cluster/common/metrics/metricstest"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/octelium/octelium/cluster/common/vutils"
@@ -391,6 +393,12 @@ func TestRetry(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
+				reader := metricstest.New(t)
+				kindAttr := metrics.AttrResourceKind.String("ClusterConfig")
+				get := func(outcome string) int {
+					return int(reader.GetValue(metrics.ReconcileOperations.Definition,
+						metrics.AttrResourceAPIVersion.String("core/v1"), kindAttr, metrics.AttrOutcome.String(outcome)))
+				}
 				coreC.cc = newTstClusterConfig("first")
 				runTstController(t, coreC)
 
@@ -400,6 +408,8 @@ func TestRetry(t *testing.T) {
 
 				attempts := coreC.getAttempts()
 				require.Greater(t, len(attempts), 10)
+				assert.Equal(t, len(attempts), get(metrics.OutcomeFailure))
+				assert.Equal(t, float64(1), reader.GetValue(metrics.ReconcileFailingCount.Definition, kindAttr))
 				assert.Equal(t, retryMinInterval, attempts[1].Sub(attempts[0]))
 				assert.Equal(t, retryMaxInterval, attempts[len(attempts)-1].Sub(attempts[len(attempts)-2]))
 
@@ -410,6 +420,8 @@ func TestRetry(t *testing.T) {
 				synctest.Wait()
 				assert.Equal(t, []string{"first"}, coreC.getPolicies())
 				assert.Equal(t, 1, coreC.getWrites())
+				assert.Equal(t, 1, get(metrics.OutcomeSuccess))
+				assert.Zero(t, reader.GetValue(metrics.ReconcileFailingCount.Definition, kindAttr))
 
 				coreC.set(func() {
 					coreC.attempts = nil

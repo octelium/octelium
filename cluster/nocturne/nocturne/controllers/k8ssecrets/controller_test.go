@@ -32,6 +32,8 @@ import (
 	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/apis/rsc/rcorev1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
+	"github.com/octelium/octelium/cluster/common/metrics"
+	"github.com/octelium/octelium/cluster/common/metrics/metricstest"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/octelium/octelium/cluster/common/vutils"
@@ -357,6 +359,39 @@ func TestCertificateEvents(t *testing.T) {
 	handler.OnAdd(secret, false)
 	handler.OnUpdate(old, secret)
 	assert.Equal(t, 1, coreC.updates)
+}
+
+func TestCertificateMetrics(t *testing.T) {
+	ctx := context.Background()
+	reader := metricstest.New(t)
+	get := func(outcome string) float64 {
+		return reader.GetValue(metrics.ReconcileOperations.Definition,
+			metrics.AttrResourceAPIVersion.String("k8s/core/v1"),
+			metrics.AttrResourceKind.String("Secret"), metrics.AttrOutcome.String(outcome))
+	}
+
+	coreC := &fakeCoreC{}
+	c := &fakeOcteliumC{coreC: coreC}
+	secret := newTstCertificate(t)
+	assert.Nil(t, setCert(ctx, c, secret))
+	secret.Name = "cert-ns-custom"
+	assert.Nil(t, setCert(ctx, c, secret))
+	assert.Equal(t, float64(2), get(metrics.OutcomeSuccess))
+
+	coreC.getErr = errors.New("could not get Secret")
+	assert.NotNil(t, setCert(ctx, c, secret))
+	secret.Data["tls.crt"] = nil
+	assert.NotNil(t, setCert(ctx, c, secret))
+	assert.Equal(t, float64(2), get(metrics.OutcomeFailure))
+
+	secret.Name = "octelium-postgres"
+	assert.Nil(t, setCert(ctx, c, secret))
+	secret.Name = "cert-cluster"
+	secret.Namespace = "default"
+	assert.Nil(t, setCert(ctx, c, secret))
+	assert.Equal(t, float64(4), reader.GetValue(metrics.ReconcileOperations.Definition),
+		"other Kubernetes Secrets must not be counted")
+	assert.Equal(t, 4, reader.GetCount(metrics.ReconcileDuration.Definition))
 }
 
 func TestNamespaceCertificateUpdate(t *testing.T) {

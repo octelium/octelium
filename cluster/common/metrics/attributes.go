@@ -66,6 +66,12 @@ const (
 	AttrIngressXDSType  = attribute.Key("octelium.ingress.xds.type")
 	AttrCertificateName = attribute.Key("octelium.certificate.name")
 
+	AttrSweepType      = attribute.Key("octelium.sweep.type")
+	AttrSessionType    = attribute.Key("octelium.session.type")
+	AttrSessionState   = attribute.Key("octelium.session.state")
+	AttrDeviceState    = attribute.Key("octelium.device.state")
+	AttrSigningKeyType = attribute.Key("octelium.signing_key.type")
+
 	AttrCPUMode                = semconv.CPUModeKey
 	AttrGoMemoryType           = semconv.GoMemoryTypeKey
 	AttrErrorType              = semconv.ErrorTypeKey

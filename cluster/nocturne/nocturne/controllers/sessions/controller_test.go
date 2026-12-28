@@ -34,6 +34,8 @@ import (
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/admin"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/user"
+	"github.com/octelium/octelium/cluster/common/metrics"
+	"github.com/octelium/octelium/cluster/common/metrics/metricstest"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/octelium/octelium/cluster/common/tests/tstuser"
@@ -582,6 +584,47 @@ func TestSessionPeriodicReconcile(t *testing.T) {
 		cancel()
 		<-done
 		assert.ErrorIs(t, c.reconcile(context.Background()), errTst)
+	})
+}
+
+type fakeSweepCoreC struct {
+	fakeListCoreC
+}
+
+func (c *fakeSweepCoreC) GetConfig(ctx context.Context,
+	in *rmetav1.GetOptions, opts ...grpc.CallOption) (*corev1.Config, error) {
+	return nil, errors.New("could not get Config")
+}
+
+func TestStaleConnectionSweepAge(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		reader := metricstest.New(t)
+		var calls atomic.Int32
+		c := NewController(&fakeOcteliumC{coreC: &fakeSweepCoreC{fakeListCoreC{
+			listSession: func(in *rmetav1.ListOptions) (*corev1.SessionList, error) {
+				if calls.Add(1) == 1 {
+					return nil, errors.New("could not list Sessions")
+				}
+				return &corev1.SessionList{}, nil
+			},
+		}}})
+		assert.Empty(t, reader.ListPoints(metrics.SweepAge.Definition))
+
+		go c.Run(t.Context())
+		getAge := func() time.Duration {
+			assert.Len(t, reader.ListPoints(metrics.SweepAge.Definition), 1)
+			return time.Duration(reader.GetValue(metrics.SweepAge.Definition,
+				metrics.AttrSweepType.String(metrics.SweepTypeStaleConnection))) * time.Second
+		}
+		synctest.Wait()
+		assert.Zero(t, getAge())
+		time.Sleep(reconcileInterval)
+		synctest.Wait()
+		assert.Equal(t, reconcileInterval, getAge(), "a failed sweep must not reset the age")
+		time.Sleep(reconcileInterval)
+		synctest.Wait()
+		assert.Equal(t, int32(2), calls.Load())
+		assert.Zero(t, getAge())
 	})
 }
 

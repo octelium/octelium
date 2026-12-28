@@ -18,12 +18,15 @@ package watcher
 
 import (
 	"context"
+	"sync/atomic"
 	"time"
 
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/vutils"
+	"github.com/octelium/octelium/cluster/nocturne/nocturne/metricutils"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	"github.com/octelium/octelium/pkg/grpcerr"
 	"go.uber.org/zap"
@@ -31,11 +34,20 @@ import (
 
 type Watcher struct {
 	octeliumC octeliumc.ClientInterface
+
+	sessionSweep    *metricutils.Sweep
+	credentialSweep *metricutils.Sweep
+
+	inventory                     atomic.Pointer[inventory]
+	accessTokenKeyCreatedAt       atomic.Pointer[time.Time]
+	identityAssertionKeyCreatedAt atomic.Pointer[time.Time]
 }
 
 func InitWatcher(octeliumC octeliumc.ClientInterface) *Watcher {
 	return &Watcher{
-		octeliumC: octeliumC,
+		octeliumC:       octeliumC,
+		sessionSweep:    metricutils.NewSweep(metrics.SweepTypeExpiredSession),
+		credentialSweep: metricutils.NewSweep(metrics.SweepTypeExpiredCredential),
 	}
 }
 
@@ -73,6 +85,9 @@ func (w *Watcher) runSessions(ctx context.Context) {
 				zap.L().Warn("Could not doCheckSession", zap.Error(err), zap.Any("sess", sess))
 			}
 		}
+
+		w.sessionSweep.SetCompleted()
+
 		return nil
 	}
 
@@ -92,11 +107,23 @@ func (w *Watcher) runSessions(ctx context.Context) {
 }
 
 func (w *Watcher) doCheckSession(ctx context.Context, sess *corev1.Session) error {
+	if isExpired, err := w.deleteExpiredSession(ctx, sess); isExpired {
+		w.sessionSweep.AddItem(ctx, err)
+	}
+
+	return nil
+}
+
+func (w *Watcher) deleteExpiredSession(ctx context.Context, sess *corev1.Session) (bool, error) {
+	var isExpired bool
+	var err error
+
 	if time.Now().After(sess.Spec.ExpiresAt.AsTime()) {
+		isExpired = true
 		zap.L().Debug("Deleting expired Session", zap.Any("sess", sess))
-		if _, err := w.octeliumC.CoreC().DeleteSession(ctx,
+		if _, err = w.octeliumC.CoreC().DeleteSession(ctx,
 			&rmetav1.DeleteOptions{Uid: sess.Metadata.Uid}); err == nil {
-			return nil
+			return true, nil
 		} else {
 			zap.L().Warn("Could not delete expired Session", zap.Any("sess", sess), zap.Error(err))
 		}
@@ -105,8 +132,9 @@ func (w *Watcher) doCheckSession(ctx context.Context, sess *corev1.Session) erro
 	if sess.Status.Authentication != nil {
 		if expiresAt := sess.Status.Authentication.SetAt.AsTime().
 			Add(umetav1.ToDuration(sess.Status.Authentication.RefreshTokenDuration).ToGo()); !expiresAt.IsZero() && time.Now().After(expiresAt) {
+			isExpired = true
 			zap.L().Debug("Deleting Session with expired refresh token", zap.Any("sess", sess))
-			if _, err := w.octeliumC.CoreC().DeleteSession(ctx,
+			if _, err = w.octeliumC.CoreC().DeleteSession(ctx,
 				&rmetav1.DeleteOptions{Uid: sess.Metadata.Uid}); err != nil {
 				zap.L().Warn("Could not delete Session by expired refresh token",
 					zap.Any("sess", sess), zap.Error(err))
@@ -114,7 +142,7 @@ func (w *Watcher) doCheckSession(ctx context.Context, sess *corev1.Session) erro
 		}
 	}
 
-	return nil
+	return isExpired, err
 }
 
 func (w *Watcher) runCredentials(ctx context.Context) {
@@ -151,13 +179,18 @@ func (w *Watcher) runCredentials(ctx context.Context) {
 		for _, tkn := range credList {
 			if tkn.Spec.ExpiresAt.IsValid() && time.Now().After(tkn.Spec.ExpiresAt.AsTime()) {
 				zap.L().Debug("Removing expired Credential", zap.Any("cred", tkn))
-				if _, err := w.octeliumC.CoreC().DeleteCredential(ctx,
-					&rmetav1.DeleteOptions{Uid: tkn.Metadata.Uid}); err != nil {
+				_, err := w.octeliumC.CoreC().DeleteCredential(ctx,
+					&rmetav1.DeleteOptions{Uid: tkn.Metadata.Uid})
+				w.credentialSweep.AddItem(ctx, err)
+				if err != nil {
 					zap.L().Warn("Could not delete expired Credential",
 						zap.Any("cred", tkn), zap.Error(err))
 				}
 			}
 		}
+
+		w.credentialSweep.SetCompleted()
+
 		return nil
 	}
 
@@ -249,6 +282,9 @@ func (w *Watcher) Run(ctx context.Context) {
 		return
 	}
 
+	w.observeMetrics()
+
+	go w.runInventory(ctx)
 	go w.runSessions(ctx)
 	go w.runCredentials(ctx)
 	go w.runJWKSecret(ctx)
