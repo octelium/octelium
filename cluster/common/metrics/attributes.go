@@ -24,6 +24,7 @@ import (
 const (
 	AttrOutcome            = attribute.Key("octelium.outcome")
 	AttrReason             = attribute.Key("octelium.reason")
+	AttrOperation          = attribute.Key("octelium.operation")
 	AttrResourceAPIVersion = attribute.Key("octelium.resource.api_version")
 	AttrResourceKind       = attribute.Key("octelium.resource.kind")
 	AttrUserType           = attribute.Key("octelium.user.type")
@@ -65,6 +66,9 @@ const (
 	AttrCPUMode                = semconv.CPUModeKey
 	AttrGoMemoryType           = semconv.GoMemoryTypeKey
 	AttrErrorType              = semconv.ErrorTypeKey
+	AttrDBSystemName           = semconv.DBSystemNameKey
+	AttrDBOperationName        = semconv.DBOperationNameKey
+	AttrDBResponseStatusCode   = semconv.DBResponseStatusCodeKey
 	AttrRPCSystemName          = semconv.RPCSystemNameKey
 	AttrRPCMethod              = semconv.RPCMethodKey
 	AttrRPCResponseStatusCode  = semconv.RPCResponseStatusCodeKey

@@ -22,6 +22,7 @@ import (
 	"strings"
 
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/rscserver/rscserver/rerr"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	"github.com/octelium/octelium/pkg/common/pbutils"
@@ -66,10 +67,13 @@ func parseRscStreamKey(streamKey string) (string, string, string, error) {
 
 func (s *Server) publishWatchEvent(ctx context.Context, api, version, kind string, msg proto.Message) error {
 	if err := s.publishMessage(ctx, api, version, kind, msg); err != nil {
+		addEventPublishFailure(ctx, api, version, kind)
+
 		if s.eventHub != nil {
 			zap.L().Warn("Could not publish the Watch event. Closing all the stream subscribers to force resync",
 				zap.String("api", api), zap.String("version", version), zap.String("kind", kind), zap.Error(err))
-			s.eventHub.closeStream(getRscStreamKey(api, version, kind))
+			s.eventHub.closeStream(getRscStreamKey(api, version, kind),
+				metrics.EventSubscriberClosureReasonPublishFailure)
 		}
 		return err
 	}
@@ -82,7 +86,8 @@ func (s *Server) resyncAfterPanic(ctx context.Context, itm umetav1.ResourceObjec
 		zap.String("api", api), zap.String("version", version), zap.String("kind", kind))
 
 	if s.eventHub != nil {
-		s.eventHub.closeStream(getRscStreamKey(api, version, kind))
+		s.eventHub.closeStream(getRscStreamKey(api, version, kind),
+			metrics.EventSubscriberClosureReasonOther)
 	}
 
 	s.doInvalidateCache(ctx, itm, api, version, kind)

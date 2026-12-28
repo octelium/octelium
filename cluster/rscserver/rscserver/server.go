@@ -25,6 +25,7 @@ import (
 	"runtime"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	grpc_retry "github.com/grpc-ecosystem/go-grpc-middleware/v2/interceptors/retry"
@@ -39,12 +40,14 @@ import (
 	"github.com/octelium/octelium/apis/rsc/rratelimitv1"
 	"github.com/octelium/octelium/apis/rsc/rvectorv1"
 	"github.com/octelium/octelium/cluster/common/grpcutils"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/postgresutils"
 	"github.com/octelium/octelium/cluster/common/redisutils"
 	"github.com/octelium/octelium/cluster/common/spiffec"
 	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
+	"github.com/octelium/octelium/pkg/grpcerr"
 	"github.com/octelium/octelium/pkg/utils/ldflags"
 	"github.com/pkg/errors"
 	"github.com/redis/go-redis/v9"
@@ -68,11 +71,13 @@ type Server struct {
 
 	pubSubSrv *srvPubSub
 
-	opts          *Opts
-	commonMetrics *commonMetrics
+	opts *Opts
 
-	secretmanC       csecretmanv1.MainServiceClient
-	hasSecretManager bool
+	secretmanC             csecretmanv1.MainServiceClient
+	hasSecretManager       bool
+	isSecretManagerUnknown bool
+
+	isShuttingDown atomic.Bool
 }
 
 type startupDialer struct {
@@ -165,6 +170,7 @@ func NewServer(ctx context.Context, o *Opts) (_ *Server, retErr error) {
 	redisOpts := redisutils.NewOptions()
 	redisOpts.PoolSize = max(minRedisPoolSize, 10*runtime.GOMAXPROCS(0))
 	redisC := redis.NewClient(redisOpts)
+	redisC.AddHook(redisMetricsHook{})
 	defer func() {
 		if retErr != nil {
 			redisC.Close()
@@ -190,21 +196,16 @@ func NewServer(ctx context.Context, o *Opts) (_ *Server, retErr error) {
 		o.NewResourceObjectList = vutils.NewResourceObjectList
 	}
 
-	commonMetrics, err := newCommonMetrics(ctx)
-	if err != nil {
-		return nil, err
-	}
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
 	ret := &Server{
-		db:            db,
-		dbLimiter:     newDBLimiter(dbMaxConns),
-		redisC:        redisC,
-		eventHub:      newEventHub(redisC),
-		opts:          o,
-		commonMetrics: commonMetrics,
+		db:        db,
+		dbLimiter: newDBLimiter(dbMaxConns),
+		redisC:    redisC,
+		eventHub:  newEventHub(redisC),
+		opts:      o,
 	}
 
 	return ret, nil
@@ -260,6 +261,8 @@ func (s *Server) Run(ctx context.Context) error {
 	if err := s.setSecretManager(ctx); err != nil {
 		return errors.Wrap(err, "Could not set the secret manager")
 	}
+
+	s.observeMetrics()
 
 	if err := func() error {
 		for range 100 {
@@ -386,6 +389,27 @@ func (s *Server) Run(ctx context.Context) error {
 	return nil
 }
 
+const shutdownTimeout = 5 * time.Second
+
+func (s *Server) Shutdown() {
+	s.isShuttingDown.Store(true)
+
+	doneCh := make(chan struct{})
+	go func() {
+		s.grpcSrv.GracefulStop()
+		close(doneCh)
+	}()
+
+	s.eventHub.closeAll("")
+	s.pubSubSrv.close()
+
+	select {
+	case <-doneCh:
+	case <-time.After(shutdownTimeout):
+		zap.L().Warn("Timed out waiting for gRPC server to stop")
+	}
+}
+
 func (s *Server) Stop() {
 	s.eventHub.Stop()
 
@@ -427,6 +451,7 @@ func (s *Server) setSecretManager(ctx context.Context) error {
 	cc, err := s.getClusterConfig(ctx)
 	if err != nil {
 		zap.L().Warn("Could not getClusterConfig. Skipping using secretManager...", zap.Error(err))
+		s.isSecretManagerUnknown = !grpcerr.IsNotFound(err)
 		return nil
 	}
 
@@ -448,6 +473,7 @@ func (s *Server) setSecretManager(ctx context.Context) error {
 	}
 
 	unaryMiddlewares := []grpc.UnaryClientInterceptor{
+		metrics.UnaryClientInterceptor(),
 		grpc_retry.UnaryClientInterceptor(
 			grpc_retry.WithMax(32),
 			grpc_retry.WithBackoff(grpc_retry.BackoffLinear(1000*time.Millisecond)),

@@ -23,6 +23,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/postgresutils"
 	"github.com/octelium/octelium/cluster/rscserver/rscserver/rerr"
 	"github.com/pkg/errors"
@@ -40,14 +41,14 @@ const (
 	dbConnUserTimeout = 10 * time.Second
 )
 
-type dbOp int
+type dbOp string
 
 const (
-	dbOpGet dbOp = iota
-	dbOpList
-	dbOpWrite
-	dbOpSecretUpdate
-	dbOpWatch
+	dbOpGet          dbOp = "GET"
+	dbOpList         dbOp = "LIST"
+	dbOpWrite        dbOp = "WRITE"
+	dbOpSecretUpdate dbOp = "SECRET_UPDATE"
+	dbOpWatch        dbOp = "WATCH"
 )
 
 type dbLimiter struct {
@@ -77,6 +78,9 @@ func newDBLimiter(maxConns int) *dbLimiter {
 }
 
 func (l *dbLimiter) acquire(ctx context.Context, op dbOp) (func(), error) {
+	operationAttr := metrics.AttrOperation.String(string(op))
+	defer metrics.StorageConnectionWaitDuration.RecordSince(ctx, time.Now(), operationAttr)
+
 	slots := l.slots[op]
 	acquired := 0
 
@@ -102,6 +106,7 @@ func (l *dbLimiter) acquire(ctx context.Context, op dbOp) (func(), error) {
 			return nil, status.FromContextError(ctx.Err()).Err()
 		case <-timeoutCh:
 			release()
+			metrics.StorageConnectionTimeouts.Add(ctx, 1, operationAttr)
 			return nil, rerr.UnavailableWithErr(
 				errors.Errorf("Timed out while waiting for a Postgres connection"))
 		}
@@ -120,9 +125,14 @@ type dbTx struct {
 	release func()
 }
 
-func (t *dbTx) Commit() error {
+func (t *dbTx) Commit(ctx context.Context) error {
 	defer t.release()
-	return t.Tx.Commit()
+
+	startedAt := time.Now()
+	err := t.Tx.Commit()
+	recordPostgresOperation(ctx, startedAt, "COMMIT", err)
+
+	return err
 }
 
 func (t *dbTx) Rollback() error {
@@ -159,8 +169,11 @@ func (s *Server) doExec(ctx context.Context, sqln string, sqlargs ...any) (sql.R
 	}
 	defer release()
 
+	startedAt := time.Now()
+
 	conn, err := s.getDBConn(ctx)
 	if err != nil {
+		recordPostgresOperation(ctx, startedAt, sqln, err)
 		return nil, getDBErr(ctx, err)
 	}
 	defer conn.Close()
@@ -169,6 +182,7 @@ func (s *Server) doExec(ctx context.Context, sqln string, sqlargs ...any) (sql.R
 	})
 
 	ret, err := conn.ExecContext(ctx, sqln, sqlargs...)
+	recordPostgresOperation(ctx, startedAt, sqln, err)
 	if err != nil {
 		if postgresutils.IsUniqueViolation(err) {
 			return nil, err

@@ -49,5 +49,8 @@ func Run(ctx context.Context) error {
 
 	<-ctx.Done()
 
+	zap.L().Debug("Received TERM signal. Shutting down...")
+	srv.Shutdown()
+
 	return nil
 }

@@ -31,6 +31,7 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric/noop"
+	"go.opentelemetry.io/otel/semconv/v1.43.0/dbconv"
 	"go.opentelemetry.io/otel/semconv/v1.43.0/goconv"
 	"go.opentelemetry.io/otel/semconv/v1.43.0/httpconv"
 	"go.opentelemetry.io/otel/semconv/v1.43.0/processconv"
@@ -300,6 +301,7 @@ func TestStandardDefinitions(t *testing.T) {
 		goconv.MemoryUsed{}, goconv.MemoryLimit{}, goconv.MemoryGCGoal{}, goconv.MemoryGCCycles{},
 		goconv.GoroutineCount{}, goconv.ProcessorLimit{},
 		rpcconv.ServerCallDuration{}, rpcconv.ClientCallDuration{}, httpconv.ServerRequestDuration{},
+		dbconv.ClientOperationDuration{},
 	} {
 		standard[m.Name()] = m
 	}

@@ -19,7 +19,7 @@ package rscserver
 import (
 	"context"
 	"regexp"
-	"strings"
+	"time"
 
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/common/vutils"
@@ -27,8 +27,6 @@ import (
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/pkg/errors"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/metric"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -70,61 +68,36 @@ func getRequestInfo(u string) (*regexResult, error) {
 }
 
 func (s *Server) handleUnaryRequest(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (resp any, err error) {
-	defer recoverRequest(info.FullMethod, &err)
-
 	i, err := getRequestInfo(info.FullMethod)
 	if err != nil {
+		defer recoverRequest(info.FullMethod, &err)
 		return handler(ctx, req)
 	}
-	startedAt := pbutils.Now()
-	s.commonMetrics.atRequestStart()
-	commonAttrs := func(err error, op string) metric.MeasurementOption {
-		attrs := []attribute.KeyValue{
-			attribute.Bool("error", err != nil),
-			attribute.String("api", i.api),
-			attribute.String("version", i.version),
-			attribute.String("kind", i.kind),
-		}
-		if op != "" {
-			attrs = append(attrs, attribute.String("op", op))
-		}
-		return metric.WithAttributes(attrs...)
-	}
 
-	defer onPanic(func() {
-		s.commonMetrics.atRequestEnd(startedAt.AsTime(), commonAttrs(errPanic, strings.ToLower(i.verb)))
-	})
+	startedAt := time.Now()
+	defer func() {
+		recordOperation(ctx, startedAt, i, err)
+	}()
+	defer recoverRequest(info.FullMethod, &err)
 
 	switch i.verb {
 	case "Get":
-		ret, err := s.doGet(ctx, req.(*rmetav1.GetOptions), i.api, i.version, i.kind)
-		s.commonMetrics.atRequestEnd(startedAt.AsTime(), commonAttrs(err, "get"))
-		return ret, err
+		return s.doGet(ctx, req.(*rmetav1.GetOptions), i.api, i.version, i.kind)
 	case "List":
 		retItems, listMeta, err := s.doList(ctx, req.(*rmetav1.ListOptions), i.api, i.version, i.kind)
 		if err != nil {
-			s.commonMetrics.atRequestEnd(startedAt.AsTime(), commonAttrs(err, "list"))
 			return nil, err
 		}
-		ret, err := s.toResourceList(retItems, listMeta, i.api, i.version, i.kind)
-		s.commonMetrics.atRequestEnd(startedAt.AsTime(), commonAttrs(err, "list"))
-		return ret, err
+		return s.toResourceList(retItems, listMeta, i.api, i.version, i.kind)
 	case "Create":
-		ret, err := s.doCreate(ctx, req.(umetav1.ResourceObjectI), i.api, i.version, i.kind)
-		s.commonMetrics.atRequestEnd(startedAt.AsTime(), commonAttrs(err, "create"))
-		return ret, err
+		return s.doCreate(ctx, req.(umetav1.ResourceObjectI), i.api, i.version, i.kind)
 	case "Update":
 		ret, _, err := s.doUpdate(ctx, req.(umetav1.ResourceObjectI), i.api, i.version, i.kind)
-		s.commonMetrics.atRequestEnd(startedAt.AsTime(), commonAttrs(err, "update"))
 		return ret, err
 	case "Delete":
-		ret, err := s.doDelete(ctx, req.(*rmetav1.DeleteOptions), i.api, i.version, i.kind)
-		s.commonMetrics.atRequestEnd(startedAt.AsTime(), commonAttrs(err, "delete"))
-		return ret, err
+		return s.doDelete(ctx, req.(*rmetav1.DeleteOptions), i.api, i.version, i.kind)
 	default:
-		ret, err := handler(ctx, req)
-		s.commonMetrics.atRequestEnd(startedAt.AsTime(), commonAttrs(err, ""))
-		return ret, err
+		return handler(ctx, req)
 	}
 }
 
@@ -160,6 +133,16 @@ const (
 var errWatchSubscriberClosed = status.Error(codes.Aborted,
 	"The Watch subscriber fell too far behind. Please reconnect")
 
+var errShuttingDown = status.Error(codes.Unavailable, "The Resource Server is shutting down")
+
+func (s *Server) getWatchClosedErr() error {
+	if s.isShuttingDown.Load() {
+		return errShuttingDown
+	}
+
+	return errWatchSubscriberClosed
+}
+
 func sendInitialStateMarker(stream grpc.ServerStream, req *rmetav1.WatchOptions,
 	typ rmetav1.WatchEvent_InitialState_Type, skippedUIDs []string) error {
 	if !req.InitialStateMarkers {
@@ -189,7 +172,7 @@ func (s *Server) sendInitialState(ctx context.Context,
 		case <-ctx.Done():
 			return nil
 		case <-sub.Done():
-			return errWatchSubscriberClosed
+			return s.getWatchClosedErr()
 		default:
 		}
 
@@ -263,7 +246,7 @@ func (s *Server) sendEventsAfterID(ctx context.Context,
 		case <-ctx.Done():
 			return nil
 		case <-sub.Done():
-			return errWatchSubscriberClosed
+			return s.getWatchClosedErr()
 		default:
 		}
 
@@ -324,6 +307,10 @@ func (s *Server) doHandleStreamRequest(req *rmetav1.WatchOptions, stream grpc.Se
 	}
 	defer s.eventHub.unsubscribe(sub)
 
+	if s.isShuttingDown.Load() {
+		return errShuttingDown
+	}
+
 	switch {
 	case req.AfterID == watchAfterIDLast:
 		if sub.barrierID != streamIDZero {
@@ -346,7 +333,7 @@ func (s *Server) doHandleStreamRequest(req *rmetav1.WatchOptions, stream grpc.Se
 		case <-ctx.Done():
 			return nil
 		case <-sub.Done():
-			return errWatchSubscriberClosed
+			return s.getWatchClosedErr()
 		case ev := <-sub.ch:
 			ev, err = s.getStreamWatchEvent(ctx, req, ev, api, version, kind)
 			if err != nil {

@@ -30,6 +30,8 @@ import (
 	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/apis/rsc/rcorev1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
+	"github.com/octelium/octelium/cluster/common/metrics"
+	"github.com/octelium/octelium/cluster/common/metrics/metricstest"
 	"github.com/octelium/octelium/cluster/common/redisutils"
 	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
@@ -39,7 +41,6 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/grpc"
@@ -263,7 +264,7 @@ func TestRequestPanic(t *testing.T) {
 				return nil
 			}
 
-			reader := setTestMeterProvider(t)
+			r := metricstest.New(t)
 			srv := newTestServer(t, &Opts{
 				PostGet: func(context.Context, umetav1.ResourceObjectI, string, string, string) error {
 					return doPanic(tc.hooks.postGet)
@@ -339,29 +340,21 @@ func TestRequestPanic(t *testing.T) {
 			assert.Contains(t, fmt.Sprint(fields["panic"]), "nil pointer dereference")
 			assert.Contains(t, fields["stack"], "TestRequestPanic")
 
-			if !tc.isWatch {
-				var rm metricdata.ResourceMetrics
-				require.Nil(t, reader.Collect(ctx, &rm))
-				assert.Equal(t, int64(0), findSumDataPoint(t, &rm, "req.active").Value)
+			assert.Equal(t, 1.0, r.GetValue(metrics.PanicRecoveries.Definition))
 
-				hasMetric := false
-				for _, sm := range rm.ScopeMetrics {
-					for _, m := range sm.Metrics {
-						if m.Name != "req.total" {
-							continue
-						}
-						for _, dp := range m.Data.(metricdata.Sum[int64]).DataPoints {
-							op, _ := dp.Attributes.Value("op")
-							hasErr, _ := dp.Attributes.Value("error")
-							if op.AsString() == tc.op && hasErr.AsBool() {
-								hasMetric = true
-								assert.Equal(t, int64(1), dp.Value)
-							}
-						}
-					}
-				}
-				assert.True(t, hasMetric)
+			if !tc.isWatch {
+				assert.Equal(t, 1.0, r.GetValue(metrics.ResourceOperations.Definition,
+					metrics.AttrResourceAPIVersion.String(ucorev1.APIVersion),
+					metrics.AttrResourceKind.String(kind),
+					metrics.AttrOperation.String(strings.ToUpper(tc.op)),
+					metrics.AttrOutcome.String(metrics.OutcomeFailure)))
 			}
+
+			assert.Equal(t, map[bool]float64{
+				true:  1,
+				false: 0,
+			}[tc.isCommitted], r.GetValue(metrics.EventSubscriberClosures.Definition,
+				metrics.AttrReason.String(metrics.EventSubscriberClosureReasonOther)))
 
 			_, isCached, err := srv.doGetCache(ctx,
 				&rmetav1.GetOptions{Uid: usr.Metadata.Uid}, api, version, kind)

@@ -665,7 +665,7 @@ func requireNoDBSlots(t *testing.T, l *dbLimiter) {
 	t.Helper()
 	for _, op := range tstDBOps {
 		for _, slot := range l.slots[op] {
-			require.Len(t, slot, 0, "op: %d", op)
+			require.Len(t, slot, 0, "op: %s", op)
 		}
 	}
 }
@@ -1054,7 +1054,7 @@ func TestDBSlotsReleased(t *testing.T) {
 			srv.lockResourceVersion(ctx, usr, "changed", api, version, kind)
 			if tx, err := srv.lockResourceVersion(ctx, usr, usr.GetMetadata().ResourceVersion, api, version, kind); err == nil {
 				require.Len(t, srv.dbLimiter.slots[dbOpSecretUpdate][0], 1)
-				tx.Commit()
+				tx.Commit(ctx)
 				requireNoDBSlots(t, srv.dbLimiter)
 				tx.Rollback()
 			}

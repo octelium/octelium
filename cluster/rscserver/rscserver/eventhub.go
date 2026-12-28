@@ -25,6 +25,7 @@ import (
 	"time"
 
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/pkg/errors"
@@ -168,7 +169,7 @@ func (h *eventHub) Start(ctx context.Context) error {
 			return
 		}
 
-		hubCtx, cancel := context.WithCancel(ctx)
+		hubCtx, cancel := context.WithCancel(context.WithoutCancel(ctx))
 		h.cancel = cancel
 
 		go h.run(hubCtx)
@@ -182,7 +183,7 @@ func (h *eventHub) Start(ctx context.Context) error {
 func (h *eventHub) Stop() {
 	h.stopOnce.Do(func() {
 		if h.cancel == nil {
-			h.closeAll()
+			h.closeAll("")
 			return
 		}
 
@@ -198,7 +199,7 @@ func (h *eventHub) Stop() {
 			zap.L().Warn("Timed out while waiting for the rsc event hub to exit")
 		}
 
-		h.closeAll()
+		h.closeAll("")
 	})
 }
 
@@ -322,6 +323,18 @@ func (h *eventHub) hasSubscribers(streamKey string) bool {
 	return len(h.subs[streamKey]) > 0
 }
 
+func (h *eventHub) countSubscribers() int {
+	h.mu.RLock()
+	defer h.mu.RUnlock()
+
+	var ret int
+	for _, subs := range h.subs {
+		ret += len(subs)
+	}
+
+	return ret
+}
+
 func (h *eventHub) enqueue(streamKey, id string, ev *rmetav1.WatchEvent) []*eventSubscriber {
 	h.mu.RLock()
 	defer h.mu.RUnlock()
@@ -346,6 +359,7 @@ func (h *eventHub) dispatch(streamKey, id string, ev *rmetav1.WatchEvent) {
 		zap.L().Warn("Watch subscriber queue is full. Closing the subscriber",
 			zap.String("stream", streamKey))
 		h.unsubscribe(sub)
+		addSubscriberClosures(streamKey, 1, metrics.EventSubscriberClosureReasonQueueFull)
 	}
 }
 
@@ -465,7 +479,7 @@ func (h *eventHub) checkGap(ctx context.Context, streamKey string) (err error) {
 			zap.String("stream", streamKey),
 			zap.String("cursor", cursor), zap.String("lastID", lastID))
 
-		h.closeStream(streamKey)
+		h.closeStream(streamKey, metrics.EventSubscriberClosureReasonGap)
 		return nil
 	}
 
@@ -482,17 +496,19 @@ func (h *eventHub) checkGap(ctx context.Context, streamKey string) (err error) {
 		zap.String("stream", streamKey),
 		zap.String("cursor", cursor), zap.String("firstID", firstID))
 
-	h.closeStream(streamKey)
+	h.closeStream(streamKey, metrics.EventSubscriberClosureReasonGap)
 
 	return nil
 }
 
-func (h *eventHub) closeStream(streamKey string) {
+func (h *eventHub) closeStream(streamKey, reason string) {
 	h.mu.Lock()
 	subs := h.subs[streamKey]
 	delete(h.subs, streamKey)
 	delete(h.cursors, streamKey)
 	h.mu.Unlock()
+
+	addSubscriberClosures(streamKey, len(subs), reason)
 
 	for sub := range subs {
 		sub.cancel()
@@ -511,7 +527,9 @@ func (h *eventHub) sleep(ctx context.Context, d time.Duration) {
 
 func (h *eventHub) readStreams(ctx context.Context, conn *redis.Conn, args []string) (_ []redis.XStream, err error) {
 	defer vutils.RecoverErr(&err)
-	defer onPanic(h.closeAll)
+	defer onPanic(func() {
+		h.closeAll(metrics.EventSubscriberClosureReasonOther)
+	})
 
 	return conn.XRead(ctx, &redis.XReadArgs{
 		Streams: args,
@@ -522,7 +540,9 @@ func (h *eventHub) readStreams(ctx context.Context, conn *redis.Conn, args []str
 
 func (h *eventHub) doRead(ctx context.Context) (err error) {
 	defer vutils.RecoverErr(&err)
-	defer onPanic(h.closeAll)
+	defer onPanic(func() {
+		h.closeAll(metrics.EventSubscriberClosureReasonOther)
+	})
 
 	generation := h.readGeneration.Load()
 
@@ -606,7 +626,7 @@ func (h *eventHub) doRead(ctx context.Context) (err error) {
 		if err != nil {
 			zap.L().Error("Could not parse the Watch stream key",
 				zap.String("stream", stream.Stream), zap.Error(err))
-			h.closeStream(stream.Stream)
+			h.closeStream(stream.Stream, metrics.EventSubscriberClosureReasonOther)
 			continue
 		}
 
@@ -615,7 +635,7 @@ func (h *eventHub) doRead(ctx context.Context) (err error) {
 				zap.L().Error("Invalid Watch stream entry. Closing all its subscribers",
 					zap.String("stream", stream.Stream),
 					zap.String("id", msg.ID), zap.Error(err))
-				h.closeStream(stream.Stream)
+				h.closeStream(stream.Stream, metrics.EventSubscriberClosureReasonOther)
 				break
 			}
 
@@ -642,7 +662,7 @@ func (h *eventHub) runGapChecker(ctx context.Context) {
 
 func (h *eventHub) run(ctx context.Context) {
 	defer close(h.doneCh)
-	defer h.closeAll()
+	defer h.closeAll("")
 
 	gapCheckerDoneCh := make(chan struct{})
 	go func() {
@@ -681,14 +701,18 @@ func (h *eventHub) run(ctx context.Context) {
 	}
 }
 
-func (h *eventHub) closeAll() {
+func (h *eventHub) closeAll(reason string) {
 	h.mu.Lock()
 	subs := h.subs
 	h.subs = make(map[string]map[*eventSubscriber]struct{})
 	h.cursors = make(map[string]string)
 	h.mu.Unlock()
 
-	for _, streamSubs := range subs {
+	for streamKey, streamSubs := range subs {
+		if reason != "" {
+			addSubscriberClosures(streamKey, len(streamSubs), reason)
+		}
+
 		for sub := range streamSubs {
 			sub.cancel()
 		}

@@ -145,7 +145,9 @@ func (s *Server) doGetWithCache(ctx context.Context, req *rmetav1.GetOptions, ap
 
 	var attr []byte
 
+	startedAt := time.Now()
 	err = s.db.QueryRowContext(ctx, sqln, sqlargs...).Scan(&attr)
+	recordPostgresOperation(ctx, startedAt, sqln, err)
 	release()
 	if err != nil {
 		if err == sql.ErrNoRows {
@@ -391,7 +393,9 @@ func (s *Server) doUpdate(ctx context.Context, req umetav1.ResourceObjectI, api,
 
 	var res sql.Result
 	if tx != nil {
+		startedAt := time.Now()
 		res, err = tx.ExecContext(ctx, sqln, sqlargs...)
+		recordPostgresOperation(ctx, startedAt, sqln, err)
 		if err != nil && !postgresutils.IsUniqueViolation(err) {
 			err = getDBErr(ctx, err)
 		}
@@ -419,7 +423,7 @@ func (s *Server) doUpdate(ctx context.Context, req umetav1.ResourceObjectI, api,
 	}
 
 	if tx != nil {
-		if err := tx.Commit(); err != nil {
+		if err := tx.Commit(ctx); err != nil {
 			return nil, nil, getDBWriteErr(ctx, err)
 		}
 	}
@@ -464,8 +468,11 @@ func (s *Server) lockResourceVersion(ctx context.Context,
 	}
 	defer onPanic(release)
 
+	startedAt := time.Now()
+
 	sqlTx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
+		recordPostgresOperation(ctx, startedAt, sqln, err)
 		release()
 		return nil, getDBErr(ctx, err)
 	}
@@ -473,7 +480,9 @@ func (s *Server) lockResourceVersion(ctx context.Context,
 	tx := &dbTx{Tx: sqlTx, release: release}
 
 	var one int
-	if err := tx.QueryRowContext(ctx, sqln, sqlargs...).Scan(&one); err != nil {
+	err = tx.QueryRowContext(ctx, sqln, sqlargs...).Scan(&one)
+	recordPostgresOperation(ctx, startedAt, sqln, err)
+	if err != nil {
 		tx.Rollback()
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil, s.getUpdateConflictErr(ctx, old, api, version, kind)
@@ -530,7 +539,10 @@ func (s *Server) doExistsByUID(ctx context.Context, uid string) (bool, error) {
 	defer release()
 
 	var one int
-	if err := s.db.QueryRowContext(ctx, sqln, sqlargs...).Scan(&one); err != nil {
+	startedAt := time.Now()
+	err = s.db.QueryRowContext(ctx, sqln, sqlargs...).Scan(&one)
+	recordPostgresOperation(ctx, startedAt, sqln, err)
+	if err != nil {
 		if err == sql.ErrNoRows {
 			return false, nil
 		}
@@ -675,7 +687,9 @@ func (s *Server) doList(ctx context.Context,
 	}
 	defer release()
 
+	startedAt := time.Now()
 	rows, err := s.db.QueryContext(ctx, sqln, sqlargs...)
+	recordPostgresOperation(ctx, startedAt, sqln, err)
 	if err != nil {
 		return nil, nil, getDBErr(ctx, err)
 	}
@@ -758,7 +772,9 @@ func (s *Server) doListAfterID(ctx context.Context,
 	}
 	defer release()
 
+	startedAt := time.Now()
 	rows, err := s.db.QueryContext(ctx, sqln, sqlargs...)
+	recordPostgresOperation(ctx, startedAt, sqln, err)
 	if err != nil {
 		return nil, nil, 0, false, getDBErr(ctx, err)
 	}
@@ -849,7 +865,10 @@ func (s *Server) hasResources(ctx context.Context) (bool, error) {
 	defer release()
 
 	var id int64
-	if err := s.db.QueryRowContext(ctx, sqln, sqlargs...).Scan(&id); err != nil {
+	startedAt := time.Now()
+	err = s.db.QueryRowContext(ctx, sqln, sqlargs...).Scan(&id)
+	recordPostgresOperation(ctx, startedAt, sqln, err)
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return false, nil
 		}

@@ -89,6 +89,15 @@ var RPCClientCallDuration = NewHistogram(&Opts{
 		AttrRPCResponseStatusCode, AttrErrorType),
 })
 
+var DBClientOperationDuration = NewHistogram(&Opts{
+	Name:        "db.client.operation.duration",
+	Unit:        "s",
+	Description: "Duration of database client operations.",
+	Attributes: []attribute.Key{AttrDBSystemName, AttrDBOperationName,
+		AttrDBResponseStatusCode, AttrErrorType},
+	Buckets: BucketsDB,
+})
+
 var WatchLag = NewObservableGauge[float64](&Opts{
 	Name: "octelium.watch.lag",
 	Unit: "s",
