@@ -26,6 +26,7 @@ import (
 
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
+	"github.com/pkg/errors"
 	"github.com/quic-go/quic-go"
 	"go.uber.org/zap"
 	"golang.org/x/net/ipv4"
@@ -54,10 +55,12 @@ type dctx struct {
 	svcCIDRs []netip.Prefix
 
 	mtu int
+
+	stats *packetStats
 }
 
 func newDctx(sess *corev1.Session,
-	conn *quic.Conn, tunCh chan<- []byte, svcCIDRs []netip.Prefix, mtu int) *dctx {
+	conn *quic.Conn, tunCh chan<- []byte, svcCIDRs []netip.Prefix, mtu int, stats *packetStats) *dctx {
 
 	zap.L().Debug("Creating a new dctx", zap.String("sessionUID", sess.Metadata.Uid), zap.Int("mtu", mtu))
 
@@ -70,6 +73,7 @@ func newDctx(sess *corev1.Session,
 		processCh:     make(chan []byte, 1024),
 		tunCh:         tunCh,
 		mtu:           mtu,
+		stats:         stats,
 	}
 
 	for _, addr := range sess.Status.Connection.Addresses {
@@ -146,21 +150,24 @@ func (d *dctx) startProcessLoop(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case buf := <-d.processCh:
-			if d.isPacketValid(buf) {
-				select {
-				case d.tunCh <- buf:
-				case <-ctx.Done():
-					return
-				}
+			if reason := d.checkPacket(buf); reason != dropReasonNone {
+				d.stats.received.addDrop(reason)
+				continue
+			}
+
+			select {
+			case d.tunCh <- buf:
+			case <-ctx.Done():
+				return
 			}
 		}
 	}
 }
 
-func (d *dctx) isPacketValid(buf []byte) bool {
+func (d *dctx) checkPacket(buf []byte) dropReason {
 	lenBuf := len(buf)
 	if lenBuf < ipv4.HeaderLen || lenBuf > d.mtu {
-		return false
+		return dropReasonMalformed
 	}
 
 	var src netip.Addr
@@ -179,7 +186,7 @@ func (d *dctx) isPacketValid(buf []byte) bool {
 		proto = buf[IPv4offsetProtocol]
 	case ipv6.Version:
 		if lenBuf < ipv6.HeaderLen {
-			return false
+			return dropReasonMalformed
 		}
 
 		var srcBytes [16]byte
@@ -190,18 +197,18 @@ func (d *dctx) isPacketValid(buf []byte) bool {
 		src = netip.AddrFrom16(srcBytes)
 		dst = netip.AddrFrom16(dstBytes)
 	default:
-		return false
+		return dropReasonMalformed
 	}
 
 	if !d.isSrcValid(src) {
-		return false
+		return dropReasonInvalidSource
 	}
 
 	if !d.isDstValid(dst, proto) {
-		return false
+		return dropReasonInvalidDestination
 	}
 
-	return true
+	return dropReasonNone
 }
 
 func (d *dctx) isSrcValid(src netip.Addr) bool {
@@ -267,6 +274,7 @@ func (d *dctx) startReceiveLoop(ctx context.Context) {
 			}
 			lenMsg := len(msg)
 			if lenMsg < ipv4.HeaderLen || lenMsg > mtu {
+				d.stats.received.addDrop(dropReasonMalformed)
 				continue
 			}
 			select {
@@ -285,12 +293,16 @@ func (d *dctx) startSendLoop(ctx context.Context) {
 			return
 		case buf := <-d.sendCh:
 			if err := d.conn.SendDatagram(buf); err != nil {
+				if !errors.Is(err, net.ErrClosed) {
+					d.stats.sent.addDrop(getSendDropReason(err))
+				}
 				zap.L().Debug("Could not send message",
 					zap.String("id", d.id), zap.Error(err), zap.Int("packet len", len(buf)))
 				time.Sleep(100 * time.Millisecond)
 				continue
 			}
 
+			d.stats.sent.add(len(buf))
 		}
 	}
 }

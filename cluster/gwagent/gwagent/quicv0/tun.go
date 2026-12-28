@@ -237,8 +237,12 @@ func (s *QUICController) startTunSendToDevLoop(ctx context.Context) {
 			buffs[0] = pkt[:]
 
 			if _, err := s.tundev.Write(buffs, 0); err != nil {
+				s.stats.received.addDrop(dropReasonSend)
 				zap.L().Error("Could not write to QUICv0 tun...", zap.Error(err), zap.Int("len", len(pkt[:])))
+				continue
 			}
+
+			s.stats.received.add(len(pkt))
 		}
 	}
 }
@@ -287,6 +291,7 @@ func (s *QUICController) doProcessTunPacket(pkt []byte) {
 	s.lookupMap.RUnlock()
 
 	if dctx == nil {
+		s.stats.sent.addDrop(dropReasonNoRoute)
 		return
 	}
 
@@ -299,7 +304,8 @@ func (s *QUICController) doProcessTunPacket(pkt []byte) {
 		}
 	}
 
-	zap.L().Warn("Could not send to QUIC sendCh")
+	s.stats.sent.addDrop(dropReasonQueueFull)
+	zap.L().Debug("Could not send to QUIC sendCh")
 }
 
 func (s *QUICController) getDctxFromTunPacket(pkt []byte) *dctx {

@@ -17,16 +17,20 @@
 package wg
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 
 	"github.com/coreos/go-iptables/iptables"
 	"github.com/octelium/octelium/apis/main/corev1"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
@@ -589,7 +593,75 @@ func (i *iptablesCtl) Ensure(gw *corev1.Gateway, cc *corev1.ClusterConfig) error
 
 	i.OnDelete(isMissingV4, isMissingV6)
 
-	return i.OnAdd(gw, cc, isMissingV4, isMissingV6)
+	if err := i.OnAdd(gw, cc, isMissingV4, isMissingV6); err != nil {
+		return err
+	}
+
+	recordOperation(context.Background(), metrics.TunnelOperationRestoreFirewall, nil)
+
+	return nil
+}
+
+type firewallDrops struct {
+	total atomic.Uint64
+	last  [4]uint64
+}
+
+func (d *firewallDrops) set(gw *corev1.Gateway) error {
+	ipt, err := newIPTables()
+	if err != nil {
+		return err
+	}
+
+	for i, itm := range []struct {
+		ipt      *iptables.IPTables
+		gwSubnet string
+		chain    string
+	}{
+		{ipt: ipt.iptv4, gwSubnet: gw.Status.Cidr.V4, chain: fwChain},
+		{ipt: ipt.iptv4, gwSubnet: gw.Status.Cidr.V4, chain: inputChain},
+		{ipt: ipt.iptv6, gwSubnet: gw.Status.Cidr.V6, chain: fwChain},
+		{ipt: ipt.iptv6, gwSubnet: gw.Status.Cidr.V6, chain: inputChain},
+	} {
+		if itm.gwSubnet == "" {
+			continue
+		}
+
+		drops, err := getFirewallDrops(itm.ipt, itm.chain)
+		if err != nil {
+			return err
+		}
+
+		if drops < d.last[i] {
+			d.last[i] = 0
+		}
+		d.total.Add(drops - d.last[i])
+		d.last[i] = drops
+	}
+
+	return nil
+}
+
+func getFirewallDrops(ipt *iptables.IPTables, chain string) (uint64, error) {
+	rules, err := ipt.Stats(tableFilter, chain)
+	if err != nil {
+		return 0, err
+	}
+
+	var ret uint64
+	for _, rule := range rules {
+		if rule[2] != "DROP" {
+			continue
+		}
+
+		count, err := strconv.ParseUint(rule[0], 10, 64)
+		if err != nil {
+			return 0, err
+		}
+		ret += count
+	}
+
+	return ret, nil
 }
 
 func isFirewallMissing(ipt *iptables.IPTables, gwSubnet string) (bool, error) {

@@ -52,6 +52,7 @@ import (
 const (
 	wgPSKSeedMaxAttempts   = 5
 	wgPSKSeedRetryInterval = 2 * time.Second
+	quicV0CloseTimeout     = 5 * time.Second
 )
 
 type Server struct {
@@ -314,13 +315,29 @@ func Run(ctx context.Context) error {
 
 	<-ctx.Done()
 
-	if srv.hasQUICV0 && srv.quicCtl != nil {
-		srv.quicCtl.Close()
-	}
+	srv.closeQUICV0()
 
-	srv.cleanup()
+	zap.L().Info("Gateway agent is now stopped", zap.String("node", srv.nodeName))
 
 	return nil
+}
+
+func (s *Server) closeQUICV0() {
+	if !s.hasQUICV0 || s.quicCtl == nil {
+		return
+	}
+
+	doneCh := make(chan struct{})
+	go func() {
+		defer close(doneCh)
+		s.quicCtl.Close()
+	}()
+
+	select {
+	case <-doneCh:
+	case <-time.After(quicV0CloseTimeout):
+		zap.L().Warn("Could not close the QUICv0 controller in time")
+	}
 }
 
 func (s *Server) cleanup() {

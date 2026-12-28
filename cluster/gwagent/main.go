@@ -27,5 +27,7 @@ func init() {
 }
 
 func main() {
-	components.RunComponent(gwagent.Run, nil)
+	components.RunComponent(gwagent.Run, &components.RunComponentOpts{
+		CancelOnSIGTERM: true,
+	})
 }

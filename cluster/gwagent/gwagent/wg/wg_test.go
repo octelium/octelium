@@ -32,6 +32,8 @@ import (
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/admin"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/user"
+	"github.com/octelium/octelium/cluster/common/metrics"
+	"github.com/octelium/octelium/cluster/common/metrics/metricstest"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/octelium/octelium/cluster/common/tests/tstuser"
@@ -725,6 +727,7 @@ func TestWgOperationErrors(t *testing.T) {
 		}
 	}
 
+	reader := metricstest.New(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	require.Nil(t, ctl.Run(ctx))
@@ -737,6 +740,13 @@ func TestWgOperationErrors(t *testing.T) {
 		})
 	}
 	wg.Wait()
+	for _, operation := range []string{
+		metrics.TunnelOperationAdd, metrics.TunnelOperationUpdate, metrics.TunnelOperationRemove,
+	} {
+		assert.Equal(t, 64.0, reader.GetValue(metrics.TunnelOperations.Definition, tunnelTypeAttr,
+			metrics.AttrOperation.String(operation), metrics.AttrOutcome.String(metrics.OutcomeFailure)))
+	}
+	assert.Len(t, reader.ListPoints(metrics.TunnelOperations.Definition), 3)
 	cancel()
 	select {
 	case <-ctl.doneCh:
@@ -860,6 +870,22 @@ func TestWgKeyRotation(t *testing.T) {
 	}
 	require.Nil(t, ctl.doAddConnection(sess))
 
+	reader := metricstest.New(t)
+	ctl.observeMetrics()
+	countRotations := func(outcome string) float64 {
+		return reader.GetValue(metrics.TunnelOperations.Definition, tunnelTypeAttr,
+			metrics.AttrOperation.String(metrics.TunnelOperationRotateKey),
+			metrics.AttrOutcome.String(outcome))
+	}
+	setKeyAge := func(age time.Duration) {
+		ctl.keyRotatedAt.Store(new(time.Now().Add(-age)))
+	}
+	getKeyAge := func() float64 {
+		require.Len(t, reader.ListPoints(metrics.TunnelKeyAge.Definition), 1)
+		return reader.GetValue(metrics.TunnelKeyAge.Definition)
+	}
+	assert.Less(t, getKeyAge(), 60.0)
+
 	for _, tc := range []struct {
 		name     string
 		seconds  uint32
@@ -890,7 +916,12 @@ func TestWgKeyRotation(t *testing.T) {
 			before, err := ctl.client.Device(devName)
 			require.Nil(t, err)
 			ctl.octeliumC = &tstWGClient{ClientInterface: client, core: client.CoreC(), utils: &tstWGUtils{cc: config}}
+			setKeyAge(time.Hour)
+			rotations := countRotations(metrics.OutcomeSuccess)
 			require.Nil(t, ctl.doUpdateGatewayKey(ctx))
+			assert.Equal(t, tc.expected, getKeyAge() < 60)
+			assert.Equal(t, tc.expected, countRotations(metrics.OutcomeSuccess) == rotations+1)
+			assert.Zero(t, countRotations(metrics.OutcomeFailure))
 			after, err := ctl.client.Device(devName)
 			require.Nil(t, err)
 			updated, err := client.CoreC().GetGateway(ctx, &rmetav1.GetOptions{Name: ctl.gwName})
@@ -911,7 +942,10 @@ func TestWgKeyRotation(t *testing.T) {
 		require.Nil(t, err)
 		expected := fmt.Errorf("gateway update failed")
 		ctl.octeliumC = &tstWGClient{ClientInterface: client, core: &tstWGCoreClient{updateErr: expected}}
+		setKeyAge(time.Hour)
 		assert.ErrorIs(t, ctl.doRotateKey(ctx, gw), expected)
+		assert.Equal(t, 1.0, countRotations(metrics.OutcomeFailure))
+		assert.GreaterOrEqual(t, getKeyAge(), 3600.0)
 		after, err := ctl.client.Device(devName)
 		require.Nil(t, err)
 		assert.Equal(t, before.PrivateKey, after.PrivateKey)
@@ -960,7 +994,10 @@ func TestWgKeyRotation(t *testing.T) {
 				},
 				utils: utils,
 			}
+			successes, failures := countRotations(metrics.OutcomeSuccess), countRotations(metrics.OutcomeFailure)
 			assert.True(t, grpcerr.IsResourceChanged(ctl.doUpdateGatewayKey(ctx)))
+			assert.Equal(t, float64(tc.lostReplies), countRotations(metrics.OutcomeFailure)-failures)
+			assert.Equal(t, tc.isSynced, countRotations(metrics.OutcomeSuccess) == successes+1)
 			dev, gw := getState()
 			assert.Equal(t, tc.isSynced, dev.PublicKey.String() == gw.Status.Wireguard.PublicKey)
 			assert.Equal(t, tc.isSynced, before.PrivateKey != dev.PrivateKey)

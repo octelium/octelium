@@ -34,6 +34,7 @@ import (
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/user"
 	"github.com/octelium/octelium/cluster/common/jwkctl"
 	"github.com/octelium/octelium/cluster/common/k8sutils"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/octelium/octelium/cluster/common/tests/tstuser"
@@ -546,37 +547,44 @@ func TestQUICInit(t *testing.T) {
 		err       string
 		fetchErr  error
 		malformed bool
+		outcome   string
+		reason    string
 	}{
-		{name: "valid"},
-		{name: "emptyToken", token: "empty", err: "Empty token"},
-		{name: "invalidToken", token: "invalid", err: "Token"},
-		{name: "malformedPayload", malformed: true, err: ""},
-		{name: "missingSession", fetchErr: status.Error(codes.NotFound, "missing"), err: "missing"},
-		{name: "backendUnavailable", fetchErr: status.Error(codes.Unavailable, "unavailable"), err: "unavailable"},
+		{name: "valid", outcome: metrics.OutcomeSuccess},
+		{name: "emptyToken", token: "empty", err: "Empty token",
+			outcome: metrics.OutcomeRejected, reason: metrics.TunnelSetupReasonAccessTokenInvalid},
+		{name: "invalidToken", token: "invalid", err: "Token",
+			outcome: metrics.OutcomeRejected, reason: metrics.TunnelSetupReasonAccessTokenInvalid},
+		{name: "malformedPayload", malformed: true, err: "",
+			outcome: metrics.OutcomeRejected, reason: metrics.TunnelSetupReasonInvalidRequest},
+		{name: "missingSession", fetchErr: status.Error(codes.NotFound, "missing"), err: "missing",
+			outcome: metrics.OutcomeRejected, reason: metrics.TunnelSetupReasonSessionNotFound},
+		{name: "backendUnavailable", fetchErr: status.Error(codes.Unavailable, "unavailable"), err: "unavailable",
+			outcome: metrics.OutcomeFailure, reason: metrics.TunnelSetupReasonInternal},
 		{name: "pending", mutate: func(sess *maincorev1.Session) {
 			sess.Spec.State = maincorev1.Session_Spec_PENDING
-		}, err: "not valid"},
+		}, err: "not valid", outcome: metrics.OutcomeRejected, reason: metrics.TunnelSetupReasonSessionNotActive},
 		{name: "expired", mutate: func(sess *maincorev1.Session) {
 			sess.Spec.ExpiresAt = pbutils.Timestamp(time.Now().Add(-time.Hour))
-		}, err: "not valid"},
+		}, err: "not valid", outcome: metrics.OutcomeRejected, reason: metrics.TunnelSetupReasonSessionExpired},
 		{name: "expiredAuthentication", mutate: func(sess *maincorev1.Session) {
 			sess.Status.Authentication.SetAt = pbutils.Timestamp(time.Now().Add(-2 * time.Hour))
-		}, err: "not valid"},
+		}, err: "not valid", outcome: metrics.OutcomeRejected, reason: metrics.TunnelSetupReasonAccessTokenExpired},
 		{name: "rotatedToken", mutate: func(sess *maincorev1.Session) {
 			sess.Status.Authentication.TokenID = vutils.UUIDv4()
-		}, err: "Invalid claims"},
+		}, err: "Invalid claims", outcome: metrics.OutcomeRejected, reason: metrics.TunnelSetupReasonAccessTokenReplaced},
 		{name: "nonClient", mutate: func(sess *maincorev1.Session) {
 			sess.Status.Type = maincorev1.Session_Status_CLIENTLESS
-		}, err: "Not a CLIENT"},
+		}, err: "Not a CLIENT", outcome: metrics.OutcomeRejected, reason: metrics.TunnelSetupReasonSessionNotConnected},
 		{name: "disconnected", mutate: func(sess *maincorev1.Session) {
 			sess.Status.Connection = nil
-		}, err: "not Connected"},
+		}, err: "not Connected", outcome: metrics.OutcomeRejected, reason: metrics.TunnelSetupReasonSessionNotConnected},
 		{name: "wrongTunnel", mutate: func(sess *maincorev1.Session) {
 			sess.Status.Connection.Type = maincorev1.Session_Status_Connection_WIREGUARD
-		}, err: "Not a QUIC"},
+		}, err: "Not a QUIC", outcome: metrics.OutcomeRejected, reason: metrics.TunnelSetupReasonSessionNotConnected},
 		{name: "locked", mutate: func(sess *maincorev1.Session) {
 			sess.Status.IsLocked = true
-		}, err: "locked"},
+		}, err: "locked", outcome: metrics.OutcomeRejected, reason: metrics.TunnelSetupReasonSessionLocked},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			sess := newTstQUICSession()
@@ -610,6 +618,9 @@ func TestQUICInit(t *testing.T) {
 			}
 			in, out := newTstQUICStream(t, buf)
 			got, err := ctl.doInit(t.Context(), in)
+			outcome, reason := getSetupResult(t.Context(), err)
+			assert.Equal(t, tc.outcome, outcome)
+			assert.Equal(t, tc.reason, reason)
 			if tc.name != "valid" {
 				require.NotNil(t, err)
 				if tc.err != "" {

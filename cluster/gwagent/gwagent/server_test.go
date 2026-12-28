@@ -401,6 +401,20 @@ func TestServerRun(t *testing.T) {
 			require.Nil(t, err)
 			assert.Empty(t, updated.Spec.Taints)
 			assert.Equal(t, "true", updated.Labels[vutils.NodeLabelGatewayRegistered])
+
+			before, err := netlink.LinkByName("octelium-wg")
+			require.Nil(t, err)
+			_, err = netlink.LinkByName("octelium-quic")
+			assert.Equal(t, enableQUIC, err == nil)
+			cancel()
+			srv.closeQUICV0()
+			srv.closeQUICV0()
+			after, err := netlink.LinkByName("octelium-wg")
+			require.Nil(t, err)
+			assert.Equal(t, before.Attrs().Index, after.Attrs().Index)
+			assert.NotZero(t, after.Attrs().Flags&net.FlagUp)
+			_, err = netlink.LinkByName("octelium-quic")
+			assert.ErrorAs(t, err, &netlink.LinkNotFoundError{})
 		})
 	}
 }

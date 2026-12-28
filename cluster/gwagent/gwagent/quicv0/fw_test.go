@@ -26,6 +26,8 @@ import (
 
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
+	"github.com/octelium/octelium/cluster/common/metrics"
+	"github.com/octelium/octelium/cluster/common/metrics/metricstest"
 	gwtests "github.com/octelium/octelium/cluster/gwagent/internal/tests"
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/zap"
@@ -198,6 +200,8 @@ func TestEnsureFirewall(t *testing.T) {
 		unsetFirewall(rules)
 	})
 
+	reader := metricstest.New(t)
+
 	assert.Nil(t, ipt.OnAdd(rules))
 
 	countRules := func(rule fwRule) int {
@@ -217,6 +221,7 @@ func TestEnsureFirewall(t *testing.T) {
 	for _, rule := range rules {
 		assert.Equal(t, 1, countRules(rule))
 	}
+	assert.Zero(t, countTstRestores(reader, metrics.OutcomeSuccess))
 
 	assert.Nil(t, ipt.get(false).Delete(tableFilter, chainForward, rules[0].spec...))
 	assert.Equal(t, 0, countRules(rules[0]))
@@ -225,9 +230,22 @@ func TestEnsureFirewall(t *testing.T) {
 	for _, rule := range rules {
 		assert.Equal(t, 1, countRules(rule))
 	}
+	assert.Equal(t, 1.0, countTstRestores(reader, metrics.OutcomeSuccess))
+
+	unsetFirewall(rules)
+	assert.Nil(t, ipt.Ensure(rules))
+	assert.Equal(t, 2.0, countTstRestores(reader, metrics.OutcomeSuccess))
+	assert.Zero(t, countTstRestores(reader, metrics.OutcomeFailure))
+}
+
+func countTstRestores(reader *metricstest.Reader, outcome string) float64 {
+	return reader.GetValue(metrics.TunnelOperations.Definition, tunnelTypeAttr,
+		metrics.AttrOperation.String(metrics.TunnelOperationRestoreFirewall),
+		metrics.AttrOutcome.String(outcome))
 }
 
 func TestRunFirewallLoopRetriesIPTablesClient(t *testing.T) {
+	reader := metricstest.New(t)
 	dir := t.TempDir()
 	callsPath := filepath.Join(dir, "calls")
 
@@ -252,6 +270,7 @@ func TestRunFirewallLoopRetriesIPTablesClient(t *testing.T) {
 		return
 	default:
 	}
+	assert.Equal(t, 1.0, countTstRestores(reader, metrics.OutcomeFailure))
 
 	script := `#!/bin/sh
 echo "$@" >> "` + callsPath + `"

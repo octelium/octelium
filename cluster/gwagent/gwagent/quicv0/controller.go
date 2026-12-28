@@ -22,7 +22,9 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
+	"maps"
 	"net/netip"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -31,6 +33,7 @@ import (
 	"github.com/octelium/octelium/apis/main/quicv0"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/common/jwkctl"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/ocrypto"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/vutils"
@@ -72,6 +75,9 @@ type QUICController struct {
 
 	queuedPackets      atomic.Int64
 	queuedPacketsSetAt time.Time
+
+	isRunning atomic.Bool
+	stats     packetStats
 }
 
 type lookupMap struct {
@@ -105,6 +111,8 @@ func New(ctx context.Context, octeliumC octeliumc.ClientInterface, gwName string
 	if err != nil {
 		return nil, err
 	}
+
+	ret.observeMetrics()
 
 	zap.L().Debug("Created a QUICv0 controller")
 
@@ -180,6 +188,8 @@ func (c *QUICController) Run(ctx context.Context) error {
 	go c.startLoop(ctx)
 	go c.runFirewallLoop(ctx)
 
+	c.isRunning.Store(true)
+
 	zap.L().Debug("QUIC controller is now running")
 
 	return nil
@@ -194,6 +204,7 @@ func (c *QUICController) runFirewallLoop(ctx context.Context) {
 			return
 		case <-time.After(firewallCheckPeriod):
 			if err := ensureFirewall(c.fwRules); err != nil {
+				recordRestoreFirewall(ctx, metrics.OutcomeFailure)
 				zap.L().Warn("Could not ensure the QUICv0 firewall rules", zap.Error(err))
 			}
 		}
@@ -218,6 +229,7 @@ func (c *QUICController) startLoop(ctx context.Context) {
 
 func (c *QUICController) handleConnection(ctx context.Context, conn *quic.Conn) {
 	if err := c.doHandleConnection(ctx, conn); err != nil {
+		recordSetup(ctx, err)
 		conn.CloseWithError(8, "")
 		zap.L().Debug("Could not handle connection", zap.Error(err))
 	}
@@ -241,7 +253,7 @@ func (c *QUICController) getBuf(ctx context.Context, stream *quic.Stream, desire
 func decodeMsg(stream *quic.Stream) ([]byte, uint32, error) {
 	hdr := make([]byte, hdrSize)
 	if _, err := io.ReadFull(stream, hdr); err != nil {
-		return nil, 0, errors.Errorf("Could not read message header: %+v", err)
+		return nil, 0, errors.Wrap(err, "Could not read message header")
 	}
 
 	payloadSize := binary.BigEndian.Uint32(hdr[:4])
@@ -257,7 +269,7 @@ func decodeMsg(stream *quic.Stream) ([]byte, uint32, error) {
 
 	payload := make([]byte, payloadSize)
 	if _, err := io.ReadFull(stream, payload); err != nil {
-		return nil, 0, errors.Errorf("Could not read message payload: %+v", err)
+		return nil, 0, errors.Wrap(err, "Could not read message payload")
 	}
 
 	return payload, typ, nil
@@ -277,38 +289,41 @@ func (c *QUICController) doInit(ctx context.Context, stream *quic.Stream) (*core
 
 	claims, err := c.jwkCtl.VerifyAccessToken(req.AccessToken)
 	if err != nil {
-		return nil, err
+		return nil, newSetupError(getAccessTokenReason(err), err)
 	}
 
 	sess, err := c.octeliumC.CoreC().GetSession(ctx, &rmetav1.GetOptions{Uid: claims.SessionUID})
 	if err != nil {
-		return nil, err
+		return nil, newSetupError(getSessionLookupReason(err), err)
 	}
 
 	if !ucorev1.ToSession(sess).IsValid() {
-		return nil, errors.Errorf("The Session is not valid")
+		return nil, newSetupError(getInvalidSessionReason(sess), errors.Errorf("The Session is not valid"))
 	}
 
 	if sess.Status.Authentication.TokenID != claims.TokenID {
-		return nil, errors.Errorf("Invalid claims")
+		return nil, newSetupError(metrics.TunnelSetupReasonAccessTokenReplaced, errors.Errorf("Invalid claims"))
 	}
 
 	zap.L().Debug("Found Session", zap.String("session", sess.Metadata.Uid))
 
 	if !ucorev1.ToSession(sess).IsClient() {
-		return nil, errors.Errorf("Not a CLIENT Session")
+		return nil, newSetupError(metrics.TunnelSetupReasonSessionNotConnected,
+			errors.Errorf("Not a CLIENT Session"))
 	}
 
 	if sess.Status.Connection == nil {
-		return nil, errors.Errorf("This Session is not Connected")
+		return nil, newSetupError(metrics.TunnelSetupReasonSessionNotConnected,
+			errors.Errorf("This Session is not Connected"))
 	}
 
 	if sess.Status.Connection.Type != corev1.Session_Status_Connection_QUICV0 {
-		return nil, errors.Errorf("Not a QUIC connection")
+		return nil, newSetupError(metrics.TunnelSetupReasonSessionNotConnected,
+			errors.Errorf("Not a QUIC connection"))
 	}
 
 	if sess.Status.IsLocked {
-		return nil, errors.Errorf("Session is locked")
+		return nil, newSetupError(metrics.TunnelSetupReasonSessionLocked, errors.Errorf("Session is locked"))
 	}
 
 	resp := &quicv0.InitResponse{
@@ -368,12 +383,14 @@ func (c *QUICController) doHandleConnection(ctx context.Context, conn *quic.Conn
 		return err
 	}
 
-	dctx := newDctx(sess, conn, c.tunWriteCh, c.svcCIDRs, c.mtu)
+	dctx := newDctx(sess, conn, c.tunWriteCh, c.svcCIDRs, c.mtu, &c.stats)
 
 	if err := c.addDctx(dctx); err != nil {
 		return err
 	}
 	defer c.removeDctx(dctx)
+
+	recordSetup(ctx, nil)
 
 	if err := dctx.runAndWait(ctx); err != nil {
 		zap.L().Debug("runAndWait error", zap.Error(err))
@@ -387,7 +404,8 @@ func (c *QUICController) addDctx(dctx *dctx) error {
 	old := c.dctxMap.dctxMap[dctx.id]
 	if old != nil && old.connStartedAt.Equal(dctx.connStartedAt) {
 		c.dctxMap.Unlock()
-		return errors.Errorf("Session already has another active Connection")
+		return newSetupError(metrics.TunnelSetupReasonAlreadyConnected,
+			errors.Errorf("Session already has another active Connection"))
 	}
 	c.dctxMap.dctxMap[dctx.id] = dctx
 	c.dctxMap.Unlock()
@@ -424,6 +442,13 @@ func (c *QUICController) removeDctx(dctx *dctx) {
 	c.lookupMap.Unlock()
 }
 
+func (c *QUICController) listDctxs() []*dctx {
+	c.dctxMap.RLock()
+	defer c.dctxMap.RUnlock()
+
+	return slices.Collect(maps.Values(c.dctxMap.dctxMap))
+}
+
 func (c *QUICController) Close() error {
 
 	c.mu.Lock()
@@ -431,12 +456,15 @@ func (c *QUICController) Close() error {
 
 	zap.L().Debug("Closing QUIC controller")
 
-	for _, dctx := range c.dctxMap.dctxMap {
+	c.cancelFn()
+
+	for _, dctx := range c.listDctxs() {
 		dctx.close()
 	}
 
-	c.cancelFn()
-	c.lis.Close()
+	if c.lis != nil {
+		c.lis.Close()
+	}
 	if c.tundev != nil {
 		c.tundev.Close()
 	}
@@ -463,10 +491,17 @@ func (s *QUICController) getTLSConfig(ctx context.Context) (*tls.Config, error) 
 	s.crtMan.Set(crt)
 
 	ret := &tls.Config{
-		NextProtos:     []string{"h3"},
-		MinVersion:     tls.VersionTLS13,
-		MaxVersion:     tls.VersionTLS13,
-		GetCertificate: s.crtMan.GetCertificate,
+		NextProtos: []string{"h3"},
+		MinVersion: tls.VersionTLS13,
+		MaxVersion: tls.VersionTLS13,
+		GetCertificate: func(info *tls.ClientHelloInfo) (*tls.Certificate, error) {
+			crt, err := s.crtMan.GetCertificate(info)
+			if err != nil {
+				recordSetup(ctx, newSetupError(metrics.TunnelSetupReasonCertificateMissing, err))
+			}
+
+			return crt, err
+		},
 	}
 
 	return ret, nil

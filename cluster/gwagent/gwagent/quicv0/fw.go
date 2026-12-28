@@ -17,8 +17,11 @@
 package quicv0
 
 import (
+	"context"
+
 	"github.com/coreos/go-iptables/iptables"
 	"github.com/octelium/octelium/apis/main/corev1"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/pkg/errors"
 	"go.uber.org/zap"
 )
@@ -109,6 +112,8 @@ func (i *iptablesCtl) OnAdd(rules []fwRule) error {
 }
 
 func (i *iptablesCtl) Ensure(rules []fwRule) error {
+	var isRestored bool
+
 	for _, rule := range rules {
 		exists, err := i.get(rule.isV6).Exists(tableFilter, chainForward, rule.spec...)
 		if err != nil {
@@ -124,6 +129,12 @@ func (i *iptablesCtl) Ensure(rules []fwRule) error {
 		if err := i.OnAdd([]fwRule{rule}); err != nil {
 			return err
 		}
+
+		isRestored = true
+	}
+
+	if isRestored {
+		recordRestoreFirewall(context.Background(), metrics.OutcomeSuccess)
 	}
 
 	return nil

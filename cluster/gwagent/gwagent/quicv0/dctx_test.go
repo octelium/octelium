@@ -67,28 +67,28 @@ func TestIsPacketValid(t *testing.T) {
 
 	assert.True(t, netip.MustParsePrefix("10.0.1.1/32").Contains(netip.MustParseAddr("10.0.1.1")))
 
-	assert.False(t, dctx.isPacketValid(nil))
-	assert.False(t, dctx.isPacketValid(utilrand.GetRandomBytesMust(10)))
-	assert.False(t, dctx.isPacketValid(utilrand.GetRandomBytesMust(2000)))
+	assert.NotEqual(t, dropReasonNone, dctx.checkPacket(nil))
+	assert.NotEqual(t, dropReasonNone, dctx.checkPacket(utilrand.GetRandomBytesMust(10)))
+	assert.NotEqual(t, dropReasonNone, dctx.checkPacket(utilrand.GetRandomBytesMust(2000)))
 
-	assert.False(t, dctx.isPacketValid(
+	assert.NotEqual(t, dropReasonNone, dctx.checkPacket(
 		genTstIPPacketV4(netip.MustParseAddr("10.0.0.1"), netip.MustParseAddr("8.8.8.8"), 100)))
 
-	assert.False(t, dctx.isPacketValid(
+	assert.NotEqual(t, dropReasonNone, dctx.checkPacket(
 		genTstIPPacketV4(netip.MustParseAddr("10.0.0.1"), netip.MustParseAddr("10.0.0.2"), 1000)))
-	assert.False(t, dctx.isPacketValid(
+	assert.NotEqual(t, dropReasonNone, dctx.checkPacket(
 		genTstIPPacketV4(netip.MustParseAddr("10.0.1.1"), netip.MustParseAddr("8.8.8.8"), 1000)))
 
-	assert.True(t, dctx.isPacketValid(
+	assert.Equal(t, dropReasonNone, dctx.checkPacket(
 		genTstIPPacketV4(netip.MustParseAddr("10.0.1.1"), netip.MustParseAddr("10.0.0.16"), ipv4.HeaderLen)))
-	assert.True(t, dctx.isPacketValid(
+	assert.Equal(t, dropReasonNone, dctx.checkPacket(
 		genTstIPPacketV4(netip.MustParseAddr("10.0.1.1"), netip.MustParseAddr("10.0.0.16"), ipv4.HeaderLen+1)))
-	assert.True(t, dctx.isPacketValid(
+	assert.Equal(t, dropReasonNone, dctx.checkPacket(
 		genTstIPPacketV4(netip.MustParseAddr("10.0.1.1"), netip.MustParseAddr("10.0.0.16"), mtu)))
-	assert.False(t, dctx.isPacketValid(
+	assert.NotEqual(t, dropReasonNone, dctx.checkPacket(
 		genTstIPPacketV4(netip.MustParseAddr("10.0.1.1"), netip.MustParseAddr("10.0.0.16"), mtu+1)))
 
-	assert.False(t, dctx.isPacketValid(
+	assert.NotEqual(t, dropReasonNone, dctx.checkPacket(
 		genTstIPPacketV4(netip.MustParseAddr("10.0.1.1"), netip.MustParseAddr("10.0.0.1"), ipv4.HeaderLen)))
 }
 
@@ -163,25 +163,25 @@ func TestIsDstValid(t *testing.T) {
 		src := netip.MustParseAddr("100.66.0.10")
 
 		pkt := genTstIPPacketV4(src, netip.MustParseAddr("100.64.1.2"), 100)
-		assert.False(t, dctx.isPacketValid(pkt))
+		assert.NotEqual(t, dropReasonNone, dctx.checkPacket(pkt))
 
 		pkt[IPv4offsetProtocol] = unix.IPPROTO_ICMP
-		assert.True(t, dctx.isPacketValid(pkt))
+		assert.Equal(t, dropReasonNone, dctx.checkPacket(pkt))
 
 		pkt = genTstIPPacketV4(src, netip.MustParseAddr("100.64.1.16"), 100)
 		pkt[IPv4offsetProtocol] = unix.IPPROTO_TCP
-		assert.True(t, dctx.isPacketValid(pkt))
+		assert.Equal(t, dropReasonNone, dctx.checkPacket(pkt))
 
 		pkt = genTstIPPacketV4(netip.MustParseAddr("100.66.0.11"), netip.MustParseAddr("100.64.1.16"), 100)
-		assert.False(t, dctx.isPacketValid(pkt))
+		assert.NotEqual(t, dropReasonNone, dctx.checkPacket(pkt))
 	}
 
 	{
 		src := netip.MustParseAddr("fdee::2:0:0:10")
 
-		assert.False(t, dctx.isPacketValid(genTstIPPacketV6(src, netip.MustParseAddr("fdee::100:2"), 100)))
-		assert.True(t, dctx.isPacketValid(genTstIPPacketV6(src, netip.MustParseAddr("fdee::100:10"), 100)))
-		assert.False(t, dctx.isPacketValid(
+		assert.NotEqual(t, dropReasonNone, dctx.checkPacket(genTstIPPacketV6(src, netip.MustParseAddr("fdee::100:2"), 100)))
+		assert.Equal(t, dropReasonNone, dctx.checkPacket(genTstIPPacketV6(src, netip.MustParseAddr("fdee::100:10"), 100)))
+		assert.NotEqual(t, dropReasonNone, dctx.checkPacket(
 			genTstIPPacketV6(netip.MustParseAddr("fdee::2:0:0:11"), netip.MustParseAddr("fdee::100:10"), 100)))
 	}
 }
@@ -214,7 +214,7 @@ func TestNewDctx(t *testing.T) {
 			cidrs := []netip.Prefix{
 				netip.MustParsePrefix("100.64.1.0/24"), netip.MustParsePrefix("fdee::100:0/112"),
 			}
-			d := newDctx(sess, nil, tunCh, cidrs, 1280)
+			d := newDctx(sess, nil, tunCh, cidrs, 1280, &packetStats{})
 			assert.Equal(t, sess.Metadata.Uid, d.id)
 			assert.Equal(t, sess.Status.Connection.StartedAt.AsTime(), d.connStartedAt)
 			assert.False(t, d.createdAt.IsZero())
@@ -248,8 +248,8 @@ func TestPacketValidationBoundaries(t *testing.T) {
 	v4 := genTstIPPacketV4(netip.MustParseAddr("100.66.0.10"), netip.MustParseAddr("100.64.1.16"), 1280)
 	v6 := genTstIPPacketV6(netip.MustParseAddr("fdee::2:0:0:10"), netip.MustParseAddr("fdee::100:10"), 1280)
 	for size := 0; size <= 1280; size++ {
-		assert.Equal(t, size >= ipv4.HeaderLen, d.isPacketValid(v4[:size]), size)
-		assert.Equal(t, size >= ipv6.HeaderLen, d.isPacketValid(v6[:size]), size)
+		assert.Equal(t, size >= ipv4.HeaderLen, d.checkPacket(v4[:size]) == dropReasonNone, size)
+		assert.Equal(t, size >= ipv6.HeaderLen, d.checkPacket(v6[:size]) == dropReasonNone, size)
 	}
 	for version := byte(0); version < 16; version++ {
 		if version == ipv4.Version || version == ipv6.Version {
@@ -257,10 +257,10 @@ func TestPacketValidationBoundaries(t *testing.T) {
 		}
 		pkt := append([]byte(nil), v4[:60]...)
 		pkt[0] = version << 4
-		assert.False(t, d.isPacketValid(pkt), version)
+		assert.Equal(t, dropReasonMalformed, d.checkPacket(pkt), version)
 	}
 	for _, src := range []string{"0.0.0.0", "127.0.0.1", "100.66.0.9", "100.66.0.11", "255.255.255.255"} {
-		assert.False(t, d.isPacketValid(genTstIPPacketV4(netip.MustParseAddr(src), netip.MustParseAddr("100.64.1.16"), 60)), src)
+		assert.Equal(t, dropReasonInvalidSource, d.checkPacket(genTstIPPacketV4(netip.MustParseAddr(src), netip.MustParseAddr("100.64.1.16"), 60)), src)
 	}
 	assert.False(t, d.isSrcValid(netip.Addr{}))
 	assert.False(t, d.isDstValid(netip.Addr{}, unix.IPPROTO_TCP))
@@ -271,7 +271,7 @@ func TestProcessPackets(t *testing.T) {
 	defer cancel()
 	tunCh := make(chan []byte, 64)
 	d := newDctx(newTstQUICSession(), nil, tunCh,
-		[]netip.Prefix{netip.MustParsePrefix("100.64.1.0/24")}, 1280)
+		[]netip.Prefix{netip.MustParsePrefix("100.64.1.0/24")}, 1280, &packetStats{})
 	done := make(chan struct{})
 	go func() {
 		d.startProcessLoop(ctx)
@@ -305,7 +305,7 @@ func TestProcessPacketsBackpressure(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	d := newDctx(newTstQUICSession(), nil, make(chan []byte),
-		[]netip.Prefix{netip.MustParsePrefix("100.64.1.0/24")}, 1280)
+		[]netip.Prefix{netip.MustParsePrefix("100.64.1.0/24")}, 1280, &packetStats{})
 	done := make(chan struct{})
 	go func() {
 		d.startProcessLoop(ctx)
@@ -329,7 +329,7 @@ func TestDctx(t *testing.T) {
 			server, client := newTstQUICPair(t)
 			tunCh := make(chan []byte, 1)
 			d := newDctx(newTstQUICSession(), server, tunCh,
-				[]netip.Prefix{netip.MustParsePrefix("100.64.1.0/24")}, 256)
+				[]netip.Prefix{netip.MustParsePrefix("100.64.1.0/24")}, 256, &packetStats{})
 			done := make(chan error, 1)
 			go func() { done <- d.runAndWait(ctx) }()
 			for _, buf := range [][]byte{nil, {1, 2, 3}, make([]byte, 257), make([]byte, 60)} {
@@ -379,19 +379,19 @@ func TestDctxRegistration(t *testing.T) {
 	}
 	server, _ := newTstQUICPair(t)
 	sess := newTstQUICSession()
-	old := newDctx(sess, server, nil, nil, 1280)
+	old := newDctx(sess, server, nil, nil, 1280, &packetStats{})
 	require.Nil(t, ctl.addDctx(old))
 	assert.Same(t, old, ctl.dctxMap.dctxMap[old.id])
 	for _, addr := range old.addrs {
 		assert.Same(t, old, ctl.lookupMap.lookupMap[addr.Addr().String()])
 	}
-	duplicate := newDctx(sess, nil, nil, nil, 1280)
+	duplicate := newDctx(sess, nil, nil, nil, 1280, &packetStats{})
 	assert.NotNil(t, ctl.addDctx(duplicate))
 	assert.Same(t, old, ctl.dctxMap.dctxMap[old.id])
 
 	sess.Status.Connection.StartedAt = pbutils.Timestamp(old.connStartedAt.Add(time.Second))
 	currentServer, _ := newTstQUICPair(t)
-	current := newDctx(sess, currentServer, nil, nil, 1280)
+	current := newDctx(sess, currentServer, nil, nil, 1280, &packetStats{})
 	require.Nil(t, ctl.addDctx(current))
 	assert.True(t, old.isClosed)
 	ctl.removeDctx(old)
@@ -410,7 +410,7 @@ func TestRemoveQUICConnection(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			server, _ := newTstQUICPair(t)
 			sess := newTstQUICSession()
-			d := newDctx(sess, server, nil, nil, 1280)
+			d := newDctx(sess, server, nil, nil, 1280, &packetStats{})
 			ctl := &QUICController{dctxMap: dctxMap{dctxMap: map[string]*dctx{d.id: d}}}
 			switch name {
 			case "disconnected":
@@ -432,7 +432,7 @@ func TestRemoveQUICConnection(t *testing.T) {
 func TestRemoveQUICConnectionConcurrentReaders(t *testing.T) {
 	server, _ := newTstQUICPair(t)
 	sess := newTstQUICSession()
-	d := newDctx(sess, server, nil, nil, 1280)
+	d := newDctx(sess, server, nil, nil, 1280, &packetStats{})
 	ctl := &QUICController{dctxMap: dctxMap{dctxMap: map[string]*dctx{d.id: d}}}
 	ctl.dctxMap.RLock()
 	defer ctl.dctxMap.RUnlock()
@@ -493,13 +493,13 @@ func TestDctxReplacementWithChangedAddresses(t *testing.T) {
 	sess.Status.Connection.Addresses = append(sess.Status.Connection.Addresses,
 		&metav1.DualStackNetwork{V4: "100.66.0.11/32", V6: "fdee::2:0:0:11/128"})
 	server, _ := newTstQUICPair(t)
-	old := newDctx(sess, server, nil, nil, 1280)
+	old := newDctx(sess, server, nil, nil, 1280, &packetStats{})
 	require.Nil(t, ctl.addDctx(old))
 
 	sess.Status.Connection.StartedAt = pbutils.Timestamp(old.connStartedAt.Add(time.Second))
 	sess.Status.Connection.Addresses = sess.Status.Connection.Addresses[1:]
 	currentServer, _ := newTstQUICPair(t)
-	current := newDctx(sess, currentServer, nil, nil, 1280)
+	current := newDctx(sess, currentServer, nil, nil, 1280, &packetStats{})
 	require.Nil(t, ctl.addDctx(current))
 	assert.True(t, old.isClosed)
 	ctl.removeDctx(old)

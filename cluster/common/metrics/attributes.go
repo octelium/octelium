@@ -77,6 +77,8 @@ const (
 	AttrAuthnProviderType     = attribute.Key("octelium.authn.provider.type")
 	AttrAuthnRegistrationType = attribute.Key("octelium.authn.registration.type")
 
+	AttrTunnelPeerState = attribute.Key("octelium.tunnel.peer.state")
+
 	AttrCPUMode                = semconv.CPUModeKey
 	AttrGoMemoryType           = semconv.GoMemoryTypeKey
 	AttrErrorType              = semconv.ErrorTypeKey

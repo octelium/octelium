@@ -189,7 +189,7 @@ func TestSendQueueBudget(t *testing.T) {
 		sess.Metadata.Uid = vutils.UUIDv4()
 		addr := netip.AddrFrom4([4]byte{100, 66, byte(i >> 8), byte(i)})
 		sess.Status.Connection.Addresses = []*metav1.DualStackNetwork{{V4: netip.PrefixFrom(addr, 32).String()}}
-		d := newDctx(sess, nil, nil, nil, 1280)
+		d := newDctx(sess, nil, nil, nil, 1280, &packetStats{})
 		require.Nil(t, ctl.addDctx(d))
 		return d, genTstIPPacketV4(netip.MustParseAddr("100.64.1.16"), addr, 1280)
 	}

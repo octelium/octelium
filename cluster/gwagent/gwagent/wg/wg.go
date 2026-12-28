@@ -20,11 +20,13 @@ import (
 	"context"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/common/k8sutils"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/wgutils"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
@@ -42,6 +44,7 @@ const (
 	opTimeout              = 30 * time.Second
 	keyRotationCheckPeriod = 3 * time.Minute
 	firewallCheckPeriod    = 5 * time.Second
+	firewallDropsPeriod    = 30 * time.Second
 )
 
 type opType int
@@ -70,6 +73,9 @@ type Wg struct {
 	doneCh chan struct{}
 
 	closeOnce sync.Once
+
+	keyRotatedAt atomic.Pointer[time.Time]
+	fwDrops      firewallDrops
 }
 
 func New(ctx context.Context, node *k8scorev1.Node, octeliumC octeliumc.ClientInterface, initPrivateKey wgtypes.Key, pskSeed []byte) (*Wg, error) {
@@ -102,6 +108,8 @@ func New(ctx context.Context, node *k8scorev1.Node, octeliumC octeliumc.ClientIn
 
 	ret.gw = gw
 	ret.cc = cc
+	ret.keyRotatedAt.Store(new(time.Now()))
+	ret.observeMetrics()
 
 	return ret, nil
 }
@@ -336,6 +344,7 @@ func (wg *Wg) runLoop(ctx context.Context) {
 			return
 		case o := <-wg.opCh:
 			err := wg.doOp(o)
+			recordOperation(ctx, o.typ.getOperation(), err)
 			if err != nil {
 				zap.L().Warn("Could not apply the wg operation",
 					zap.Int("type", int(o.typ)), zap.Error(err))
@@ -430,6 +439,13 @@ func (wg *Wg) doSyncGatewayKey(ctx context.Context) error {
 }
 
 func (wg *Wg) doRotateKey(ctx context.Context, gw *corev1.Gateway) error {
+	err := wg.doSetNewKey(ctx, gw)
+	recordOperation(ctx, metrics.TunnelOperationRotateKey, err)
+
+	return err
+}
+
+func (wg *Wg) doSetNewKey(ctx context.Context, gw *corev1.Gateway) error {
 
 	zap.L().Debug("starting to rotate wg key for Gateway", zap.String("gw", gw.Metadata.Name))
 
@@ -470,6 +486,8 @@ func (wg *Wg) doRotateKey(ctx context.Context, gw *corev1.Gateway) error {
 		return err
 	}
 
+	wg.keyRotatedAt.Store(new(time.Now()))
+
 	zap.L().Debug("Rotating wg key for Gateway is complete", zap.String("gw", gw.Metadata.Name))
 
 	return nil
@@ -482,13 +500,23 @@ func (wg *Wg) Run(ctx context.Context) error {
 }
 
 func (wg *Wg) runFirewallLoop(ctx context.Context) {
+	var dropsSetAt time.Time
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-time.After(firewallCheckPeriod):
 			if err := ensureFirewall(wg.gw, wg.cc); err != nil {
+				recordOperation(ctx, metrics.TunnelOperationRestoreFirewall, err)
 				zap.L().Warn("Could not ensure the WireGuard firewall rules", zap.Error(err))
+			}
+
+			if time.Since(dropsSetAt) >= firewallDropsPeriod {
+				if err := wg.fwDrops.set(wg.gw); err != nil {
+					zap.L().Debug("Could not set the drops of the WireGuard firewall rules", zap.Error(err))
+				}
+				dropsSetAt = time.Now()
 			}
 		}
 	}
