@@ -608,6 +608,18 @@ func (s *server) doAuthenticateWithAuthenticator(ctx context.Context,
 		return nil, err
 	}
 
+	if authInfo.GetAuthenticator().Mode == corev1.Session_Status_Authentication_Info_Authenticator_STEP_UP {
+		s.addStepUpAuthenticationGRPC(ctx, sess, cc, authInfo)
+
+		if _, err := s.octeliumC.CoreC().UpdateSession(ctx, sess); err != nil {
+			return nil, grpcutils.InternalWithErr(err)
+		}
+
+		attempt.Commit()
+
+		return &authv1.SessionToken{}, nil
+	}
+
 	authn, err := s.octeliumC.CoreC().GetAuthenticator(ctx,
 		apivalidation.ObjectReferenceToRGetOptions(authInfo.GetAuthenticator().AuthenticatorRef))
 	if err != nil {
@@ -631,7 +643,6 @@ func (s *server) doAuthenticateWithAuthenticator(ctx context.Context,
 
 	s.setCurrAuthenticationGRPC(ctx, sess, cc, authInfo)
 	sess.Status.AuthenticatorAction = corev1.Session_Status_AUTHENTICATOR_ACTION_UNSET
-	sess.Status.AuthenticatorRequirement = nil
 
 	if sess.Status.RequiredAuthenticatorRef == nil {
 		switch authn.Status.Type {

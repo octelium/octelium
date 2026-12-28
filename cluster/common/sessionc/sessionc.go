@@ -19,6 +19,7 @@ package sessionc
 import (
 	"context"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/asaskevich/govalidator"
@@ -427,67 +428,98 @@ type SetCurrAuthenticationOpts struct {
 
 func SetCurrAuthentication(o *SetCurrAuthenticationOpts) {
 	sess := o.Session
-	cc := o.ClusterConfig
 
-	userAgent := o.UserAgent
+	resp := newAuthentication(o)
+	resp.TokenID = vutils.UUIDv4()
+	resp.AccessTokenDuration = sess.Status.InitialAuthentication.AccessTokenDuration
+	resp.RefreshTokenDuration = sess.Status.InitialAuthentication.RefreshTokenDuration
 
-	resp := &corev1.Session_Status_Authentication{
-		TokenID:              vutils.UUIDv4(),
-		SetAt:                pbutils.Now(),
-		AccessTokenDuration:  sess.Status.InitialAuthentication.AccessTokenDuration,
-		RefreshTokenDuration: sess.Status.InitialAuthentication.RefreshTokenDuration,
-
-		Info: o.AuthInfo,
+	if sess.Status.Authentication != nil {
+		prependToLastAuthentications(sess,
+			pbutils.Clone(sess.Status.Authentication).(*corev1.Session_Status_Authentication))
 	}
-
-	prependAuthenticationToLastArray(sess)
 
 	sess.Status.Authentication = resp
 	sess.Status.TotalAuthentications = sess.Status.TotalAuthentications + 1
+}
+
+func AddStepUpAuthentication(o *SetCurrAuthenticationOpts) {
+	prependToLastAuthentications(o.Session, newAuthentication(o))
+	o.Session.Status.TotalAuthentications = o.Session.Status.TotalAuthentications + 1
+}
+
+func newAuthentication(o *SetCurrAuthenticationOpts) *corev1.Session_Status_Authentication {
+	cc := o.ClusterConfig
+	userAgent := o.UserAgent
+
+	ret := &corev1.Session_Status_Authentication{
+		SetAt: pbutils.Now(),
+		Info:  o.AuthInfo,
+	}
 
 	if o.ClientAddr != "" && govalidator.IsIP(o.ClientAddr) &&
 		cc.Spec.Ingress != nil && cc.Spec.Ingress.UseForwardedForHeader {
-		if sess.Status.Authentication.Info == nil {
-			sess.Status.Authentication.Info = &corev1.Session_Status_Authentication_Info{}
+		if ret.Info == nil {
+			ret.Info = &corev1.Session_Status_Authentication_Info{}
 		}
-		if sess.Status.Authentication.Info.Downstream == nil {
-			sess.Status.Authentication.Info.Downstream = &corev1.Session_Status_Authentication_Info_Downstream{}
+		if ret.Info.Downstream == nil {
+			ret.Info.Downstream = &corev1.Session_Status_Authentication_Info_Downstream{}
 		}
 
-		sess.Status.Authentication.Info.Downstream.IpAddress = o.ClientAddr
+		ret.Info.Downstream.IpAddress = o.ClientAddr
 		if o.GeoIPCtl != nil {
-			sess.Status.Authentication.Info.Geoip = o.GeoIPCtl.ResolveStr(o.ClientAddr)
+			ret.Info.Geoip = o.GeoIPCtl.ResolveStr(o.ClientAddr)
 		}
 	}
 
 	if userAgent != "" && len(userAgent) < 220 {
-		if sess.Status.Authentication.Info == nil {
-			sess.Status.Authentication.Info = &corev1.Session_Status_Authentication_Info{}
+		if ret.Info == nil {
+			ret.Info = &corev1.Session_Status_Authentication_Info{}
 		}
-		if sess.Status.Authentication.Info.Downstream == nil {
-			sess.Status.Authentication.Info.Downstream = &corev1.Session_Status_Authentication_Info_Downstream{}
+		if ret.Info.Downstream == nil {
+			ret.Info.Downstream = &corev1.Session_Status_Authentication_Info_Downstream{}
 		}
 
-		sess.Status.Authentication.Info.Downstream.UserAgent = userAgent
-		sess.Status.Authentication.Info.Downstream.ClientVersion = vutils.GetClientVersionFromUserAgent(userAgent)
+		ret.Info.Downstream.UserAgent = userAgent
+		ret.Info.Downstream.ClientVersion = vutils.GetClientVersionFromUserAgent(userAgent)
 	}
 
+	return ret
 }
 
-func prependAuthenticationToLastArray(sess *corev1.Session) {
-	if sess == nil || sess.Status == nil || sess.Status.Authentication == nil {
-		return
+const maxLastAuthentications = 10
+
+func prependToLastAuthentications(sess *corev1.Session, authentication *corev1.Session_Status_Authentication) {
+	items := append([]*corev1.Session_Status_Authentication{authentication},
+		sess.Status.LastAuthentications...)
+
+	slices.SortStableFunc(items, func(a, b *corev1.Session_Status_Authentication) int {
+		return b.GetSetAt().AsTime().Compare(a.GetSetAt().AsTime())
+	})
+
+	sess.Status.LastAuthentications = nil
+	for i, itm := range items {
+		if i < maxLastAuthentications || isLatestStepUpAuthentication(itm, items[:i]) {
+			sess.Status.LastAuthentications = append(sess.Status.LastAuthentications, itm)
+		}
+	}
+}
+
+func isLatestStepUpAuthentication(itm *corev1.Session_Status_Authentication,
+	newer []*corev1.Session_Status_Authentication) bool {
+	authn := itm.GetInfo().GetAuthenticator()
+
+	switch authn.GetType() {
+	case corev1.Authenticator_Status_FIDO, corev1.Authenticator_Status_TOTP:
+	default:
+		return false
 	}
 
-	const maxLen = 10
+	isUserVerified := authn.GetInfo().GetFido().GetUserVerified()
 
-	items := append([]*corev1.Session_Status_Authentication{
-		pbutils.Clone(sess.Status.Authentication).(*corev1.Session_Status_Authentication),
-	}, sess.Status.LastAuthentications...)
-
-	if len(items) > maxLen {
-		items = items[:maxLen]
-	}
-
-	sess.Status.LastAuthentications = items
+	return !slices.ContainsFunc(newer, func(itm *corev1.Session_Status_Authentication) bool {
+		newerAuthn := itm.GetInfo().GetAuthenticator()
+		return newerAuthn.GetType() == authn.GetType() &&
+			(!isUserVerified || newerAuthn.GetInfo().GetFido().GetUserVerified())
+	})
 }

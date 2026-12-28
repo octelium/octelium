@@ -1360,3 +1360,60 @@ func TestSSHVersionConn(t *testing.T) {
 	_, err = conn.Write([]byte("SSH-2.0-other\r\n"))
 	assert.NotNil(t, err)
 }
+
+func TestSendDeniedMessage(t *testing.T) {
+	signer, err := ssh.NewSignerFromKey(func() ed25519.PrivateKey {
+		_, privateKey, err := ed25519.GenerateKey(rand.Reader)
+		assert.Nil(t, err)
+		return privateKey
+	}())
+	assert.Nil(t, err)
+
+	for _, tc := range []struct {
+		typ     corev1.AccessLog_Entry_Common_Reason_Type
+		message string
+	}{
+		{corev1.AccessLog_Entry_Common_Reason_STEP_UP_REQUIRED, "Octelium: Authenticator authentication is required"},
+		{corev1.AccessLog_Entry_Common_Reason_POLICY_MATCH, ""},
+	} {
+		t.Run(tc.typ.String(), func(t *testing.T) {
+			lis, err := net.Listen("tcp", "127.0.0.1:0")
+			assert.Nil(t, err)
+			defer lis.Close()
+
+			go func() {
+				c, err := lis.Accept()
+				if err != nil {
+					return
+				}
+				defer c.Close()
+
+				cfg := &ssh.ServerConfig{NoClientAuth: true}
+				cfg.AddHostKey(signer)
+				_, chans, reqs, err := ssh.NewServerConn(c, cfg)
+				if err != nil {
+					return
+				}
+				sendDeniedMessage(chans, reqs, &corev1.AccessLog_Entry_Common_Reason{Type: tc.typ})
+			}()
+
+			c, err := ssh.Dial("tcp", lis.Addr().String(), &ssh.ClientConfig{
+				User:            "root",
+				HostKeyCallback: ssh.InsecureIgnoreHostKey(),
+			})
+			assert.Nil(t, err, "%+v", err)
+			defer c.Close()
+
+			_, err = c.NewSession()
+			assert.NotNil(t, err)
+			var openErr *ssh.OpenChannelError
+			if tc.message == "" {
+				assert.False(t, errors.As(err, &openErr), "%+v", err)
+				return
+			}
+			assert.True(t, errors.As(err, &openErr), "%+v", err)
+			assert.Equal(t, ssh.Prohibited, openErr.Reason)
+			assert.Equal(t, tc.message, openErr.Message)
+		})
+	}
+}

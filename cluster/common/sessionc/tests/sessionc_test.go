@@ -188,6 +188,78 @@ func TestSessionAuthenticationHistory(t *testing.T) {
 	assert.Nil(t, sess.Status.Authentication.Info)
 }
 
+func TestAddStepUpAuthentication(t *testing.T) {
+	cc := &corev1.ClusterConfig{Spec: &corev1.ClusterConfig_Spec{Ingress: &corev1.ClusterConfig_Spec_Ingress{UseForwardedForHeader: true}}}
+	sess, err := sessionc.NewSession(t.Context(), &sessionc.CreateSessionOpts{
+		Usr:           &corev1.User{Metadata: &metav1.Metadata{Name: "user", Uid: vutils.UUIDv4()}, Spec: &corev1.User_Spec{Type: corev1.User_Spec_HUMAN}},
+		ClusterConfig: cc, SessType: corev1.Session_Status_CLIENTLESS, IsBrowser: true,
+	})
+	assert.Nil(t, err)
+
+	const fido = corev1.Authenticator_Status_FIDO
+	const totp = corev1.Authenticator_Status_TOTP
+	const tpm = corev1.Authenticator_Status_TPM
+
+	add := func(uid string, typ corev1.Authenticator_Status_Type, isVerified bool) {
+		sessionc.AddStepUpAuthentication(&sessionc.SetCurrAuthenticationOpts{
+			Session: sess, ClusterConfig: cc, ClientAddr: "8.8.8.8", UserAgent: "octelium-cli/1.2.3 linux",
+			AuthInfo: &corev1.Session_Status_Authentication_Info{
+				Type: corev1.Session_Status_Authentication_Info_AUTHENTICATOR,
+				Details: &corev1.Session_Status_Authentication_Info_Authenticator_{
+					Authenticator: &corev1.Session_Status_Authentication_Info_Authenticator{
+						AuthenticatorRef: &metav1.ObjectReference{Uid: uid},
+						Type:             typ,
+						Info: &corev1.Session_Status_Authentication_Info_Authenticator_Info{
+							Type: &corev1.Session_Status_Authentication_Info_Authenticator_Info_Fido{
+								Fido: &corev1.Session_Status_Authentication_Info_Authenticator_Info_FIDO{UserVerified: isVerified},
+							},
+						},
+					},
+				},
+			},
+		})
+	}
+	getUIDs := func() []string {
+		var ret []string
+		for _, itm := range sess.Status.LastAuthentications {
+			if authn := itm.Info.GetAuthenticator(); authn != nil {
+				ret = append(ret, authn.AuthenticatorRef.Uid)
+			}
+		}
+		return ret
+	}
+
+	current := pbutils.Clone(sess.Status.Authentication).(*corev1.Session_Status_Authentication)
+	add("fido", fido, true)
+	assert.True(t, pbutils.IsEqual(current, sess.Status.Authentication))
+	assert.EqualValues(t, 2, sess.Status.TotalAuthentications)
+	assert.Len(t, sess.Status.LastAuthentications, 1)
+	assert.Empty(t, sess.Status.LastAuthentications[0].TokenID)
+	assert.Nil(t, sess.Status.LastAuthentications[0].AccessTokenDuration)
+	assert.Equal(t, "8.8.8.8", sess.Status.LastAuthentications[0].Info.Downstream.IpAddress)
+	assert.Equal(t, "1.2.3", sess.Status.LastAuthentications[0].Info.Downstream.ClientVersion)
+
+	sessionc.SetCurrAuthentication(&sessionc.SetCurrAuthenticationOpts{Session: sess, ClusterConfig: cc})
+	assert.Len(t, sess.Status.LastAuthentications, 2)
+	assert.Equal(t, []string{"fido"}, getUIDs())
+	assert.Equal(t, current.TokenID, sess.Status.LastAuthentications[1].TokenID)
+
+	add("totp", totp, false)
+	add("tpm", tpm, false)
+	add("fido-2", fido, false)
+	for range 12 {
+		sessionc.SetCurrAuthentication(&sessionc.SetCurrAuthenticationOpts{Session: sess, ClusterConfig: cc})
+	}
+	assert.Equal(t, []string{"fido-2", "totp", "fido"}, getUIDs())
+	assert.Len(t, sess.Status.LastAuthentications, 13)
+
+	add("fido-3", fido, true)
+	assert.Equal(t, []string{"fido-3", "totp"}, getUIDs())
+	add("totp-2", totp, false)
+	assert.Equal(t, []string{"totp-2", "fido-3"}, getUIDs())
+	assert.Len(t, sess.Status.LastAuthentications, 10)
+}
+
 type sessionCoreC struct {
 	rcorev1.ResourceServiceClient
 	count     uint32

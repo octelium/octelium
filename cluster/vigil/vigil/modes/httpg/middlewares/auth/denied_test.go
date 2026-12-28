@@ -542,15 +542,28 @@ func TestLoginRedirectEligibility(t *testing.T) {
 
 func newStepUpReason(types ...corev1.Authenticator_Status_Type) *corev1.AccessLog_Entry_Common_Reason {
 	return &corev1.AccessLog_Entry_Common_Reason{
-		Type: corev1.AccessLog_Entry_Common_Reason_POLICY_MATCH,
+		Type: corev1.AccessLog_Entry_Common_Reason_STEP_UP_REQUIRED,
 		Details: &corev1.AccessLog_Entry_Common_Reason_Details{
 			Type: &corev1.AccessLog_Entry_Common_Reason_Details_PolicyMatch_{
-				PolicyMatch: &corev1.AccessLog_Entry_Common_Reason_Details_PolicyMatch{
-					StepUp: &corev1.Policy_Spec_Rule_Action_StepUp{AuthenticatorTypes: types},
-				},
+				PolicyMatch: &corev1.AccessLog_Entry_Common_Reason_Details_PolicyMatch{},
+			},
+			StepUp: &corev1.AccessLog_Entry_Common_Reason_Details_StepUp{
+				Requirement: &corev1.Policy_Spec_Rule_Requirement_StepUp{AuthenticatorTypes: types},
 			},
 		},
 	}
+}
+
+func newUserVerificationReason() *corev1.AccessLog_Entry_Common_Reason {
+	ret := newStepUpReason(corev1.Authenticator_Status_FIDO)
+	ret.Details.StepUp.Requirement.RequireUserVerification = true
+	return ret
+}
+
+func newStepUpUnsupportedReason() *corev1.AccessLog_Entry_Common_Reason {
+	ret := newStepUpReason(corev1.Authenticator_Status_FIDO)
+	ret.Type = corev1.AccessLog_Entry_Common_Reason_STEP_UP_UNSUPPORTED
+	return ret
 }
 
 func TestAuthenticatorRedirect(t *testing.T) {
@@ -569,7 +582,9 @@ func TestAuthenticatorRedirect(t *testing.T) {
 		status        int
 		location      string
 		stepUp        string
+		isVerified    string
 		host          string
+		body          string
 	}{
 		{name: "Authentication", reason: authenticationRequired,
 			status: http.StatusSeeOther, location: "/authenticators/authenticate"},
@@ -578,6 +593,12 @@ func TestAuthenticatorRedirect(t *testing.T) {
 		}, status: http.StatusSeeOther, location: "/authenticators/register"},
 		{name: "StepUp", reason: newStepUpReason(corev1.Authenticator_Status_FIDO, corev1.Authenticator_Status_TOTP),
 			status: http.StatusSeeOther, location: "/authenticators/authenticate", stepUp: "FIDO,TOTP"},
+		{name: "StepUpUserVerification", reason: newUserVerificationReason(), status: http.StatusSeeOther,
+			location: "/authenticators/authenticate", stepUp: "FIDO", isVerified: "true"},
+		{name: "StepUpUnsupported", reason: newStepUpUnsupportedReason(),
+			status: http.StatusSeeOther, location: "/denied"},
+		{name: "StepUpUnsupportedWorkload", reason: newStepUpUnsupportedReason(), workload: true,
+			status: http.StatusForbidden, body: "Octelium: Authenticator authentication is required but this Session does not support it"},
 		{name: "ForwardedHost", reason: authenticationRequired, forwardedHost: "custom.example.com",
 			status: http.StatusSeeOther, location: "/authenticators/authenticate", host: "custom.example.com"},
 		{name: "OtherForwardedHost", reason: authenticationRequired, forwardedHost: "attacker.test",
@@ -590,8 +611,13 @@ func TestAuthenticatorRedirect(t *testing.T) {
 			status: http.StatusSeeOther, location: "/denied"},
 		{name: "NonBrowserSession", reason: authenticationRequired, nonBrowser: true,
 			status: http.StatusSeeOther, location: "/denied"},
-		{name: "Workload", reason: authenticationRequired, workload: true, status: http.StatusForbidden},
-		{name: "NonHTML", reason: authenticationRequired, accept: "application/json", status: http.StatusForbidden},
+		{name: "Workload", reason: authenticationRequired, workload: true, status: http.StatusForbidden,
+			body: "Octelium: Authenticator authentication is required"},
+		{name: "NonHTML", reason: authenticationRequired, accept: "application/json", status: http.StatusForbidden,
+			body: "Octelium: Authenticator authentication is required"},
+		{name: "NonHTMLPolicyMatch", reason: &corev1.AccessLog_Entry_Common_Reason{
+			Type: corev1.AccessLog_Entry_Common_Reason_POLICY_MATCH,
+		}, accept: "application/json", status: http.StatusForbidden},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			m := &middleware{domain: "example.com"}
@@ -626,6 +652,8 @@ func TestAuthenticatorRedirect(t *testing.T) {
 			assert.Equal(t, "true", rw.Header().Get("X-Octelium-Unauthorized"))
 			if tc.location == "" {
 				assert.Empty(t, rw.Header().Get("Location"))
+				assert.Equal(t, tc.body, rw.Body.String())
+				assert.Equal(t, tc.body != "", rw.Header().Get("Content-Type") == "text/plain; charset=utf-8")
 				return
 			}
 
@@ -635,6 +663,7 @@ func TestAuthenticatorRedirect(t *testing.T) {
 			assert.Equal(t, m.domain, location.Host)
 			assert.Equal(t, tc.location, location.Path)
 			assert.Equal(t, tc.stepUp, location.Query().Get("octelium_step_up"))
+			assert.Equal(t, tc.isVerified, location.Query().Get("octelium_step_up_user_verification"))
 			if tc.location == "/denied" {
 				assert.Empty(t, location.RawQuery)
 				return
@@ -668,6 +697,9 @@ func TestAuthenticatorHeader(t *testing.T) {
 			header: "/authenticators/register"},
 		{name: "StepUp", reason: newStepUpReason(corev1.Authenticator_Status_FIDO, corev1.Authenticator_Status_TOTP),
 			header: "/authenticators/authenticate?octelium_step_up=FIDO%2CTOTP"},
+		{name: "StepUpUserVerification", reason: newUserVerificationReason(),
+			header: "/authenticators/authenticate?octelium_step_up=FIDO&octelium_step_up_user_verification=true"},
+		{name: "StepUpUnsupported", reason: newStepUpUnsupportedReason()},
 		{name: "PrivateService", reason: authenticationRequired, private: true, header: "/authenticators/authenticate"},
 		{name: "PolicyMatch", reason: newReason(corev1.AccessLog_Entry_Common_Reason_POLICY_MATCH)},
 		{name: "NoReason"},
@@ -712,6 +744,8 @@ func TestAuthenticatorMessages(t *testing.T) {
 			Type: corev1.AccessLog_Entry_Common_Reason_AUTHENTICATOR_REGISTRATION_REQUIRED,
 		}, message: "Octelium: Authenticator registration is required"},
 		{name: "StepUp", reason: newStepUpReason(corev1.Authenticator_Status_TOTP), message: authentication},
+		{name: "StepUpUnsupported", reason: newStepUpUnsupportedReason(),
+			message: "Octelium: Authenticator authentication is required but this Session does not support it"},
 		{name: "Unauthenticated", reason: newStepUpReason(corev1.Authenticator_Status_TOTP), unauthenticated: true},
 		{name: "NoReason"},
 	} {

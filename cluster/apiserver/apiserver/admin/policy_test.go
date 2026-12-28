@@ -161,7 +161,7 @@ func TestValidatePolicy(t *testing.T) {
 					{
 						Condition: genMatchAnyCondition(),
 						Effect:    corev1.Policy_Spec_Rule_ALLOW,
-						Priority:  priorityMaxVal + 1,
+						Priority:  5,
 					},
 				},
 			},
@@ -173,7 +173,7 @@ func TestValidatePolicy(t *testing.T) {
 					{
 						Condition: genMatchAnyCondition(),
 						Effect:    corev1.Policy_Spec_Rule_ALLOW,
-						Priority:  -1*priorityMaxVal - 1,
+						Priority:  -5,
 					},
 				},
 			},
@@ -292,12 +292,12 @@ func TestValidatePolicy(t *testing.T) {
 						Name:      utilrand.GetRandomStringCanonical(8),
 						Condition: genMatchAnyCondition(),
 						Effect:    corev1.Policy_Spec_Rule_ALLOW,
-						Priority:  priorityMaxVal,
+						Priority:  4,
 					},
 					{
 						Condition: genMatchAnyCondition(),
 						Effect:    corev1.Policy_Spec_Rule_DENY,
-						Priority:  -1 * priorityMaxVal,
+						Priority:  -4,
 					},
 				},
 				EnforcementRules: []*corev1.Policy_Spec_EnforcementRule{
@@ -320,7 +320,7 @@ func TestValidatePolicy(t *testing.T) {
 	}
 }
 
-func TestPolicyRuleAction(t *testing.T) {
+func TestPolicyRuleRequirement(t *testing.T) {
 	ctx := context.Background()
 	tst, err := tests.Initialize(nil)
 	assert.Nil(t, err)
@@ -331,26 +331,25 @@ func TestPolicyRuleAction(t *testing.T) {
 
 	const fido = corev1.Authenticator_Status_FIDO
 	const totp = corev1.Authenticator_Status_TOTP
-	const tpm = corev1.Authenticator_Status_TPM
 
-	getPolicy := func(effect corev1.Policy_Spec_Rule_Effect, action *corev1.Policy_Spec_Rule_Action) *corev1.Policy {
+	getPolicy := func(effect corev1.Policy_Spec_Rule_Effect, requirement *corev1.Policy_Spec_Rule_Requirement) *corev1.Policy {
 		return &corev1.Policy{
 			Metadata: &metav1.Metadata{Name: utilrand.GetRandomStringCanonical(8)},
 			Spec: &corev1.Policy_Spec{
 				Rules: []*corev1.Policy_Spec_Rule{
 					{
-						Condition: genMatchAnyCondition(),
-						Effect:    effect,
-						Action:    action,
+						Condition:   genMatchAnyCondition(),
+						Effect:      effect,
+						Requirement: requirement,
 					},
 				},
 			},
 		}
 	}
-	getStepUp := func(maxAge *metav1.Duration, types ...corev1.Authenticator_Status_Type) *corev1.Policy_Spec_Rule_Action {
-		return &corev1.Policy_Spec_Rule_Action{
-			Type: &corev1.Policy_Spec_Rule_Action_StepUp_{
-				StepUp: &corev1.Policy_Spec_Rule_Action_StepUp{
+	getStepUp := func(maxAge *metav1.Duration, types ...corev1.Authenticator_Status_Type) *corev1.Policy_Spec_Rule_Requirement {
+		return &corev1.Policy_Spec_Rule_Requirement{
+			Type: &corev1.Policy_Spec_Rule_Requirement_StepUp_{
+				StepUp: &corev1.Policy_Spec_Rule_Requirement_StepUp{
 					AuthenticatorTypes: types,
 					MaxAge:             maxAge,
 				},
@@ -362,17 +361,12 @@ func TestPolicyRuleAction(t *testing.T) {
 	}
 
 	for _, invalid := range []*corev1.Policy{
-		getPolicy(corev1.Policy_Spec_Rule_DENY, &corev1.Policy_Spec_Rule_Action{}),
-		getPolicy(corev1.Policy_Spec_Rule_DENY, &corev1.Policy_Spec_Rule_Action{
-			Type: &corev1.Policy_Spec_Rule_Action_StepUp_{},
-		}),
-		getPolicy(corev1.Policy_Spec_Rule_ALLOW, getStepUp(nil, fido)),
+		getPolicy(corev1.Policy_Spec_Rule_REQUIRE, nil),
+		getPolicy(corev1.Policy_Spec_Rule_REQUIRE, &corev1.Policy_Spec_Rule_Requirement{}),
+		getPolicy(corev1.Policy_Spec_Rule_ALLOW, getStepUp(nil)),
 		getPolicy(corev1.Policy_Spec_Rule_DENY, getStepUp(nil)),
-		getPolicy(corev1.Policy_Spec_Rule_DENY, getStepUp(nil, corev1.Authenticator_Status_TYPE_UNKNOWN)),
-		getPolicy(corev1.Policy_Spec_Rule_DENY, getStepUp(nil, corev1.Authenticator_Status_Type(1000))),
-		getPolicy(corev1.Policy_Spec_Rule_DENY, getStepUp(nil, fido, totp, fido)),
-		getPolicy(corev1.Policy_Spec_Rule_DENY, getStepUp(&metav1.Duration{}, fido)),
-		getPolicy(corev1.Policy_Spec_Rule_DENY, getStepUp(getSeconds(59), fido)),
+		getPolicy(corev1.Policy_Spec_Rule_REQUIRE, getStepUp(nil, corev1.Authenticator_Status_TPM)),
+		getPolicy(corev1.Policy_Spec_Rule_REQUIRE, getStepUp(getSeconds(59), fido)),
 	} {
 		_, err = srv.CreatePolicy(ctx, invalid)
 		assert.NotNil(t, err, "%+v", invalid)
@@ -381,8 +375,8 @@ func TestPolicyRuleAction(t *testing.T) {
 
 	for _, valid := range []*corev1.Policy{
 		getPolicy(corev1.Policy_Spec_Rule_DENY, nil),
-		getPolicy(corev1.Policy_Spec_Rule_DENY, getStepUp(nil, fido)),
-		getPolicy(corev1.Policy_Spec_Rule_DENY, getStepUp(getSeconds(60), fido, totp, tpm)),
+		getPolicy(corev1.Policy_Spec_Rule_REQUIRE, getStepUp(nil)),
+		getPolicy(corev1.Policy_Spec_Rule_REQUIRE, getStepUp(getSeconds(60), fido, totp)),
 	} {
 		created, err := srv.CreatePolicy(ctx, valid)
 		assert.Nil(t, err, "%+v", err)

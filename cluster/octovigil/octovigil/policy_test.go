@@ -2860,7 +2860,11 @@ func TestPolicyBodyOmitted(t *testing.T) {
 			withoutBody, true, corev1.Policy_Spec_Rule_DENY, "deny-omitted"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			resp, err := srv.s.doGetDecision(t.Context(), tc.reqCtxMap, tc.rules, nil, tc.isBodyOmitted)
+			resp, err := srv.s.doGetDecision(t.Context(), tc.reqCtxMap, tc.rules, &corev1.RequestContext{
+				Request: &corev1.RequestContext_Request{Type: &corev1.RequestContext_Request_Http{
+					Http: &corev1.RequestContext_Request_HTTP{IsBodyOmitted: tc.isBodyOmitted},
+				}},
+			})
 			assert.Nil(t, err)
 			assert.Equal(t, matchDecisionMATCH_YES, resp.decision)
 			assert.Equal(t, tc.effect, resp.effect)
@@ -2944,7 +2948,7 @@ func TestPolicyPriorityRange(t *testing.T) {
 				if reverse {
 					rules[0], rules[1] = rules[1], rules[0]
 				}
-				resp, err := srv.s.doGetDecision(t.Context(), nil, rules, nil, false)
+				resp, err := srv.s.doGetDecision(t.Context(), nil, rules, nil)
 				if !assert.Nil(t, err) {
 					return
 				}
@@ -3118,7 +3122,7 @@ func TestPolicyOPAInputAllocs(t *testing.T) {
 			rules = append(rules, &policyRule{rule: rule})
 		}
 		return testing.AllocsPerRun(20, func() {
-			decision, err = srv.s.doGetDecision(t.Context(), reqCtxMap, rules, nil, false)
+			decision, err = srv.s.doGetDecision(t.Context(), reqCtxMap, rules, nil)
 		})
 	}
 
@@ -4104,7 +4108,7 @@ func TestPolicyDecisionSkipsLowerPriorityConditionErrors(t *testing.T) {
 				if reverse {
 					rules[0], rules[1] = rules[1], rules[0]
 				}
-				resp, err := srv.s.doGetDecision(t.Context(), reqCtxMap, rules, nil, false)
+				resp, err := srv.s.doGetDecision(t.Context(), reqCtxMap, rules, nil)
 				if !assert.Nil(t, err) || !assert.NotNil(t, resp) {
 					return
 				}
@@ -4112,7 +4116,7 @@ func TestPolicyDecisionSkipsLowerPriorityConditionErrors(t *testing.T) {
 				assert.Equal(t, effect, resp.effect)
 				assert.Equal(t, "decisive", resp.reason.Details.GetPolicyMatch().RuleName)
 				decisive.rule.Condition = &corev1.Condition{Type: &corev1.Condition_MatchAny{MatchAny: false}}
-				resp, err = srv.s.doGetDecision(t.Context(), reqCtxMap, rules, nil, false)
+				resp, err = srv.s.doGetDecision(t.Context(), reqCtxMap, rules, nil)
 				assert.NotNil(t, err)
 				assert.Nil(t, resp)
 			})

@@ -21,76 +21,197 @@ import (
 	"time"
 
 	"github.com/octelium/octelium/apis/main/corev1"
+	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 )
 
-func getStepUp(rule *corev1.Policy_Spec_Rule) *corev1.Policy_Spec_Rule_Action_StepUp {
-	if rule.Effect != corev1.Policy_Spec_Rule_DENY {
+const defaultStepUpMaxAgeHours = 1
+
+type stepUpState struct {
+	usableTypes []corev1.Authenticator_Status_Type
+	sess        *corev1.Session
+	now         time.Time
+
+	satisfied      []*corev1.Policy_Spec_Rule_Requirement_StepUp
+	authentication *corev1.Session_Status_Authentication
+
+	unmet         []*corev1.Policy_Spec_Rule_Requirement_StepUp
+	reason        *corev1.AccessLog_Entry_Common_Reason
+	isUnsupported bool
+}
+
+func newStepUpState(i *corev1.RequestContext) *stepUpState {
+	return &stepUpState{
+		usableTypes: getUsableAuthenticatorTypes(i),
+		sess:        i.GetSession(),
+		now:         time.Now(),
+	}
+}
+
+func (s *stepUpState) add(arg *corev1.Policy_Spec_Rule_Requirement_StepUp, reason *corev1.AccessLog_Entry_Common_Reason) {
+	stepUp := getEffectiveStepUp(arg)
+
+	if authentication := getStepUpAuthentication(s.sess, stepUp, s.now); authentication != nil {
+		s.satisfied = append(s.satisfied, stepUp)
+		if s.authentication == nil ||
+			authentication.SetAt.AsTime().After(s.authentication.SetAt.AsTime()) {
+			s.authentication = authentication
+		}
+		return
+	}
+
+	s.unmet = append(s.unmet, stepUp)
+
+	isUnsupported := len(intersectAuthenticatorTypes(stepUp.AuthenticatorTypes, s.usableTypes)) == 0
+	if s.reason == nil || (isUnsupported && !s.isUnsupported) {
+		s.reason = reason
+		s.isUnsupported = isUnsupported
+	}
+}
+
+func (s *stepUpState) getDeniedReason() *corev1.AccessLog_Entry_Common_Reason {
+	if len(s.unmet) == 0 {
 		return nil
 	}
 
-	return rule.Action.GetStepUp()
+	s.reason.Type = corev1.AccessLog_Entry_Common_Reason_STEP_UP_REQUIRED
+	if s.isUnsupported {
+		s.reason.Type = corev1.AccessLog_Entry_Common_Reason_STEP_UP_UNSUPPORTED
+	}
+	s.reason.Details.StepUp = &corev1.AccessLog_Entry_Common_Reason_Details_StepUp{
+		Requirement: combineStepUps(s.unmet),
+	}
+
+	return s.reason
 }
 
-func getUserType(reqCtxMap map[string]any) corev1.User_Spec_Type {
-	usr, _ := reqCtxMap["user"].(map[string]any)
-	spec, _ := usr["spec"].(map[string]any)
-	typ, _ := spec["type"].(string)
+func (s *stepUpState) getSatisfiedDetails() *corev1.AccessLog_Entry_Common_Reason_Details_StepUp {
+	if len(s.satisfied) == 0 {
+		return nil
+	}
 
-	return corev1.User_Spec_Type(corev1.User_Spec_Type_value[typ])
-}
+	authn := s.authentication.Info.GetAuthenticator()
 
-func isStepUpIgnored(stepUp *corev1.Policy_Spec_Rule_Action_StepUp, userType corev1.User_Spec_Type) bool {
-	switch {
-	case userType == corev1.User_Spec_TYPE_UNKNOWN:
-		return false
-	case len(stepUp.UserTypes) == 0:
-		return userType != corev1.User_Spec_HUMAN
-	default:
-		return !slices.Contains(stepUp.UserTypes, userType)
+	return &corev1.AccessLog_Entry_Common_Reason_Details_StepUp{
+		Requirement:       combineStepUps(s.satisfied),
+		AuthenticatorRef:  authn.AuthenticatorRef,
+		AuthenticatorType: authn.Type,
+		AuthenticatedAt:   s.authentication.SetAt,
 	}
 }
 
-func isStepUpSatisfied(sess *corev1.Session, stepUp *corev1.Policy_Spec_Rule_Action_StepUp, now time.Time) bool {
-	isSatisfied := func(itm *corev1.Session_Status_Authentication) bool {
-		authn := itm.GetInfo().GetAuthenticator()
-		if authn == nil || !slices.Contains(stepUp.AuthenticatorTypes, authn.Type) || !itm.SetAt.IsValid() {
-			return false
+func getEffectiveStepUp(arg *corev1.Policy_Spec_Rule_Requirement_StepUp) *corev1.Policy_Spec_Rule_Requirement_StepUp {
+	ret := &corev1.Policy_Spec_Rule_Requirement_StepUp{
+		AuthenticatorTypes:      []corev1.Authenticator_Status_Type{corev1.Authenticator_Status_FIDO},
+		MaxAge:                  arg.MaxAge,
+		RequireUserVerification: arg.RequireUserVerification,
+		NotBefore:               arg.NotBefore,
+	}
+
+	if !arg.RequireUserVerification {
+		ret.AuthenticatorTypes = append(ret.AuthenticatorTypes, corev1.Authenticator_Status_TOTP)
+	}
+	if len(arg.AuthenticatorTypes) > 0 {
+		ret.AuthenticatorTypes = intersectAuthenticatorTypes(ret.AuthenticatorTypes, arg.AuthenticatorTypes)
+	}
+
+	if ret.MaxAge == nil && ret.NotBefore == nil {
+		ret.MaxAge = &metav1.Duration{Type: &metav1.Duration_Hours{Hours: defaultStepUpMaxAgeHours}}
+	}
+
+	return ret
+}
+
+func combineStepUps(stepUps []*corev1.Policy_Spec_Rule_Requirement_StepUp) *corev1.Policy_Spec_Rule_Requirement_StepUp {
+	ret := stepUps[0]
+
+	for _, stepUp := range stepUps[1:] {
+		types := intersectAuthenticatorTypes(ret.AuthenticatorTypes, stepUp.AuthenticatorTypes)
+		if len(types) == 0 {
+			return stepUps[0]
 		}
 
-		return stepUp.MaxAge == nil ||
-			now.Before(itm.SetAt.AsTime().Add(umetav1.ToDuration(stepUp.MaxAge).ToGo()))
+		combined := &corev1.Policy_Spec_Rule_Requirement_StepUp{
+			AuthenticatorTypes:      types,
+			MaxAge:                  ret.MaxAge,
+			RequireUserVerification: ret.RequireUserVerification || stepUp.RequireUserVerification,
+			NotBefore:               ret.NotBefore,
+		}
+		if combined.MaxAge == nil || (stepUp.MaxAge != nil &&
+			umetav1.ToDuration(stepUp.MaxAge).ToGo() < umetav1.ToDuration(combined.MaxAge).ToGo()) {
+			combined.MaxAge = stepUp.MaxAge
+		}
+		if combined.NotBefore == nil || (stepUp.NotBefore != nil &&
+			stepUp.NotBefore.AsTime().After(combined.NotBefore.AsTime())) {
+			combined.NotBefore = stepUp.NotBefore
+		}
+
+		ret = combined
 	}
 
-	return isSatisfied(sess.GetStatus().GetAuthentication()) ||
-		isSatisfied(sess.GetStatus().GetInitialAuthentication()) ||
-		slices.ContainsFunc(sess.GetStatus().GetLastAuthentications(), isSatisfied)
+	return ret
 }
 
-func canStepUp(sess *corev1.Session, stepUp *corev1.Policy_Spec_Rule_Action_StepUp) bool {
-	return slices.ContainsFunc(getUsableAuthenticatorTypes(sess), func(typ corev1.Authenticator_Status_Type) bool {
-		return slices.Contains(stepUp.AuthenticatorTypes, typ)
-	})
+func intersectAuthenticatorTypes(a, b []corev1.Authenticator_Status_Type) []corev1.Authenticator_Status_Type {
+	var ret []corev1.Authenticator_Status_Type
+	for _, typ := range a {
+		if slices.Contains(b, typ) {
+			ret = append(ret, typ)
+		}
+	}
+	return ret
 }
 
-func getUsableAuthenticatorTypes(sess *corev1.Session) []corev1.Authenticator_Status_Type {
-	initialInfo := sess.GetStatus().GetInitialAuthentication().GetInfo()
-	if initialInfo.GetType() == corev1.Session_Status_Authentication_Info_INTERNAL {
-		return nil
+func getStepUpAuthentication(sess *corev1.Session,
+	stepUp *corev1.Policy_Spec_Rule_Requirement_StepUp, now time.Time) *corev1.Session_Status_Authentication {
+	var ret *corev1.Session_Status_Authentication
+
+	check := func(itm *corev1.Session_Status_Authentication) {
+		if isStepUpAuthentication(itm, stepUp, now) &&
+			(ret == nil || itm.SetAt.AsTime().After(ret.SetAt.AsTime())) {
+			ret = itm
+		}
 	}
 
-	isBound := sess.GetStatus().GetRequiredAuthenticatorRef() != nil ||
-		initialInfo.GetAuthenticator().GetType() == corev1.Authenticator_Status_FIDO
+	check(sess.GetStatus().GetAuthentication())
+	check(sess.GetStatus().GetInitialAuthentication())
+	for _, itm := range sess.GetStatus().GetLastAuthentications() {
+		check(itm)
+	}
+
+	return ret
+}
+
+func isStepUpAuthentication(itm *corev1.Session_Status_Authentication, stepUp *corev1.Policy_Spec_Rule_Requirement_StepUp, now time.Time) bool {
+	authn := itm.GetInfo().GetAuthenticator()
 
 	switch {
-	case sess.GetStatus().GetType() == corev1.Session_Status_CLIENT && isBound:
-		return []corev1.Authenticator_Status_Type{corev1.Authenticator_Status_TPM}
-	case sess.GetStatus().GetType() == corev1.Session_Status_CLIENT:
-		return []corev1.Authenticator_Status_Type{corev1.Authenticator_Status_TPM, corev1.Authenticator_Status_TOTP}
-	case sess.GetStatus().GetIsBrowser() && isBound:
-		return []corev1.Authenticator_Status_Type{corev1.Authenticator_Status_FIDO}
-	case sess.GetStatus().GetIsBrowser():
+	case authn == nil, !itm.SetAt.IsValid(),
+		!slices.Contains(stepUp.AuthenticatorTypes, authn.Type):
+		return false
+	case stepUp.RequireUserVerification && !authn.GetInfo().GetFido().GetUserVerified():
+		return false
+	case stepUp.NotBefore != nil && !itm.SetAt.AsTime().After(stepUp.NotBefore.AsTime()):
+		return false
+	case stepUp.MaxAge != nil &&
+		!now.Before(itm.SetAt.AsTime().Add(umetav1.ToDuration(stepUp.MaxAge).ToGo())):
+		return false
+	default:
+		return true
+	}
+}
+
+func getUsableAuthenticatorTypes(i *corev1.RequestContext) []corev1.Authenticator_Status_Type {
+	status := i.GetSession().GetStatus()
+
+	switch {
+	case i.GetUser().GetSpec().GetType() != corev1.User_Spec_HUMAN,
+		status.GetInitialAuthentication().GetInfo().GetType() == corev1.Session_Status_Authentication_Info_INTERNAL:
+		return nil
+	case status.GetIsBrowser():
 		return []corev1.Authenticator_Status_Type{corev1.Authenticator_Status_FIDO, corev1.Authenticator_Status_TOTP}
+	case status.GetType() == corev1.Session_Status_CLIENT:
+		return []corev1.Authenticator_Status_Type{corev1.Authenticator_Status_TOTP}
 	default:
 		return nil
 	}

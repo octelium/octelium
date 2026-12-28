@@ -115,6 +115,7 @@ type dctx struct {
 	authResp   *coctovigilv1.AuthenticateAndAuthorizeResponse
 
 	unauthorizedQuery string
+	deniedReason      atomic.Pointer[corev1.AccessLog_Entry_Common_Reason]
 
 	stmts        *statements
 	rfqExpected  uint64
@@ -463,6 +464,7 @@ func (c *dctx) startDownstreamLoop(ctx context.Context) {
 
 				c.setMessageLog(message, proceed, reason)
 				if !proceed {
+					c.deniedReason.Store(reason)
 					pendingSync = isExtendedProtocolMessage(message)
 					message = c.getUnauthorizedMessage(message)
 				}
@@ -593,7 +595,7 @@ func (c *dctx) startUpstreamLoop(ctx context.Context) {
 				message = &pgproto3.ErrorResponse{
 					Severity: "ERROR",
 					Code:     "42501",
-					Message:  "Octelium: Unauthorized",
+					Message:  vigilutils.GetUnauthorizedMessage(c.deniedReason.Load()),
 				}
 			}
 

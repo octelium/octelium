@@ -86,14 +86,12 @@ func (s *server) createOrUpdateSessWeb(r *http.Request,
 		sess.Metadata.PicURL = authResp.GetIdentityProvider().PicURL
 	}
 
-	if !hasPendingAuthenticatorRequirement(sess) {
-		authenticatorAction, err := s.getAuthenticatorAction(ctx, cc, idp, usr, sess)
-		if err != nil {
-			return nil, err
-		}
-
-		sess.Status.AuthenticatorAction = authenticatorAction
+	authenticatorAction, err := s.getAuthenticatorAction(ctx, cc, idp, usr, sess)
+	if err != nil {
+		return nil, err
 	}
+
+	sess.Status.AuthenticatorAction = authenticatorAction
 
 	sess, err = s.octeliumC.CoreC().UpdateSession(ctx, sess)
 	if err != nil {
@@ -245,6 +243,18 @@ func (s *server) setCurrAuthenticationGRPC(ctx context.Context, sess *corev1.Ses
 	s.setCurrAuthentication(sess, authInfo,
 		grpcutils.GetHeaderValueMust(ctx, "User-Agent"), cc,
 		grpcutils.GetHeaderValueMust(ctx, vutils.GetDownstreamIPHeaderCanonical()))
+}
+
+func (s *server) addStepUpAuthenticationGRPC(ctx context.Context,
+	sess *corev1.Session, cc *corev1.ClusterConfig, authInfo *corev1.Session_Status_Authentication_Info) {
+	sessionc.AddStepUpAuthentication(&sessionc.SetCurrAuthenticationOpts{
+		Session:       sess,
+		ClusterConfig: cc,
+		AuthInfo:      authInfo,
+		UserAgent:     grpcutils.GetHeaderValueMust(ctx, "User-Agent"),
+		ClientAddr:    grpcutils.GetHeaderValueMust(ctx, vutils.GetDownstreamIPHeaderCanonical()),
+		GeoIPCtl:      s.geoipCtl,
+	})
 }
 
 func (s *server) setCurrAuthentication(sess *corev1.Session, authInfo *corev1.Session_Status_Authentication_Info, userAgent string, cc *corev1.ClusterConfig, xff string) {

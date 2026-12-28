@@ -60,10 +60,11 @@ func (s *server) doAuthenticateAuthenticator(ctx context.Context,
 		return nil, err
 	}
 
+	mode := getSessionAuthenticatorMode(sess, authn)
 	attempt.SetAuthenticator(&corev1.Session_Status_Authentication_Info_Authenticator{
 		AuthenticatorRef: umetav1.GetObjectReference(authn),
 		Type:             authn.Status.Type,
-		Mode:             getSessionAuthenticatorMode(sess),
+		Mode:             mode,
 	})
 
 	if !authn.Status.IsRegistered {
@@ -112,13 +113,6 @@ func (s *server) doAuthenticateAuthenticator(ctx context.Context,
 		}
 
 		return nil, s.errPermissionDenied("No valid current authentication attempt")
-	}
-
-	if hasPendingAuthenticatorRequirement(sess) && sess.Status.AuthenticatorRequirement.CreatedAt.IsValid() &&
-		authn.Status.AuthenticationAttempt.CreatedAt.AsTime().Before(
-			sess.Status.AuthenticatorRequirement.CreatedAt.AsTime()) {
-		attempt.SetReason(authevents.ReasonExpiredCredential)
-		return nil, s.errPermissionDenied("The authentication attempt began before the Authenticator requirement")
 	}
 
 	challengeReqBytes, err := authenticators.DecryptData(ctx,
@@ -198,7 +192,7 @@ func (s *server) doAuthenticateAuthenticator(ctx context.Context,
 			Authenticator: &corev1.Session_Status_Authentication_Info_Authenticator{
 				AuthenticatorRef: umetav1.GetObjectReference(authn),
 				Type:             authn.Status.Type,
-				Mode:             getSessionAuthenticatorMode(sess),
+				Mode:             mode,
 				Info: func() *corev1.Session_Status_Authentication_Info_Authenticator_Info {
 					if authn.Status.Type == corev1.Authenticator_Status_FIDO && finishResp.Cred != nil {
 						return &corev1.Session_Status_Authentication_Info_Authenticator_Info{
@@ -343,11 +337,20 @@ func (s *server) doAuthenticateAuthenticatorBegin(ctx context.Context,
 		return nil, s.errPermissionDenied("Authenticator is not ACTIVE")
 	}
 
-	if sess.Status.RequiredAuthenticatorRef != nil {
+	if req.RequireUserVerification && authn.Status.Type != corev1.Authenticator_Status_FIDO {
+		return nil, s.errInvalidArg("Only FIDO Authenticators can verify the User")
+	}
+
+	switch {
+	case req.IsStepUp:
+		if !canStepUpWithAuthenticator(sess, usr, authn) {
+			return nil, s.errPermissionDenied("Authenticator cannot be used for a step-up by this Session")
+		}
+	case sess.Status.RequiredAuthenticatorRef != nil:
 		if sess.Status.RequiredAuthenticatorRef.Uid != authn.Metadata.Uid {
 			return nil, s.errPermissionDenied("This is not the required Session Authenticator")
 		}
-	} else {
+	default:
 		res, err := s.getAvailableAuthenticators(ctx, sess, usr)
 		if err != nil {
 			return nil, err
@@ -401,6 +404,7 @@ func (s *server) doAuthenticateAuthenticatorBegin(ctx context.Context,
 		SessionRef:       umetav1.GetObjectReference(sess),
 		EncryptedDataMap: make(map[string]*corev1.Authenticator_Status_EncryptedData),
 		DataMap:          make(map[string][]byte),
+		IsStepUp:         req.IsStepUp,
 	}
 
 	ret, err := fac.Begin(ctx, &authenticators.BeginReq{

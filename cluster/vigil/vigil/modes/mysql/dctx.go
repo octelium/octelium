@@ -257,6 +257,7 @@ func (c *dctx) startDownstreamLoop(ctx context.Context) {
 	pktReader := newPacketReader(c.downstreamConnSQL)
 
 	var isDeniedPayload bool
+	var deniedReason *corev1.AccessLog_Entry_Common_Reason
 
 	for {
 		select {
@@ -313,12 +314,13 @@ func (c *dctx) startDownstreamLoop(ctx context.Context) {
 					zap.String("content", string(pkt.content)))
 
 				isDeniedPayload = !proceed
+				deniedReason = reason
 			}
 
 			if isDeniedPayload {
 				if !pktReader.hasMore() {
 					isDeniedPayload = false
-					if err := c.sendUnauthorized(packetBytes[3] + 1); err != nil {
+					if err := c.sendUnauthorized(packetBytes[3]+1, deniedReason); err != nil {
 						c.downstreamCh <- errors.Errorf(
 							"Could not write the error packet to downstream: %+v", err)
 						return
@@ -416,9 +418,9 @@ func (c *dctx) isAuthorizingCommands() bool {
 		auth.Mode == corev1.Service_Spec_Config_MySQL_Authorization_ALL
 }
 
-func (c *dctx) sendUnauthorized(seq byte) error {
+func (c *dctx) sendUnauthorized(seq byte, reason *corev1.AccessLog_Entry_Common_Reason) error {
 	return writePacket(newErrPacket(seq,
-		mysql.ER_SPECIFIC_ACCESS_DENIED_ERROR, "42000", "Octelium: Unauthorized"),
+		mysql.ER_SPECIFIC_ACCESS_DENIED_ERROR, "42000", vigilutils.GetUnauthorizedMessage(reason)),
 		c.downstreamConnSQL)
 }
 

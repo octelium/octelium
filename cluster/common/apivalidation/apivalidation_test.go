@@ -35,6 +35,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/structpb"
+	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
 func TestValidateMetadata(t *testing.T) {
@@ -335,94 +336,97 @@ func TestValidateDurations(t *testing.T) {
 	}
 }
 
-func TestValidatePolicyRuleAction(t *testing.T) {
+func TestValidatePolicyRule(t *testing.T) {
 	const (
-		allow = corev1.Policy_Spec_Rule_ALLOW
-		deny  = corev1.Policy_Spec_Rule_DENY
-		fido  = corev1.Authenticator_Status_FIDO
-		totp  = corev1.Authenticator_Status_TOTP
-		tpm   = corev1.Authenticator_Status_TPM
+		allow   = corev1.Policy_Spec_Rule_ALLOW
+		deny    = corev1.Policy_Spec_Rule_DENY
+		require = corev1.Policy_Spec_Rule_REQUIRE
 	)
 
-	getStepUp := func(maxAge *metav1.Duration, types ...corev1.Authenticator_Status_Type) *corev1.Policy_Spec_Rule_Action {
-		return &corev1.Policy_Spec_Rule_Action{
-			Type: &corev1.Policy_Spec_Rule_Action_StepUp_{
-				StepUp: &corev1.Policy_Spec_Rule_Action_StepUp{AuthenticatorTypes: types, MaxAge: maxAge},
-			},
-		}
+	stepUp := &corev1.Policy_Spec_Rule_Requirement{
+		Type: &corev1.Policy_Spec_Rule_Requirement_StepUp_{
+			StepUp: &corev1.Policy_Spec_Rule_Requirement_StepUp{},
+		},
+	}
+	invalidStepUp := &corev1.Policy_Spec_Rule_Requirement{
+		Type: &corev1.Policy_Spec_Rule_Requirement_StepUp_{
+			StepUp: &corev1.Policy_Spec_Rule_Requirement_StepUp{MaxAge: &metav1.Duration{}},
+		},
+	}
+
+	for _, rule := range []*corev1.Policy_Spec_Rule{
+		{Effect: allow},
+		{Effect: deny},
+		{Effect: deny, Priority: -4},
+		{Effect: allow, Priority: 4},
+		{Effect: require, Priority: -4, Requirement: stepUp},
+	} {
+		assert.Nil(t, ValidatePolicyRule(rule), "%+v", rule)
+	}
+
+	for _, rule := range []*corev1.Policy_Spec_Rule{
+		nil,
+		{},
+		{Requirement: stepUp},
+		{Effect: 1000},
+		{Effect: allow, Priority: 5},
+		{Effect: deny, Priority: -5},
+		{Effect: allow, Requirement: stepUp},
+		{Effect: deny, Requirement: stepUp},
+		{Effect: deny, Requirement: &corev1.Policy_Spec_Rule_Requirement{}},
+		{Effect: require},
+		{Effect: require, Requirement: &corev1.Policy_Spec_Rule_Requirement{}},
+		{Effect: require, Requirement: &corev1.Policy_Spec_Rule_Requirement{
+			Type: &corev1.Policy_Spec_Rule_Requirement_StepUp_{},
+		}},
+		{Effect: require, Requirement: invalidStepUp},
+		{Effect: require, Priority: 5, Requirement: stepUp},
+	} {
+		assert.True(t, grpcerr.IsInvalidArg(ValidatePolicyRule(rule)), "%+v", rule)
+	}
+}
+
+func TestValidateStepUp(t *testing.T) {
+	const (
+		fido = corev1.Authenticator_Status_FIDO
+		totp = corev1.Authenticator_Status_TOTP
+		tpm  = corev1.Authenticator_Status_TPM
+	)
+
+	getTypes := func(types ...corev1.Authenticator_Status_Type) []corev1.Authenticator_Status_Type {
+		return types
 	}
 	getSeconds := func(arg uint32) *metav1.Duration {
 		return &metav1.Duration{Type: &metav1.Duration_Seconds{Seconds: arg}}
 	}
 
-	for _, tc := range []struct {
-		effect corev1.Policy_Spec_Rule_Effect
-		action *corev1.Policy_Spec_Rule_Action
-		valid  bool
-	}{
-		{allow, nil, true},
-		{deny, nil, true},
-		{deny, getStepUp(nil, fido), true},
-		{deny, getStepUp(getSeconds(60), fido, totp, tpm), true},
-		{allow, getStepUp(nil, fido), false},
-		{allow, &corev1.Policy_Spec_Rule_Action{}, false},
-		{deny, &corev1.Policy_Spec_Rule_Action{}, false},
-		{deny, &corev1.Policy_Spec_Rule_Action{Type: &corev1.Policy_Spec_Rule_Action_StepUp_{}}, false},
-		{deny, getStepUp(nil), false},
-		{deny, getStepUp(nil, corev1.Authenticator_Status_TYPE_UNKNOWN), false},
-		{deny, getStepUp(nil, fido, totp, fido), false},
-		{deny, getStepUp(&metav1.Duration{}, fido), false},
-		{deny, getStepUp(getSeconds(59), fido), false},
-	} {
-		err := ValidatePolicyRuleAction(&corev1.Policy_Spec_Rule{Effect: tc.effect, Action: tc.action})
-		if tc.valid {
-			assert.Nil(t, err, "%s %+v", tc.effect, tc.action)
-		} else {
-			assert.True(t, grpcerr.IsInvalidArg(err), "%s %+v", tc.effect, tc.action)
-		}
-	}
-}
-
-func TestValidatePolicyRuleActionUserTypes(t *testing.T) {
-	const (
-		human    = corev1.User_Spec_HUMAN
-		workload = corev1.User_Spec_WORKLOAD
-	)
-
-	validate := func(userTypes []corev1.User_Spec_Type) error {
-		return ValidatePolicyRuleAction(&corev1.Policy_Spec_Rule{
-			Effect: corev1.Policy_Spec_Rule_DENY,
-			Action: &corev1.Policy_Spec_Rule_Action{
-				Type: &corev1.Policy_Spec_Rule_Action_StepUp_{
-					StepUp: &corev1.Policy_Spec_Rule_Action_StepUp{
-						AuthenticatorTypes: []corev1.Authenticator_Status_Type{corev1.Authenticator_Status_FIDO},
-						UserTypes:          userTypes,
-					},
-				},
-			},
-		})
-	}
-
-	for _, userTypes := range [][]corev1.User_Spec_Type{
-		nil,
+	for _, stepUp := range []*corev1.Policy_Spec_Rule_Requirement_StepUp{
 		{},
-		{human},
-		{workload},
-		{human, workload},
-		{workload, human},
+		{AuthenticatorTypes: getTypes(fido)},
+		{AuthenticatorTypes: getTypes(totp, fido)},
+		{MaxAge: getSeconds(60)},
+		{MaxAge: getSeconds(7 * 24 * 60 * 60)},
+		{RequireUserVerification: true},
+		{RequireUserVerification: true, AuthenticatorTypes: getTypes(fido)},
+		{NotBefore: pbutils.Now()},
 	} {
-		assert.Nil(t, validate(userTypes), "%+v", userTypes)
+		assert.Nil(t, ValidateStepUp(stepUp), "%+v", stepUp)
 	}
 
-	for _, userTypes := range [][]corev1.User_Spec_Type{
-		{corev1.User_Spec_TYPE_UNKNOWN},
-		{human, corev1.User_Spec_TYPE_UNKNOWN},
-		{-1},
-		{3},
-		{human, human},
-		{human, workload, human},
+	for _, stepUp := range []*corev1.Policy_Spec_Rule_Requirement_StepUp{
+		nil,
+		{AuthenticatorTypes: getTypes(corev1.Authenticator_Status_TYPE_UNKNOWN)},
+		{AuthenticatorTypes: getTypes(1000)},
+		{AuthenticatorTypes: getTypes(tpm)},
+		{AuthenticatorTypes: getTypes(fido, tpm)},
+		{AuthenticatorTypes: getTypes(fido, totp, fido)},
+		{AuthenticatorTypes: getTypes(fido, totp), RequireUserVerification: true},
+		{MaxAge: &metav1.Duration{}},
+		{MaxAge: getSeconds(59)},
+		{MaxAge: getSeconds(7*24*60*60 + 1)},
+		{NotBefore: &timestamppb.Timestamp{Nanos: -1}},
 	} {
-		assert.True(t, grpcerr.IsInvalidArg(validate(userTypes)), "%+v", userTypes)
+		assert.True(t, grpcerr.IsInvalidArg(ValidateStepUp(stepUp)), "%+v", stepUp)
 	}
 }
 

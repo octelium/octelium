@@ -51,6 +51,7 @@ import (
 )
 
 const handshakeTimeout = 10 * time.Second
+const deniedMessageTimeout = 2 * time.Second
 const upstreamConnectTimeout = 30 * time.Second
 const maxLoggedQueryLen = 32 * 1024
 
@@ -192,6 +193,7 @@ func (s *Server) handleConn(ctx context.Context, c net.Conn) {
 			},
 		}
 		otelutils.EmitAccessLog(logE)
+		sendDeniedMessage(c, authResp.AuthorizationDecisionReason)
 		c.Close()
 		return
 	}
@@ -429,4 +431,20 @@ func (a *authHandler) OnAuthSuccess(conn *server.Conn) error {
 }
 
 func (a *authHandler) OnAuthFailure(conn *server.Conn, err error) {
+}
+
+func sendDeniedMessage(c net.Conn, reason *corev1.AccessLog_Entry_Common_Reason) {
+	message := vigilutils.GetAuthenticatorMessage(reason)
+	if message == "" {
+		return
+	}
+
+	if err := c.SetDeadline(time.Now().Add(deniedMessageTimeout)); err != nil {
+		zap.L().Debug("Could not set the denied message deadline", zap.Error(err))
+	}
+
+	if _, err := c.Write(newErrPacket(0,
+		mysql.ER_SPECIFIC_ACCESS_DENIED_ERROR, "42000", message)); err != nil {
+		zap.L().Debug("Could not send the denied message", zap.Error(err))
+	}
 }

@@ -75,7 +75,12 @@ func (c *WebAuthNFactor) Begin(ctx context.Context, req *factors.BeginReq) (*fac
 		authn.Status.AuthenticationAttempt.DataMap = make(map[string][]byte)
 	}
 
-	assertion, sessData, err := webauthnctl.BeginLogin(webauthnUsr)
+	var loginOpts []webauthn.LoginOption
+	if req.Req.GetRequireUserVerification() {
+		loginOpts = append(loginOpts, webauthn.WithUserVerification(protocol.VerificationRequired))
+	}
+
+	assertion, sessData, err := webauthnctl.BeginLogin(webauthnUsr, loginOpts...)
 	if err != nil {
 		return nil, err
 	}

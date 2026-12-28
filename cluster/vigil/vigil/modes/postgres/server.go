@@ -50,6 +50,7 @@ import (
 )
 
 const startupTimeout = 10 * time.Second
+const deniedMessageTimeout = 2 * time.Second
 const upstreamConnectTimeout = 30 * time.Second
 const maxMessageBodyLen = 64 * 1024 * 1024
 const maxLoggedQueryLen = 32 * 1024
@@ -263,6 +264,7 @@ func (s *Server) handleConn(ctx context.Context, c net.Conn) {
 			},
 		}
 		otelutils.EmitAccessLog(logE)
+		sendDeniedMessage(c, pgBackend, authResp.AuthorizationDecisionReason)
 		c.Close()
 		return
 	}
@@ -570,3 +572,23 @@ func setKeepAlive(conn net.Conn) error {
 	return nil
 }
 */
+
+func sendDeniedMessage(c net.Conn, pgBackend *pgproto3.Backend, reason *corev1.AccessLog_Entry_Common_Reason) {
+	message := vigilutils.GetAuthenticatorMessage(reason)
+	if message == "" {
+		return
+	}
+
+	if err := c.SetDeadline(time.Now().Add(deniedMessageTimeout)); err != nil {
+		zap.L().Debug("Could not set the denied message deadline", zap.Error(err))
+	}
+
+	pgBackend.Send(&pgproto3.ErrorResponse{
+		Severity: "FATAL",
+		Code:     "28000",
+		Message:  message,
+	})
+	if err := pgBackend.Flush(); err != nil {
+		zap.L().Debug("Could not send the denied message", zap.Error(err))
+	}
+}

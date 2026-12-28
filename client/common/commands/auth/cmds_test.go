@@ -217,7 +217,7 @@ func TestAuthCommandValidation(t *testing.T) {
 	_, err := executeAuthCommand(t, context.Background(), "get", "authn")
 	assert.ErrorContains(t, err, "proxy mode")
 	t.Setenv("OCTELIUM_AUTH_PROXY_SOCKET", "")
-	for _, args := range [][]string{{"authn"}, {"delete", "authn"}, {"get", "authn", "extra"}, {"create", "authn", "extra"}} {
+	for _, args := range [][]string{{"authn", "one", "two"}, {"delete", "authn"}, {"get", "authn", "extra"}, {"create", "authn", "extra"}} {
 		_, err := executeAuthCommand(t, context.Background(), args...)
 		assert.Error(t, err)
 	}

@@ -1151,11 +1151,6 @@ func (s *server) checkSessionValid(sess *corev1.Session) error {
 	return nil
 }
 
-func hasPendingAuthenticatorRequirement(sess *corev1.Session) bool {
-	return sess.Status.AuthenticatorAction == corev1.Session_Status_AUTHENTICATION_REQUIRED &&
-		sess.Status.AuthenticatorRequirement != nil
-}
-
 func (s *server) hasPendingAuthenticatorAction(sess *corev1.Session) bool {
 	switch sess.Status.AuthenticatorAction {
 	case corev1.Session_Status_AUTHENTICATION_REQUIRED,

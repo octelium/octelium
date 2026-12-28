@@ -41,7 +41,6 @@ const (
 )
 
 const (
-	DecisionReasonPolicyMatchStepUp        = "POLICY_MATCH_STEP_UP"
 	DecisionReasonPolicyMatchRiskResponse  = "POLICY_MATCH_RISK_RESPONSE"
 	DecisionReasonPostAuthorize            = "POST_AUTHORIZE"
 	DecisionReasonAuthorizationUnavailable = "AUTHORIZATION_UNAVAILABLE"

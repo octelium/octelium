@@ -53,6 +53,8 @@ import (
 	"golang.org/x/crypto/ssh"
 )
 
+const deniedMessageTimeout = 2 * time.Second
+
 type Server struct {
 	ConnectionTimeout time.Duration
 
@@ -334,6 +336,7 @@ func (s *Server) handleConn(ctx context.Context, c net.Conn) {
 			},
 		}
 		otelutils.EmitAccessLog(logE)
+		sendDeniedMessage(chans, reqs, authResp.AuthorizationDecisionReason)
 		sshConn.Close()
 		c.Close()
 		return
@@ -569,5 +572,26 @@ func (s *Server) serve(ctx context.Context) {
 		}
 
 		go s.handleConn(ctx, conn)
+	}
+}
+
+func sendDeniedMessage(chans <-chan ssh.NewChannel, reqs <-chan *ssh.Request,
+	reason *corev1.AccessLog_Entry_Common_Reason) {
+	message := vigilutils.GetAuthenticatorMessage(reason)
+	if message == "" {
+		return
+	}
+
+	go ssh.DiscardRequests(reqs)
+
+	select {
+	case nch, ok := <-chans:
+		if !ok {
+			return
+		}
+		if err := nch.Reject(ssh.Prohibited, message); err != nil {
+			zap.L().Debug("Could not send the denied message", zap.Error(err))
+		}
+	case <-time.After(deniedMessageTimeout):
 	}
 }

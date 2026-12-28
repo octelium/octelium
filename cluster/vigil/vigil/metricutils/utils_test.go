@@ -388,12 +388,12 @@ func TestAddDecision(t *testing.T) {
 			name: "StepUp",
 			resp: &coctovigilv1.AuthenticateAndAuthorizeResponse{
 				IsAuthenticated: true,
-				AuthorizationDecisionReason: policyMatch(&corev1.AccessLog_Entry_Common_Reason_Details_PolicyMatch{
-					StepUp: &corev1.Policy_Spec_Rule_Action_StepUp{},
-				}),
+				AuthorizationDecisionReason: &corev1.AccessLog_Entry_Common_Reason{
+					Type: corev1.AccessLog_Entry_Common_Reason_STEP_UP_REQUIRED,
+				},
 			},
 			decision: metrics.DecisionDenied,
-			reason:   metrics.DecisionReasonPolicyMatchStepUp,
+			reason:   "STEP_UP_REQUIRED",
 		},
 		{
 			name: "RiskResponse",

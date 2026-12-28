@@ -31,6 +31,7 @@ import (
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares/llm"
 	"github.com/octelium/octelium/cluster/vigil/vigil/modes/httpg/middlewares/mcp"
+	"github.com/octelium/octelium/cluster/vigil/vigil/vigilutils"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"go.uber.org/zap"
 	"google.golang.org/grpc/codes"
@@ -179,8 +180,13 @@ func (m *middleware) handleUnauthorized(w http.ResponseWriter, req *http.Request
 		}
 	}
 
-	w.WriteHeader(httpStatusCode)
+	message := getUnauthorizedMessage(reqCtx, "")
+	if message != "" {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	}
 
+	w.WriteHeader(httpStatusCode)
+	w.Write([]byte(message))
 }
 
 func (m *middleware) getRequestURL(req *http.Request, svc *corev1.Service) string {
@@ -223,28 +229,30 @@ func getAuthenticatorURL(reqCtx *middlewares.RequestContext) *url.URL {
 		return &url.URL{Path: "/authenticators/authenticate"}
 	case corev1.AccessLog_Entry_Common_Reason_AUTHENTICATOR_REGISTRATION_REQUIRED:
 		return &url.URL{Path: "/authenticators/register"}
-	}
-
-	stepUp := getStepUp(reqCtx)
-	if stepUp == nil {
+	case corev1.AccessLog_Entry_Common_Reason_STEP_UP_REQUIRED:
+		return getStepUpURL(reqCtx.DecisionReason.GetDetails().GetStepUp().GetRequirement())
+	default:
 		return nil
-	}
-
-	var types []string
-	for _, typ := range stepUp.AuthenticatorTypes {
-		types = append(types, typ.String())
-	}
-
-	return &url.URL{
-		Path: "/authenticators/authenticate",
-		RawQuery: url.Values{
-			"octelium_step_up": []string{strings.Join(types, ",")},
-		}.Encode(),
 	}
 }
 
-func getStepUp(reqCtx *middlewares.RequestContext) *corev1.Policy_Spec_Rule_Action_StepUp {
-	return reqCtx.DecisionReason.GetDetails().GetPolicyMatch().GetStepUp()
+func getStepUpURL(stepUp *corev1.Policy_Spec_Rule_Requirement_StepUp) *url.URL {
+	var types []string
+	for _, typ := range stepUp.GetAuthenticatorTypes() {
+		types = append(types, typ.String())
+	}
+
+	q := url.Values{
+		"octelium_step_up": []string{strings.Join(types, ",")},
+	}
+	if stepUp.GetRequireUserVerification() {
+		q.Set("octelium_step_up_user_verification", "true")
+	}
+
+	return &url.URL{
+		Path:     "/authenticators/authenticate",
+		RawQuery: q.Encode(),
+	}
 }
 
 func getUnauthorizedMessage(reqCtx *middlewares.RequestContext, message string) string {
@@ -252,15 +260,11 @@ func getUnauthorizedMessage(reqCtx *middlewares.RequestContext, message string) 
 		return message
 	}
 
-	switch {
-	case reqCtx.DecisionReason.GetType() == corev1.AccessLog_Entry_Common_Reason_AUTHENTICATOR_REGISTRATION_REQUIRED:
-		return "Octelium: Authenticator registration is required"
-	case reqCtx.DecisionReason.GetType() == corev1.AccessLog_Entry_Common_Reason_AUTHENTICATOR_AUTHENTICATION_REQUIRED,
-		getStepUp(reqCtx) != nil:
-		return "Octelium: Authenticator authentication is required"
-	default:
-		return message
+	if ret := vigilutils.GetAuthenticatorMessage(reqCtx.DecisionReason); ret != "" {
+		return ret
 	}
+
+	return message
 }
 
 func isClusterHost(host, domain string) bool {

@@ -382,7 +382,7 @@ func (s *server) doGetAuthenticator(ctx context.Context, req *metav1.GetOptions)
 }
 
 func (s *server) doGetAvailableAuthenticator(ctx context.Context,
-	_ *authv1.GetAvailableAuthenticatorRequest) (*authv1.GetAvailableAuthenticatorResponse, error) {
+	req *authv1.GetAvailableAuthenticatorRequest) (*authv1.GetAvailableAuthenticatorResponse, error) {
 	sess, err := s.getSessionFromGRPCCtx(ctx)
 	if err != nil {
 		return nil, err
@@ -393,7 +393,12 @@ func (s *server) doGetAvailableAuthenticator(ctx context.Context,
 		return nil, err
 	}
 
-	resp, err := s.getAvailableAuthenticators(ctx, sess, usr)
+	resp, err := func() (*getAvailableAuthenticatorsResp, error) {
+		if req.GetIsStepUp() {
+			return s.getStepUpAuthenticators(ctx, sess, usr)
+		}
+		return s.getAvailableAuthenticators(ctx, sess, usr)
+	}()
 	if err != nil {
 		return nil, s.errInternalErr(err)
 	}
@@ -481,6 +486,39 @@ func (s *server) validateAuthenticatorSpec(req *corev1.Authenticator) error {
 type getAvailableAuthenticatorsResp struct {
 	MainAuthenticator       *corev1.Authenticator
 	AvailableAuthenticators []*corev1.Authenticator
+}
+
+func (s *server) getStepUpAuthenticators(ctx context.Context,
+	sess *corev1.Session, usr *corev1.User) (*getAvailableAuthenticatorsResp, error) {
+	itmList, err := s.octeliumC.CoreC().ListAuthenticator(ctx, &rmetav1.ListOptions{
+		Filters: []*rmetav1.ListOptions_Filter{
+			urscsrv.FilterStatusUserUID(usr.Metadata.Uid),
+			urscsrv.FilterFieldBooleanTrue("status.isRegistered"),
+		},
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	ret := &getAvailableAuthenticatorsResp{}
+	for _, itm := range itmList.Items {
+		if canStepUpWithAuthenticator(sess, usr, itm) {
+			ret.AvailableAuthenticators = append(ret.AvailableAuthenticators, itm)
+		}
+	}
+
+	return ret, nil
+}
+
+func canStepUpWithAuthenticator(sess *corev1.Session, usr *corev1.User, authn *corev1.Authenticator) bool {
+	if usr.Spec.Type != corev1.User_Spec_HUMAN || !isActiveUserAuthenticator(authn) ||
+		sess.Status.InitialAuthentication.GetInfo().GetType() == corev1.Session_Status_Authentication_Info_INTERNAL {
+		return false
+	}
+
+	return sess.Status.IsBrowser ||
+		(sess.Status.Type == corev1.Session_Status_CLIENT &&
+			authn.Status.Type == corev1.Authenticator_Status_TOTP)
 }
 
 func (s *server) getAvailableAuthenticators(ctx context.Context,

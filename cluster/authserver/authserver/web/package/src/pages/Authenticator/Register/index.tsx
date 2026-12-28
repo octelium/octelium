@@ -16,6 +16,11 @@ import { QRCodeSVG } from "qrcode.react";
 import { IoIosFingerPrint } from "react-icons/io";
 import { LuArrowLeft, LuRotateCw, LuSmartphone } from "react-icons/lu";
 
+const getSuccessURL = () =>
+  new URLSearchParams(window.location.search).has("octelium_step_up")
+    ? `/authenticators/authenticate${window.location.search}`
+    : "/callback/success";
+
 const isUserCancellation = (err: unknown) =>
   err instanceof DOMException &&
   (err.name === "NotAllowedError" || err.name === "AbortError");
@@ -72,7 +77,7 @@ const TOTP = (props: { authn: Auth.Authenticator }) => {
       );
     },
     onSuccess: () => {
-      window.location.href = "/callback/success";
+      window.location.href = getSuccessURL();
     },
     onError: () => {
       setOtp("");
@@ -211,7 +216,7 @@ const Fido = (props: { authn: Auth.Authenticator }) => {
       );
     },
     onSuccess: () => {
-      window.location.href = "/callback/success";
+      window.location.href = getSuccessURL();
     },
     onError: (err) => {
       if (!isUserCancellation(err)) {

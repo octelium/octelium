@@ -44,6 +44,14 @@ const buildSuccessURL = (query: URLSearchParams | null) => {
 const getStepUpTypes = (query: URLSearchParams | null) =>
   query?.get("octelium_step_up")?.split(",");
 
+const isStepUpUserVerification = (query: URLSearchParams | null) =>
+  query?.get("octelium_step_up_user_verification") === "true";
+
+const buildRegisterURL = (query: URLSearchParams | null) =>
+  getStepUpTypes(query)
+    ? `/authenticators/register?${query}`
+    : "/authenticators/register";
+
 const filterStepUpAuthenticators = (
   resp: Auth.GetAvailableAuthenticatorResponse,
   query: URLSearchParams | null,
@@ -53,13 +61,18 @@ const filterStepUpAuthenticators = (
     return resp;
   }
 
+  const availableAuthenticators = resp.availableAuthenticators.filter(
+    (x) =>
+      !!x.status &&
+      types.includes(Auth.Authenticator_Status_Type[x.status.type]),
+  );
+
   return Auth.GetAvailableAuthenticatorResponse.create({
-    mainAuthenticator: resp.mainAuthenticator,
-    availableAuthenticators: resp.availableAuthenticators.filter(
-      (x) =>
-        !!x.status &&
-        types.includes(Auth.Authenticator_Status_Type[x.status.type]),
-    ),
+    mainAuthenticator:
+      availableAuthenticators.length === 1
+        ? availableAuthenticators[0]
+        : undefined,
+    availableAuthenticators,
   });
 };
 
@@ -93,6 +106,7 @@ const TOTP = (props: {
       await c.authenticateAuthenticatorBegin(
         Auth.AuthenticateAuthenticatorBeginRequest.create({
           authenticatorRef: getResourceRef(authn),
+          isStepUp: !!getStepUpTypes(query),
         }),
       );
 
@@ -169,6 +183,8 @@ const Fido = (props: {
       const { response } = await c.authenticateAuthenticatorBegin(
         Auth.AuthenticateAuthenticatorBeginRequest.create({
           authenticatorRef: getResourceRef(authn),
+          isStepUp: !!getStepUpTypes(query),
+          requireUserVerification: isStepUpUserVerification(query),
         }),
       );
 
@@ -561,17 +577,19 @@ const getDevAuthenticators = () => {
 };
 
 export const WithAuthenticators = (props: {
+  isStepUp?: boolean;
   children: (data: Auth.GetAvailableAuthenticatorResponse) => React.ReactNode;
 }) => {
+  const { isStepUp = false } = props;
   const c = getClientAuth();
 
   const { isError, isLoading, data, refetch } = useQuery({
-    queryKey: ["getAvailableAuthenticator"],
+    queryKey: ["getAvailableAuthenticator", isStepUp],
     queryFn: async () => {
       if (isDev()) {
         return getDevAuthenticators();
       }
-      const { response } = await c.getAvailableAuthenticator({});
+      const { response } = await c.getAvailableAuthenticator({ isStepUp });
       return response;
     },
   });
@@ -673,7 +691,7 @@ export const ListAvailableAuthenticators = (props: {
           label="Register an Authenticator"
           Icon={LuPlus}
           primary
-          href="/authenticators/register"
+          href={buildRegisterURL(query)}
         />
         <ReturnToPortal />
       </AuthPage>
@@ -754,26 +772,25 @@ const Page = () => {
   return (
     <>
       <title>Authenticate with an Authenticator - Octelium</title>
-      <WithAuthenticators>
-        {(data) =>
-          data.mainAuthenticator ? (
+      <WithAuthenticators isStepUp={!!getStepUpTypes(query)}>
+        {(data) => {
+          const resp = filterStepUpAuthenticators(data, query);
+
+          return resp.mainAuthenticator ? (
             <AuthPage
               title="Verify your identity"
               description={
-                data.mainAuthenticator.spec?.displayName ||
-                data.mainAuthenticator.metadata?.name
+                resp.mainAuthenticator.spec?.displayName ||
+                resp.mainAuthenticator.metadata?.name
               }
             >
-              <Challenge authn={data.mainAuthenticator} query={query} />
+              <Challenge authn={resp.mainAuthenticator} query={query} />
               <ReturnToPortal />
             </AuthPage>
           ) : (
-            <ListAvailableAuthenticators
-              resp={filterStepUpAuthenticators(data, query)}
-              query={query}
-            />
-          )
-        }
+            <ListAvailableAuthenticators resp={resp} query={query} />
+          );
+        }}
       </WithAuthenticators>
     </>
   );

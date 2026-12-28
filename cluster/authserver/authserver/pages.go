@@ -188,9 +188,13 @@ func (s *server) redirectToAuthenticatorRegister(w http.ResponseWriter, r *http.
 
 func (s *server) redirectToAuthenticateBeforeRegistration(w http.ResponseWriter, r *http.Request) {
 	murl, _ := url.Parse(fmt.Sprintf("%s/authenticators/authenticate", s.rootURL))
+	redirectURL, _ := url.Parse(fmt.Sprintf("%s/authenticators/register", s.rootURL))
+	if r.URL.Query().Get("octelium_step_up") != "" {
+		redirectURL.RawQuery = r.URL.RawQuery
+	}
 	q := murl.Query()
 	q.Set("octelium_step_up", "FIDO,TOTP")
-	q.Set("redirect", fmt.Sprintf("%s/authenticators/register", s.rootURL))
+	q.Set("redirect", redirectURL.String())
 	murl.RawQuery = q.Encode()
 	http.Redirect(w, r, murl.String(), http.StatusSeeOther)
 }

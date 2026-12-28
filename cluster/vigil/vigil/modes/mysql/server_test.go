@@ -672,6 +672,19 @@ func TestAuthorizationDeny(t *testing.T) {
 			Effect: corev1.Policy_Spec_Rule_DENY,
 		},
 		{
+			Condition: &corev1.Condition{
+				Type: &corev1.Condition_Match{
+					Match: `ctx.request.mysql.query.query.startsWith("DELETE")`,
+				},
+			},
+			Effect: corev1.Policy_Spec_Rule_REQUIRE,
+			Requirement: &corev1.Policy_Spec_Rule_Requirement{
+				Type: &corev1.Policy_Spec_Rule_Requirement_StepUp_{
+					StepUp: &corev1.Policy_Spec_Rule_Requirement_StepUp{},
+				},
+			},
+		},
+		{
 			Effect: corev1.Policy_Spec_Rule_ALLOW,
 			Condition: &corev1.Condition{
 				Type: &corev1.Condition_MatchAny{
@@ -717,6 +730,12 @@ func TestAuthorizationDeny(t *testing.T) {
 			"UPDATE %s SET status = 'inactive' WHERE id = 1;", table))
 		assert.NotNil(t, err)
 		assert.Contains(t, err.Error(), "Octelium: Unauthorized")
+	}
+
+	{
+		_, err := conn.ExecContext(ctx, fmt.Sprintf("DELETE FROM %s WHERE id = 1;", table))
+		assert.NotNil(t, err)
+		assert.Contains(t, err.Error(), "Octelium: Authenticator authentication is required")
 	}
 
 	{
@@ -786,4 +805,41 @@ func TestTLSCertificate(t *testing.T) {
 	assert.Nil(t, err, "%+v", err)
 	assert.Equal(t, expected.Certificate, cur.Certificate)
 	assert.NotSame(t, crt, cur)
+}
+
+func TestSendDeniedMessage(t *testing.T) {
+	for _, tc := range []struct {
+		typ     corev1.AccessLog_Entry_Common_Reason_Type
+		message string
+	}{
+		{corev1.AccessLog_Entry_Common_Reason_STEP_UP_REQUIRED, "Octelium: Authenticator authentication is required"},
+		{corev1.AccessLog_Entry_Common_Reason_POLICY_MATCH, ""},
+	} {
+		t.Run(tc.typ.String(), func(t *testing.T) {
+			lis, err := net.Listen("tcp", "127.0.0.1:0")
+			assert.Nil(t, err)
+			defer lis.Close()
+
+			go func() {
+				c, err := lis.Accept()
+				if err != nil {
+					return
+				}
+				sendDeniedMessage(c, &corev1.AccessLog_Entry_Common_Reason{Type: tc.typ})
+				c.Close()
+			}()
+
+			db, err := sql.Open("mysql", fmt.Sprintf("root:@tcp(%s)/mysql", lis.Addr().String()))
+			assert.Nil(t, err)
+			defer db.Close()
+
+			err = db.PingContext(t.Context())
+			assert.NotNil(t, err)
+			if tc.message == "" {
+				assert.NotContains(t, err.Error(), "Octelium")
+				return
+			}
+			assert.Contains(t, err.Error(), tc.message)
+		})
+	}
 }

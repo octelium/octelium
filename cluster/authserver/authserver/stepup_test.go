@@ -18,6 +18,7 @@ package authserver
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -25,6 +26,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/descope/virtualwebauthn"
+	"github.com/go-webauthn/webauthn/protocol"
 	"github.com/octelium/octelium/apis/main/authv1"
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
@@ -34,18 +37,17 @@ import (
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/octelium/octelium/pkg/grpcerr"
-	"github.com/octelium/octelium/pkg/utils/utilrand"
+	"github.com/pquerna/otp/totp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
 func setTstAuthenticatorAction(t *testing.T, srv *server, uid string,
-	action corev1.Session_Status_AuthenticatorAction, requirement *corev1.Session_Status_AuthenticatorRequirement) *corev1.Session {
+	action corev1.Session_Status_AuthenticatorAction) *corev1.Session {
 	ctx := context.Background()
 	sess, err := srv.octeliumC.CoreC().GetSession(ctx, &rmetav1.GetOptions{Uid: uid})
 	require.Nil(t, err)
 	sess.Status.AuthenticatorAction = action
-	sess.Status.AuthenticatorRequirement = requirement
 	sess, err = srv.octeliumC.CoreC().UpdateSession(ctx, sess)
 	require.Nil(t, err)
 	return sess
@@ -80,7 +82,7 @@ func TestHandleAuthenticatorAuthenticate(t *testing.T) {
 		{"empty step-up", corev1.Session_Status_AUTHENTICATOR_ACTION_UNSET, 0, "?octelium_step_up=", defaultURL},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			sess := setTstAuthenticatorAction(t, srv, usrT.Session.Metadata.Uid, tc.action, nil)
+			sess := setTstAuthenticatorAction(t, srv, usrT.Session.Metadata.Uid, tc.action)
 			sess.Status.Authentication.SetAt = pbutils.Timestamp(time.Now().Add(-tc.age))
 			_, err := srv.octeliumC.CoreC().UpdateSession(ctx, sess)
 			require.Nil(t, err)
@@ -104,141 +106,252 @@ func TestHandleAuthenticatorAuthenticate(t *testing.T) {
 	}
 }
 
-func TestAuthenticatorRequirementIdentityProvider(t *testing.T) {
-	ctx := context.Background()
-	srv, _, adminSrv := newWebAuthnTestEnv(t)
-	cc, err := srv.octeliumC.CoreV1Utils().GetClusterConfig(ctx)
+func beginTstStepUp(c *tstDeviceSession, authn *corev1.Authenticator,
+	requireUserVerification bool) (*authv1.AuthenticateAuthenticatorBeginResponse, error) {
+	return c.srv.doAuthenticateAuthenticatorBegin(c.ctx(), &authv1.AuthenticateAuthenticatorBeginRequest{
+		AuthenticatorRef:        umetav1.GetObjectReference(authn),
+		IsStepUp:                true,
+		RequireUserVerification: requireUserVerification,
+	})
+}
+
+func finishTstStepUp(c *tstDeviceSession, authn *corev1.Authenticator,
+	resp *authv1.ChallengeResponse) (*authv1.SessionToken, error) {
+	return c.srv.doAuthenticateWithAuthenticator(c.ctx(), &authv1.AuthenticateWithAuthenticatorRequest{
+		AuthenticatorRef:  umetav1.GetObjectReference(authn),
+		ChallengeResponse: resp,
+	})
+}
+
+func newTstTOTPResponse(t *testing.T, secret string) *authv1.ChallengeResponse {
+	t.Helper()
+
+	code, err := totp.GenerateCode(secret, time.Now().Add(30*time.Second))
 	require.Nil(t, err)
+
+	return &authv1.ChallengeResponse{
+		Type: &authv1.ChallengeResponse_Totp{
+			Totp: &authv1.ChallengeResponse_TOTP{Response: code},
+		},
+	}
+}
+
+func checkTstStepUp(t *testing.T, before, after *corev1.Session, authn *corev1.Authenticator) {
+	t.Helper()
+
+	require.NotEmpty(t, after.Status.LastAuthentications)
+	last := after.Status.LastAuthentications[0]
+	info := last.Info.GetAuthenticator()
+
+	assert.Equal(t, corev1.Session_Status_Authentication_Info_AUTHENTICATOR, last.Info.Type)
+	assert.Equal(t, corev1.Session_Status_Authentication_Info_Authenticator_STEP_UP, info.Mode)
+	assert.Equal(t, authn.Metadata.Uid, info.AuthenticatorRef.Uid)
+	assert.Equal(t, authn.Status.Type, info.Type)
+	assert.True(t, last.SetAt.AsTime().After(time.Now().Add(-time.Minute)))
+	assert.Empty(t, last.TokenID)
+	assert.Equal(t, before.Status.TotalAuthentications+1, after.Status.TotalAuthentications)
+
+	expected := pbutils.Clone(before.Status).(*corev1.Session_Status)
+	expected.LastAuthentications = after.Status.LastAuthentications
+	expected.TotalAuthentications = after.Status.TotalAuthentications
+	assert.True(t, pbutils.IsEqual(expected, after.Status))
+}
+
+func TestStepUpFIDO(t *testing.T) {
+	srv, _, adminSrv := newWebAuthnTestEnv(t)
 	usrT, err := tstuser.NewUserWeb(srv.octeliumC, adminSrv, nil, nil)
 	require.Nil(t, err)
 
-	idp := &corev1.IdentityProvider{
-		Metadata: &metav1.Metadata{Name: "oidc", Uid: utilrand.GetRandomStringCanonical(32)},
-	}
-	newInfo := func() *corev1.Session_Status_Authentication_Info {
-		return &corev1.Session_Status_Authentication_Info{
-			Type: corev1.Session_Status_Authentication_Info_IDENTITY_PROVIDER,
-			Details: &corev1.Session_Status_Authentication_Info_IdentityProvider_{
-				IdentityProvider: &corev1.Session_Status_Authentication_Info_IdentityProvider{
-					IdentityProviderRef: umetav1.GetObjectReference(idp),
-				},
-			},
-		}
-	}
-
-	requirement := &corev1.Session_Status_AuthenticatorRequirement{
-		CreatedAt: pbutils.Now(),
-	}
-
-	for _, tc := range []struct {
-		name        string
-		action      corev1.Session_Status_AuthenticatorAction
-		requirement *corev1.Session_Status_AuthenticatorRequirement
-		expected    corev1.Session_Status_AuthenticatorAction
-	}{
-		{"with a requirement", corev1.Session_Status_AUTHENTICATION_REQUIRED, requirement,
-			corev1.Session_Status_AUTHENTICATION_REQUIRED},
-		{"without a requirement", corev1.Session_Status_AUTHENTICATION_REQUIRED, nil,
-			corev1.Session_Status_AUTHENTICATOR_ACTION_UNSET},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			sess, err := srv.createWebSession(ctx, usrT.Usr, newInfo(), cc, idp, "browser", "")
-			require.Nil(t, err)
-			sess = setTstAuthenticatorAction(t, srv, sess.Metadata.Uid, tc.action, tc.requirement)
-			token, err := srv.generateRefreshToken(sess)
-			require.Nil(t, err)
-
-			req := httptest.NewRequest(http.MethodPost, "/callback", nil)
-			req.AddCookie(&http.Cookie{Name: "octelium_rt", Value: token})
-			updated, err := srv.createOrUpdateSessWeb(req, usrT.Usr, newInfo(), cc, idp)
-			require.Nil(t, err)
-			assert.Equal(t, sess.Metadata.Uid, updated.Metadata.Uid)
-			assert.Equal(t, tc.expected, updated.Status.AuthenticatorAction)
-			assert.True(t, pbutils.IsEqual(tc.requirement, updated.Status.AuthenticatorRequirement))
-		})
-	}
-}
-
-func TestAuthenticatorRequirementFIDO(t *testing.T) {
-	ctx := context.Background()
-	srv, tst, adminSrv := newWebAuthnTestEnv(t)
-	usrT, err := tstuser.NewUserWeb(tst.C.OcteliumC, adminSrv, nil, nil)
-	require.Nil(t, err)
 	authn := createFIDOAuthenticator(t, srv, usrT)
 	d := newPasskeyFIDO(srv.domain, usrT.Usr)
 	require.Nil(t, registerFIDO(t, srv, usrT, authn, d))
+	setTstLastAuthenticator(t, srv, usrT.Session.Metadata.Uid, corev1.Authenticator_Status_FIDO, 0)
+	other := createFIDOAuthenticator(t, srv, usrT)
+	otherD := newVirtualFIDO(srv.domain, usrT.Usr, virtualwebauthn.AuthenticatorOptions{UserNotVerified: true})
+	require.Nil(t, registerFIDO(t, srv, usrT, other, otherD))
 
-	getSession := func() *corev1.Session {
-		sess, err := srv.octeliumC.CoreC().GetSession(ctx, &rmetav1.GetOptions{Uid: usrT.Session.Metadata.Uid})
-		require.Nil(t, err)
-		return sess
-	}
-
-	t.Run("stale attempt", func(t *testing.T) {
-		req, err := beginFIDOAuthentication(t, srv, usrT, authn)
-		require.Nil(t, err)
-
-		setTstAuthenticatorAction(t, srv, usrT.Session.Metadata.Uid, corev1.Session_Status_AUTHENTICATION_REQUIRED,
-			&corev1.Session_Status_AuthenticatorRequirement{CreatedAt: pbutils.Now()})
-		resyncWebSession(t, srv, usrT)
-
-		_, err = finishFIDOAuthentication(t, srv, usrT, authn, d.assertion(t, req))
-		assert.NotNil(t, err)
-		assert.Equal(t, corev1.Session_Status_AUTHENTICATION_REQUIRED, getSession().Status.AuthenticatorAction)
-		assert.NotNil(t, getSession().Status.AuthenticatorRequirement)
-
-		_, err = authenticateFIDO(t, srv, usrT, authn, d)
-		assert.Nil(t, err, "%+v", err)
-		assert.Equal(t, corev1.Session_Status_AUTHENTICATOR_ACTION_UNSET, getSession().Status.AuthenticatorAction)
-		assert.Nil(t, getSession().Status.AuthenticatorRequirement)
+	c := newTstDeviceSession(t, srv, usrT, &sessionc.CreateSessionOpts{
+		SessType:  corev1.Session_Status_CLIENTLESS,
+		IsBrowser: true,
 	})
 
-	t.Run("more than the hourly limit", func(t *testing.T) {
-		for i := range maxAuthenticationsPerHour + 2 {
-			setTstAuthenticatorAction(t, srv, usrT.Session.Metadata.Uid, corev1.Session_Status_AUTHENTICATION_REQUIRED,
-				&corev1.Session_Status_AuthenticatorRequirement{CreatedAt: pbutils.Now()})
-			resyncWebSession(t, srv, usrT)
+	stepUp := func(authn *corev1.Authenticator, d *virtualFIDO, requireUserVerification bool) (*authv1.SessionToken, error) {
+		resp, err := beginTstStepUp(c, authn, requireUserVerification)
+		if err != nil {
+			return nil, err
+		}
+		return finishTstStepUp(c, authn, fidoChallengeResponse(d.assertion(t, resp.ChallengeRequest.GetFido().Request)))
+	}
 
-			_, err := authenticateFIDO(t, srv, usrT, authn, d)
-			assert.Nil(t, err, "%d: %+v", i, err)
-			assert.Equal(t, corev1.Session_Status_AUTHENTICATOR_ACTION_UNSET, getSession().Status.AuthenticatorAction)
-			assert.Nil(t, getSession().Status.AuthenticatorRequirement)
+	before := c.session(t)
+	before.Status.Authentication.Info = &corev1.Session_Status_Authentication_Info{
+		Type: corev1.Session_Status_Authentication_Info_IDENTITY_PROVIDER,
+		Aal:  corev1.Session_Status_Authentication_Info_AAL2,
+	}
+	before.Status.RequiredAuthenticatorRef = umetav1.GetObjectReference(authn)
+	before.Status.AuthenticatorAction = corev1.Session_Status_AUTHENTICATION_REQUIRED
+	before, err = srv.octeliumC.CoreC().UpdateSession(t.Context(), before)
+	require.Nil(t, err)
+
+	for _, tc := range []struct {
+		name                    string
+		authn                   *corev1.Authenticator
+		d                       *virtualFIDO
+		requireUserVerification bool
+		isUserVerified          bool
+	}{
+		{"required", authn, d, false, true},
+		{"required with user verification", authn, d, true, true},
+		{"other", other, otherD, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tkn, err := stepUp(tc.authn, tc.d, tc.requireUserVerification)
+			require.Nil(t, err, "%+v", err)
+			assert.True(t, pbutils.IsEqual(&authv1.SessionToken{}, tkn))
+
+			after := c.session(t)
+			checkTstStepUp(t, before, after, tc.authn)
+			fido := after.Status.LastAuthentications[0].Info.GetAuthenticator().Info.GetFido()
+			assert.True(t, fido.UserPresent)
+			assert.Equal(t, tc.isUserVerified, fido.UserVerified)
+			before = after
+		})
+	}
+
+	t.Run("no user verification", func(t *testing.T) {
+		_, err := stepUp(other, otherD, true)
+		assert.True(t, grpcerr.IsPermissionDenied(err), "%+v", err)
+		assert.True(t, pbutils.IsEqual(before.Status, c.session(t).Status))
+	})
+
+	t.Run("user verification request", func(t *testing.T) {
+		for _, tc := range []struct {
+			requireUserVerification bool
+			expected                protocol.UserVerificationRequirement
+		}{
+			{false, protocol.VerificationPreferred},
+			{true, protocol.VerificationRequired},
+		} {
+			resp, err := beginTstStepUp(c, authn, tc.requireUserVerification)
+			require.Nil(t, err)
+			opts := &protocol.PublicKeyCredentialRequestOptions{}
+			require.Nil(t, json.Unmarshal([]byte(resp.ChallengeRequest.GetFido().Request), opts))
+			assert.Equal(t, tc.expected, opts.UserVerification)
 		}
 	})
 
-	t.Run("without a pending action", func(t *testing.T) {
-		resyncWebSession(t, srv, usrT)
-		_, err := authenticateFIDO(t, srv, usrT, authn, d)
-		assert.Nil(t, err, "%+v", err)
-		assert.Equal(t, corev1.Authenticator_Status_FIDO,
-			getSession().Status.Authentication.Info.GetAuthenticator().Type)
+	t.Run("not a step-up", func(t *testing.T) {
+		_, err := srv.doAuthenticateAuthenticatorBegin(c.ctx(), &authv1.AuthenticateAuthenticatorBeginRequest{
+			AuthenticatorRef: umetav1.GetObjectReference(other),
+		})
+		assert.True(t, grpcerr.IsPermissionDenied(err), "%+v", err)
 	})
 }
 
-func TestAuthenticatorRequirementTPM(t *testing.T) {
-	ctx := context.Background()
+func TestStepUpTOTP(t *testing.T) {
 	srv, _, adminSrv := newWebAuthnTestEnv(t)
 	usrT := newTstHumanClient(t, srv, adminSrv)
 	c := newTstDeviceSession(t, srv, usrT, nil)
-	c.registerDevice(t, newTstDeviceInfo())
-	tk := newTstVirtualTPM(t)
+
 	authnT, err := srv.doCreateAuthenticator(c.ctx(), &authv1.CreateAuthenticatorRequest{
-		Type: authv1.Authenticator_Status_TPM,
+		Type: authv1.Authenticator_Status_TOTP,
 	})
 	require.Nil(t, err)
-	authn, err := srv.octeliumC.CoreC().GetAuthenticator(ctx, &rmetav1.GetOptions{Uid: authnT.Metadata.Uid})
+	authn, err := srv.octeliumC.CoreC().GetAuthenticator(t.Context(), &rmetav1.GetOptions{Uid: authnT.Metadata.Uid})
 	require.Nil(t, err)
-	tk.register(t, c, authn)
+	secret := registerTstTOTP(t, c, authn)
 
-	for i := range maxAuthenticationsPerHour + 1 {
-		setTstAuthenticatorAction(t, srv, c.uid, corev1.Session_Status_AUTHENTICATION_REQUIRED,
-			&corev1.Session_Status_AuthenticatorRequirement{CreatedAt: pbutils.Now()})
-		assert.Nil(t, tk.authenticate(t, c, authn), "%d", i)
-		assert.Equal(t, corev1.Session_Status_AUTHENTICATOR_ACTION_UNSET, c.session(t).Status.AuthenticatorAction)
-		assert.Nil(t, c.session(t).Status.AuthenticatorRequirement)
+	c.registerDevice(t, newTstDeviceInfo())
+	device := createTstDeviceAuthenticator(t, srv, usrT, corev1.Authenticator_Status_TPM, c.session(t).Status.DeviceRef, nil)
+	before := c.session(t)
+	before.Status.RequiredAuthenticatorRef = umetav1.GetObjectReference(device)
+	before, err = srv.octeliumC.CoreC().UpdateSession(t.Context(), before)
+	require.Nil(t, err)
+
+	_, err = beginTstStepUp(c, authn, true)
+	assert.True(t, grpcerr.IsInvalidArg(err), "%+v", err)
+	_, err = beginTstStepUp(c, device, false)
+	assert.True(t, grpcerr.IsPermissionDenied(err), "%+v", err)
+
+	resp, err := srv.doGetAvailableAuthenticator(c.ctx(), &authv1.GetAvailableAuthenticatorRequest{})
+	require.Nil(t, err)
+	assert.Equal(t, device.Metadata.Uid, resp.MainAuthenticator.Metadata.Uid)
+
+	resp, err = srv.doGetAvailableAuthenticator(c.ctx(), &authv1.GetAvailableAuthenticatorRequest{IsStepUp: true})
+	require.Nil(t, err)
+	assert.Nil(t, resp.MainAuthenticator)
+	require.Len(t, resp.AvailableAuthenticators, 1)
+	assert.Equal(t, authn.Metadata.Uid, resp.AvailableAuthenticators[0].Metadata.Uid)
+
+	_, err = beginTstStepUp(c, authn, false)
+	require.Nil(t, err, "%+v", err)
+	_, err = finishTstStepUp(c, authn, newTstTOTPResponse(t, "JBSWY3DPEHPK3PXP"))
+	assert.NotNil(t, err)
+	assert.True(t, pbutils.IsEqual(before.Status, c.session(t).Status))
+
+	_, err = beginTstStepUp(c, authn, false)
+	require.Nil(t, err, "%+v", err)
+	tkn, err := finishTstStepUp(c, authn, newTstTOTPResponse(t, secret))
+	require.Nil(t, err, "%+v", err)
+	assert.True(t, pbutils.IsEqual(&authv1.SessionToken{}, tkn))
+	checkTstStepUp(t, before, c.session(t), authn)
+
+	assert.Nil(t, srv.checkAuthenticatorRegistration(t.Context(), c.session(t), corev1.Authenticator_Status_TOTP))
+}
+
+func TestCanStepUpWithAuthenticator(t *testing.T) {
+	const fido = corev1.Authenticator_Status_FIDO
+	const totp = corev1.Authenticator_Status_TOTP
+	const tpm = corev1.Authenticator_Status_TPM
+
+	browser := &corev1.Session_Status{Type: corev1.Session_Status_CLIENTLESS, IsBrowser: true}
+	client := &corev1.Session_Status{Type: corev1.Session_Status_CLIENT}
+
+	for _, tc := range []struct {
+		name     string
+		userType corev1.User_Spec_Type
+		status   *corev1.Session_Status
+		types    []corev1.Authenticator_Status_Type
+	}{
+		{"browser", corev1.User_Spec_HUMAN, browser, []corev1.Authenticator_Status_Type{fido, totp}},
+		{"client", corev1.User_Spec_HUMAN, client, []corev1.Authenticator_Status_Type{totp}},
+		{"clientless", corev1.User_Spec_HUMAN, &corev1.Session_Status{Type: corev1.Session_Status_CLIENTLESS}, nil},
+		{"internal client", corev1.User_Spec_HUMAN, &corev1.Session_Status{
+			Type: corev1.Session_Status_CLIENT,
+			InitialAuthentication: &corev1.Session_Status_Authentication{
+				Info: &corev1.Session_Status_Authentication_Info{
+					Type: corev1.Session_Status_Authentication_Info_INTERNAL,
+				},
+			},
+		}, nil},
+		{"WORKLOAD browser", corev1.User_Spec_WORKLOAD, browser, nil},
+		{"WORKLOAD client", corev1.User_Spec_WORKLOAD, client, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			canStepUp := func(authn *corev1.Authenticator) bool {
+				return canStepUpWithAuthenticator(&corev1.Session{Status: tc.status},
+					&corev1.User{Spec: &corev1.User_Spec{Type: tc.userType}}, authn)
+			}
+
+			var types []corev1.Authenticator_Status_Type
+			for _, typ := range []corev1.Authenticator_Status_Type{fido, totp, tpm} {
+				authn := &corev1.Authenticator{
+					Spec:   &corev1.Authenticator_Spec{State: corev1.Authenticator_Spec_ACTIVE},
+					Status: &corev1.Authenticator_Status{Type: typ, IsRegistered: true},
+				}
+				if canStepUp(authn) {
+					types = append(types, typ)
+				}
+
+				authn.Status.IsRegistered = false
+				assert.False(t, canStepUp(authn))
+				authn.Status.IsRegistered = true
+				authn.Spec.State = corev1.Authenticator_Spec_REJECTED
+				assert.False(t, canStepUp(authn))
+			}
+			assert.Equal(t, tc.types, types)
+		})
 	}
-
-	assert.NotNil(t, tk.authenticate(t, c, authn))
 }
 
 func setTstLastAuthenticator(t *testing.T, srv *server, uid string,
@@ -413,7 +526,7 @@ func TestHandleAuthenticatorRegister(t *testing.T) {
 	usrT, err := tstuser.NewUserWeb(srv.octeliumC, adminSrv, nil, nil)
 	require.Nil(t, err)
 
-	const query = "?redirect=https%3A%2F%2Fapp.example.com"
+	query := "?redirect=https%3A%2F%2Fapp.example.com"
 	authenticateURL := fmt.Sprintf("%s/authenticators/authenticate", srv.rootURL)
 	stepUpURL := fmt.Sprintf("%s?octelium_step_up=FIDO%%2CTOTP&redirect=%s",
 		authenticateURL, url.QueryEscape(srv.rootURL+"/authenticators/register"))
@@ -443,7 +556,7 @@ func TestHandleAuthenticatorRegister(t *testing.T) {
 	}
 
 	for _, action := range []corev1.Session_Status_AuthenticatorAction{unset, recommended, required} {
-		setTstAuthenticatorAction(t, srv, usrT.Session.Metadata.Uid, action, nil)
+		setTstAuthenticatorAction(t, srv, usrT.Session.Metadata.Uid, action)
 		do(t, srv.handleAuthenticatorRegister, "")
 	}
 	do(t, srv.handleAuthenticatorAuthenticate, srv.rootURL+"/authenticators/register"+query)
@@ -459,16 +572,21 @@ func TestHandleAuthenticatorRegister(t *testing.T) {
 		{required, authenticateURL + query},
 		{corev1.Session_Status_AUTHENTICATION_REQUIRED, authenticateURL + query},
 	} {
-		setTstAuthenticatorAction(t, srv, usrT.Session.Metadata.Uid, tc.action, nil)
+		setTstAuthenticatorAction(t, srv, usrT.Session.Metadata.Uid, tc.action)
 		do(t, srv.handleAuthenticatorRegister, tc.location)
 	}
 
-	setTstAuthenticatorAction(t, srv, usrT.Session.Metadata.Uid, required, nil)
+	query = "?octelium_step_up=FIDO&redirect=https%3A%2F%2Fapp.example.com"
+	setTstAuthenticatorAction(t, srv, usrT.Session.Metadata.Uid, unset)
+	do(t, srv.handleAuthenticatorRegister, fmt.Sprintf("%s?octelium_step_up=FIDO%%2CTOTP&redirect=%s",
+		authenticateURL, url.QueryEscape(srv.rootURL+"/authenticators/register"+query)))
+
+	setTstAuthenticatorAction(t, srv, usrT.Session.Metadata.Uid, required)
 	do(t, srv.handleAuthenticatorAuthenticate, "")
 
 	setTstLastAuthenticator(t, srv, usrT.Session.Metadata.Uid, corev1.Authenticator_Status_TOTP, 0)
 	for _, action := range []corev1.Session_Status_AuthenticatorAction{unset, recommended, required} {
-		setTstAuthenticatorAction(t, srv, usrT.Session.Metadata.Uid, action, nil)
+		setTstAuthenticatorAction(t, srv, usrT.Session.Metadata.Uid, action)
 		do(t, srv.handleAuthenticatorRegister, "")
 	}
 

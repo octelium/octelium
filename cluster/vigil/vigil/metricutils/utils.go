@@ -254,8 +254,6 @@ func getReason(reason *corev1.AccessLog_Entry_Common_Reason, isDenied bool) stri
 
 		switch {
 		case !isDenied:
-		case policyMatch.GetStepUp() != nil:
-			return metrics.DecisionReasonPolicyMatchStepUp
 		case ref.GetApiVersion() == riskAPIVersion && ref.GetKind() == riskKindResponseAction:
 			return metrics.DecisionReasonPolicyMatchRiskResponse
 		}

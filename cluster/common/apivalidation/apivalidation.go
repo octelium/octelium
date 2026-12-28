@@ -673,40 +673,67 @@ func ValidateDuration(d *metav1.Duration) error {
 	return nil
 }
 
-const minStepUpMaxAge = 1 * time.Minute
+const (
+	maxPolicyRulePriority = 4
 
-func ValidatePolicyRuleAction(rule *corev1.Policy_Spec_Rule) error {
-	if rule.Action == nil {
-		return nil
+	minStepUpMaxAge = 1 * time.Minute
+	maxStepUpMaxAge = 7 * 24 * time.Hour
+)
+
+func ValidatePolicyRule(rule *corev1.Policy_Spec_Rule) error {
+	if rule == nil {
+		return grpcutils.InvalidArg("Nil rule")
 	}
 
-	switch rule.Action.Type.(type) {
-	case *corev1.Policy_Spec_Rule_Action_StepUp_:
-		return validatePolicyRuleStepUp(rule)
+	if rule.Priority > maxPolicyRulePriority {
+		return grpcutils.InvalidArg("Rule's priority cannot be higher than %d", maxPolicyRulePriority)
+	}
+
+	if rule.Priority < -maxPolicyRulePriority {
+		return grpcutils.InvalidArg("Rule's priority cannot be lower than -%d", maxPolicyRulePriority)
+	}
+
+	switch rule.Effect {
+	case corev1.Policy_Spec_Rule_ALLOW, corev1.Policy_Spec_Rule_DENY:
+		if rule.Requirement != nil {
+			return grpcutils.InvalidArg("The requirement can only be set for the REQUIRE effect")
+		}
+		return nil
+	case corev1.Policy_Spec_Rule_REQUIRE:
+		return validatePolicyRuleRequirement(rule.Requirement)
 	default:
-		return grpcutils.InvalidArg("Rule's action type must be set")
+		return grpcutils.InvalidArg("Rule's effect must be set")
 	}
 }
 
-func validatePolicyRuleStepUp(rule *corev1.Policy_Spec_Rule) error {
-	if rule.Effect != corev1.Policy_Spec_Rule_DENY {
-		return grpcutils.InvalidArg("The stepUp action can only be used with the DENY effect")
+func validatePolicyRuleRequirement(requirement *corev1.Policy_Spec_Rule_Requirement) error {
+	if requirement == nil {
+		return grpcutils.InvalidArg("The requirement must be set for the REQUIRE effect")
 	}
 
-	stepUp := rule.Action.GetStepUp()
+	switch requirement.Type.(type) {
+	case *corev1.Policy_Spec_Rule_Requirement_StepUp_:
+		return ValidateStepUp(requirement.GetStepUp())
+	default:
+		return grpcutils.InvalidArg("The requirement's type must be set")
+	}
+}
+
+func ValidateStepUp(stepUp *corev1.Policy_Spec_Rule_Requirement_StepUp) error {
 	if stepUp == nil {
 		return grpcutils.InvalidArg("Nil stepUp")
 	}
 
-	if len(stepUp.AuthenticatorTypes) == 0 {
-		return grpcutils.InvalidArg("The stepUp must have at least one Authenticator type")
-	}
-
 	for i, typ := range stepUp.AuthenticatorTypes {
 		switch typ {
-		case corev1.Authenticator_Status_FIDO,
-			corev1.Authenticator_Status_TOTP,
-			corev1.Authenticator_Status_TPM:
+		case corev1.Authenticator_Status_FIDO:
+		case corev1.Authenticator_Status_TOTP:
+			if stepUp.RequireUserVerification {
+				return grpcutils.InvalidArg("The stepUp requireUserVerification cannot be used with TOTP")
+			}
+		case corev1.Authenticator_Status_TPM:
+			return grpcutils.InvalidArg(
+				"TPM cannot be used for a stepUp since it does not prove the presence of the User. Use a condition on the Device instead")
 		default:
 			return grpcutils.InvalidArg("Invalid stepUp Authenticator type")
 		}
@@ -721,21 +748,13 @@ func validatePolicyRuleStepUp(rule *corev1.Policy_Spec_Rule) error {
 			return err
 		}
 
-		if umetav1.ToDuration(stepUp.MaxAge).ToGo() < minStepUpMaxAge {
-			return grpcutils.InvalidArg("The stepUp maxAge cannot be shorter than 1 minute")
+		if maxAge := umetav1.ToDuration(stepUp.MaxAge).ToGo(); maxAge < minStepUpMaxAge || maxAge > maxStepUpMaxAge {
+			return grpcutils.InvalidArg("The stepUp maxAge must be between 1 minute and 7 days")
 		}
 	}
 
-	for i, typ := range stepUp.UserTypes {
-		switch typ {
-		case corev1.User_Spec_HUMAN, corev1.User_Spec_WORKLOAD:
-		default:
-			return grpcutils.InvalidArg("Invalid stepUp User type")
-		}
-
-		if slices.Contains(stepUp.UserTypes[:i], typ) {
-			return grpcutils.InvalidArg("Duplicate stepUp User type: %s", typ)
-		}
+	if stepUp.NotBefore != nil && !stepUp.NotBefore.IsValid() {
+		return grpcutils.InvalidArg("Invalid stepUp notBefore")
 	}
 
 	return nil

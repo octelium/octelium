@@ -35,7 +35,6 @@ import (
 )
 
 const (
-	priorityMaxVal       = 4
 	maxPolicyRules       = 100
 	maxPolicyBytes       = 100000
 	maxPolicyRefs        = 100
@@ -234,8 +233,8 @@ func (s *Server) validatePolicySpec(ctx context.Context, p *corev1.Policy_Spec) 
 	}
 
 	for _, rule := range p.Rules {
-		if rule == nil {
-			return grpcutils.InvalidArg("Nil rule")
+		if err := apivalidation.ValidatePolicyRule(rule); err != nil {
+			return err
 		}
 
 		if rule.Name != "" {
@@ -244,25 +243,7 @@ func (s *Server) validatePolicySpec(ctx context.Context, p *corev1.Policy_Spec) 
 			}
 		}
 
-		switch rule.Effect {
-		case corev1.Policy_Spec_Rule_ALLOW, corev1.Policy_Spec_Rule_DENY:
-		default:
-			return grpcutils.InvalidArg("Rule's effect must be set")
-		}
-
-		if rule.Priority > priorityMaxVal {
-			return grpcutils.InvalidArg("Rule's priority cannot be higher than %d", priorityMaxVal)
-		}
-
-		if rule.Priority < -1*priorityMaxVal {
-			return grpcutils.InvalidArg("Rule's priority cannot be lower than -%d", priorityMaxVal)
-		}
-
 		if err := s.validateCondition(ctx, rule.Condition); err != nil {
-			return err
-		}
-
-		if err := apivalidation.ValidatePolicyRuleAction(rule); err != nil {
 			return err
 		}
 	}

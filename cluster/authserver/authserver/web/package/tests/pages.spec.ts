@@ -1,3 +1,4 @@
+import * as Auth from "@octelium/apis/main/authv1";
 import { expect, test, type Page } from "playwright/test";
 
 const load = async (
@@ -236,19 +237,79 @@ test("deletes only the other Authenticators of the User", async ({ page }) => {
     .toContainText("Google Authenticator");
 });
 
-test("lists only the Authenticators accepted by the step-up", async ({ page }) => {
-  await load(page, "/authenticators/authenticate?octelium_step_up=FIDO,TPM&redirect=https%3A%2F%2Fapp.example.com");
+const appURL = "https://app.example.com/items?a=b";
+
+const stepUpURL = (path: string, query: Record<string, string>) =>
+  `/authenticators/${path}?${new URLSearchParams({ ...query, redirect: appURL })}`;
+
+const beginRequest = async (page: Page) => {
+  const request = await page.waitForRequest(/\/AuthenticateAuthenticatorBegin$/);
+  return Auth.AuthenticateAuthenticatorBeginRequest.fromBinary(
+    Buffer.from(request.postData()!, "base64").subarray(5),
+  );
+};
+
+test("lists the Authenticators accepted by the step-up", async ({ page }) => {
+  await load(page, stepUpURL("authenticate", { octelium_step_up: "FIDO,TOTP" }));
   await expect(heading(page, "Verify your identity")).toBeVisible();
   await expect(page.getByText("My FIDO Key", { exact: true })).toBeVisible();
-  await expect(page.getByText("Google Authenticator", { exact: true })).toHaveCount(0);
+  await expect(page.getByText("Google Authenticator", { exact: true })).toBeVisible();
   await expect(page.getByRole("link", { name: "Register an Authenticator" })).toHaveCount(0);
   await expect(page).toHaveURL(/\/authenticators\/authenticate$/);
 });
 
-test("offers registering an Authenticator accepted by the step-up", async ({ page }) => {
-  await load(page, "/authenticators/authenticate?octelium_step_up=FIDO", { items: ["totp-1"] });
+test("starts the only Authenticator accepted by the step-up", async ({ page }) => {
+  await failRequests(page);
+  const request = beginRequest(page);
+  await load(page, stepUpURL("authenticate", {
+    octelium_step_up: "FIDO,TPM",
+    octelium_step_up_user_verification: "true",
+  }));
+  expect(await request).toMatchObject({ isStepUp: true, requireUserVerification: true });
+  await expect(page.locator("header")).toContainText("My FIDO Key");
+  await expect(page.getByText("Google Authenticator", { exact: true })).toHaveCount(0);
+});
+
+test("steps up with another Authenticator than the main one", async ({ page }) => {
+  await failRequests(page);
+  const request = beginRequest(page);
+  await load(page, stepUpURL("authenticate", { octelium_step_up: "TOTP" }), { main: "fido-1" });
+  await expect(page.locator("header")).toContainText("Google Authenticator");
+  await page.keyboard.type("123456");
+  expect(await request).toMatchObject({ isStepUp: true, requireUserVerification: false });
+});
+
+test("does not step up without a step-up query", async ({ page }) => {
+  await failRequests(page);
+  const request = beginRequest(page);
+  await load(page, "/authenticators/authenticate", { main: "fido-1" });
+  expect(await request).toMatchObject({ isStepUp: false, requireUserVerification: false });
+});
+
+test("returns to the step-up after registering an accepted Authenticator", async ({ page }) => {
+  await load(page, stepUpURL("authenticate", { octelium_step_up: "TOTP" }), { items: ["fido-1"] });
   await expect(heading(page, "No accepted Authenticators yet")).toBeVisible();
-  await expect(page.getByRole("link", { name: "Register an Authenticator" })).toBeVisible();
+  await page.getByRole("link", { name: "Register an Authenticator" }).click();
+  await expect(page).toHaveURL(new RegExp("/authenticators/register\\?octelium_step_up=TOTP&redirect="));
+  await button(page, /^TOTP/).click();
+  await expect(heading(page, "Scan the QR code")).toBeVisible();
+
+  await page.route("**/octelium.api.main.auth.v1.MainService/**", (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "application/grpc-web+proto",
+      body: Buffer.concat([
+        Buffer.from([0, 0, 0, 0, 0, 0x80, 0, 0, 0, 15]),
+        Buffer.from("grpc-status: 0\r\n").subarray(0, 15),
+      ]),
+    }),
+  );
+  const request = page.waitForRequest(/\/authenticators\/authenticate\?/);
+  await page.getByRole("spinbutton").first().click();
+  await page.keyboard.type("123456");
+  const query = new URL((await request).url()).searchParams;
+  expect(query.get("octelium_step_up")).toBe("TOTP");
+  expect(query.get("redirect")).toBe(appURL);
 });
 
 test("asks for a code from the main TOTP Authenticator", async ({ page }) => {

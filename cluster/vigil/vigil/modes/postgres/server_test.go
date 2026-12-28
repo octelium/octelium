@@ -1158,6 +1158,19 @@ func TestAuthorizationDeny(t *testing.T) {
 			Effect: corev1.Policy_Spec_Rule_DENY,
 		},
 		{
+			Condition: &corev1.Condition{
+				Type: &corev1.Condition_Match{
+					Match: `ctx.request.postgres.query.query.startsWith("DELETE")`,
+				},
+			},
+			Effect: corev1.Policy_Spec_Rule_REQUIRE,
+			Requirement: &corev1.Policy_Spec_Rule_Requirement{
+				Type: &corev1.Policy_Spec_Rule_Requirement_StepUp_{
+					StepUp: &corev1.Policy_Spec_Rule_Requirement_StepUp{},
+				},
+			},
+		},
+		{
 			Effect: corev1.Policy_Spec_Rule_ALLOW,
 			Condition: &corev1.Condition{
 				Type: &corev1.Condition_MatchAny{
@@ -1172,13 +1185,22 @@ func TestAuthorizationDeny(t *testing.T) {
 	fe, c, _ := newTestFrontend(t, ts.port)
 	defer c.Close()
 
-	{
-		fe.Send(&pgproto3.Query{String: "UPDATE octelium_nonexistent SET status = 'inactive';"})
+	for _, cur := range []struct {
+		query   string
+		message string
+	}{
+		{"DELETE FROM octelium_nonexistent;", "Octelium: Authenticator authentication is required but this Session does not support it"},
+		{"UPDATE octelium_nonexistent SET status = 'inactive';", "Octelium: Unauthorized"},
+	} {
+		fe.Send(&pgproto3.Query{String: cur.query})
 		assert.Nil(t, fe.Flush())
 
 		msgs := receiveUntilReadyForQuery(t, c, fe)
 		assert.Len(t, msgs, 2)
 		assert.Equal(t, "42501", errorResponseCode(msgs...))
+		errResp, ok := msgs[0].(*pgproto3.ErrorResponse)
+		assert.True(t, ok)
+		assert.Equal(t, cur.message, errResp.Message)
 	}
 
 	{
@@ -1236,7 +1258,7 @@ func TestAuthorizationDeny(t *testing.T) {
 		val      float64
 	}{
 		{"QUERY", metrics.DecisionAllowed, 2},
-		{"QUERY", metrics.DecisionDenied, 1},
+		{"QUERY", metrics.DecisionDenied, 2},
 		{"PARSE", metrics.DecisionAllowed, 1},
 		{"PARSE", metrics.DecisionDenied, 1},
 		{"BIND", metrics.DecisionAllowed, 1},
@@ -1253,6 +1275,10 @@ func TestAuthorizationDeny(t *testing.T) {
 		metrics.AttrAccessStage.String(metrics.AccessStageCommand),
 		metrics.AttrDecision.String(metrics.DecisionDenied),
 		metrics.AttrReason.String("POLICY_MATCH")))
+	assert.Equal(t, 1.0, metricsReader.GetValue(metrics.AccessDecisions.Definition,
+		metrics.AttrAccessStage.String(metrics.AccessStageCommand),
+		metrics.AttrDecision.String(metrics.DecisionDenied),
+		metrics.AttrReason.String("STEP_UP_UNSUPPORTED")))
 	assert.Equal(t, 1.0, metricsReader.GetValue(metrics.AccessDecisions.Definition,
 		metrics.AttrAccessStage.String(metrics.AccessStageConnection),
 		metrics.AttrDecision.String(metrics.DecisionAllowed)))
@@ -2168,4 +2194,37 @@ func TestTLSCertificate(t *testing.T) {
 	assert.Nil(t, err, "%+v", err)
 	assert.Equal(t, expected.Certificate, cur.Certificate)
 	assert.NotSame(t, crt, cur)
+}
+
+func TestSendDeniedMessage(t *testing.T) {
+	for _, tc := range []struct {
+		typ     corev1.AccessLog_Entry_Common_Reason_Type
+		message string
+	}{
+		{corev1.AccessLog_Entry_Common_Reason_STEP_UP_REQUIRED, "Octelium: Authenticator authentication is required"},
+		{corev1.AccessLog_Entry_Common_Reason_POLICY_MATCH, ""},
+	} {
+		t.Run(tc.typ.String(), func(t *testing.T) {
+			c, srvC := net.Pipe()
+			defer c.Close()
+
+			go func() {
+				sendDeniedMessage(srvC, pgproto3.NewBackend(srvC, srvC),
+					&corev1.AccessLog_Entry_Common_Reason{Type: tc.typ})
+				srvC.Close()
+			}()
+
+			msg, err := pgproto3.NewFrontend(c, c).Receive()
+			if tc.message == "" {
+				assert.NotNil(t, err)
+				return
+			}
+			assert.Nil(t, err, "%+v", err)
+			errResp, ok := msg.(*pgproto3.ErrorResponse)
+			assert.True(t, ok, "%T", msg)
+			assert.Equal(t, "FATAL", errResp.Severity)
+			assert.Equal(t, "28000", errResp.Code)
+			assert.Equal(t, tc.message, errResp.Message)
+		})
+	}
 }
