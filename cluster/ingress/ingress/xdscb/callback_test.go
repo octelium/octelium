@@ -27,12 +27,10 @@ import (
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	discovery "github.com/envoyproxy/go-control-plane/envoy/service/discovery/v3"
 	"github.com/envoyproxy/go-control-plane/pkg/resource/v3"
+	"github.com/octelium/octelium/cluster/common/metrics"
+	"github.com/octelium/octelium/cluster/common/metrics/metricstest"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	"go.opentelemetry.io/otel"
-	"go.opentelemetry.io/otel/attribute"
-	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
-	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/grpc/codes"
@@ -62,9 +60,7 @@ func (v *tstVersions) get(node, typ string) string {
 func newTstCallback(t *testing.T, version string) (*Callback, *tstVersions) {
 	t.Helper()
 	versions := &tstVersions{current: version}
-	c, err := NewCallback(versions.get)
-	require.Nil(t, err)
-	return c, versions
+	return NewCallback(versions.get), versions
 }
 
 func respond(ctx context.Context, c *Callback, id int64, version, nonce string) {
@@ -134,10 +130,7 @@ func TestCallbackRetryInterrupted(t *testing.T) {
 }
 
 func TestCallbackStreams(t *testing.T) {
-	prevProvider := otel.GetMeterProvider()
-	t.Cleanup(func() { otel.SetMeterProvider(prevProvider) })
-	reader := sdkmetric.NewManualReader()
-	otel.SetMeterProvider(sdkmetric.NewMeterProvider(sdkmetric.WithReader(reader)))
+	r := metricstest.New(t)
 	core, logs := observer.New(zap.DebugLevel)
 	t.Cleanup(zap.ReplaceGlobals(zap.New(core)))
 
@@ -165,27 +158,22 @@ func TestCallbackStreams(t *testing.T) {
 		assert.Len(t, c.streams, 1)
 	})
 
-	var rm metricdata.ResourceMetrics
-	require.Nil(t, reader.Collect(t.Context(), &rm))
-	responses := make(map[bool]int64)
-	for _, sm := range rm.ScopeMetrics {
-		for _, m := range sm.Metrics {
-			for _, dp := range m.Data.(metricdata.Sum[int64]).DataPoints {
-				typ, _ := dp.Attributes.Value(attribute.Key("type"))
-				assert.Equal(t, "Secret", typ.AsString())
-				switch m.Name {
-				case "xds.stream.active":
-					assert.Equal(t, int64(1), dp.Value)
-				case "xds.response.total":
-					val, _ := dp.Attributes.Value(attribute.Key("error"))
-					responses[val.AsBool()] = dp.Value
-				default:
-					t.Errorf("Unexpected metric: %s", m.Name)
-				}
-			}
-		}
+	streams := make(map[string]float64)
+	for _, point := range r.ListPoints(metrics.IngressXDSStreamActive.Definition) {
+		typ, ok := point.Attributes.Value(metrics.AttrIngressXDSType)
+		require.True(t, ok)
+		streams[typ.AsString()] = point.Value
 	}
-	assert.Equal(t, map[bool]int64{false: 7, true: 3}, responses)
+	assert.Equal(t, map[string]float64{"Cluster": 0, "Listener": 0, "RouteConfiguration": 0, "Secret": 1}, streams)
+
+	for outcome, want := range map[string]float64{
+		metrics.OutcomeSuccess:  7,
+		metrics.OutcomeRejected: 3,
+	} {
+		assert.Equal(t, want, r.GetValue(metrics.IngressXDSResponses.Definition,
+			metrics.AttrIngressXDSType.String("Secret"), metrics.AttrOutcome.String(outcome)), "%s", outcome)
+	}
+	assert.Equal(t, float64(10), r.GetValue(metrics.IngressXDSResponses.Definition))
 
 	assert.Equal(t, 10, logs.FilterMessage("Envoy xDS stream opened").Len())
 	assert.Equal(t, 9, logs.FilterMessage("Envoy xDS stream closed").Len())

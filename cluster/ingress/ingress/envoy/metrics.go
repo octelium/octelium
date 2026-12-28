@@ -20,65 +20,44 @@ import (
 	"context"
 	"time"
 
-	"github.com/octelium/octelium/cluster/common/otelutils"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/metric"
+	"github.com/octelium/octelium/cluster/common/metrics"
+	"github.com/pkg/errors"
 )
 
-type metrics struct {
-	snapshotTotal    metric.Int64Counter
-	snapshotDuration metric.Float64Histogram
-	unusableCerts    metric.Int64Gauge
-}
-
-func newMetrics(s *Server) (*metrics, error) {
-	ret := &metrics{}
-	var err error
-
-	meter := otelutils.GetMeter()
-
-	ret.snapshotTotal, err = meter.Int64Counter("snapshot.total",
-		metric.WithDescription("Total number of Envoy snapshots"))
-	if err != nil {
-		return nil, err
-	}
-
-	ret.snapshotDuration, err = meter.Float64Histogram("snapshot.duration",
-		metric.WithUnit("ms"), metric.WithDescription("Envoy snapshot duration in milliseconds"))
-	if err != nil {
-		return nil, err
-	}
-
-	ret.unusableCerts, err = meter.Int64Gauge("cert.unusable",
-		metric.WithDescription("Number of TLS certificates that cannot be used by Envoy"))
-	if err != nil {
-		return nil, err
-	}
-
-	snapshotAge, err := meter.Int64ObservableGauge("snapshot.age",
-		metric.WithUnit("seconds"),
-		metric.WithDescription("Time since the last successful Envoy snapshot in seconds"))
-	if err != nil {
-		return nil, err
-	}
-
-	_, err = meter.RegisterCallback(func(_ context.Context, o metric.Observer) error {
+func (s *Server) observeMetrics() {
+	metrics.IngressSnapshotAge.Observe(func(observe metrics.ObserveFn[float64]) {
 		if lastSnapshotAt := s.lastSnapshotAt.Load(); lastSnapshotAt != nil {
-			o.ObserveInt64(snapshotAge, int64(time.Since(*lastSnapshotAt).Seconds()))
+			observe(time.Since(*lastSnapshotAt).Seconds())
 		}
-		return nil
-	}, snapshotAge)
-	if err != nil {
-		return nil, err
-	}
+	})
 
-	return ret, nil
+	metrics.CertificateValidityRemaining.Observe(func(observe metrics.ObserveFn[float64]) {
+		if state := s.certState.Load(); state != nil {
+			for _, item := range state.expirations {
+				observe(time.Until(item.expiresAt).Seconds(), metrics.AttrCertificateName.String(item.name))
+			}
+		}
+	})
+
+	metrics.CertificateUnusableCount.Observe(func(observe metrics.ObserveFn[int64]) {
+		if state := s.certState.Load(); state != nil {
+			observe(int64(state.unusable))
+		}
+	})
 }
 
-func (m *metrics) atSnapshotEnd(startedAt time.Time, err error) {
-	ctx := context.Background()
-	attrs := metric.WithAttributes(attribute.Bool("error", err != nil))
+func recordSnapshot(ctx context.Context, startedAt time.Time, err error) {
+	metrics.IngressSnapshotDuration.RecordSince(ctx, startedAt)
+	metrics.IngressSnapshotUpdates.Add(ctx, 1, metrics.AttrOutcome.String(getSnapshotOutcome(ctx, err)))
+}
 
-	m.snapshotTotal.Add(ctx, 1, attrs)
-	m.snapshotDuration.Record(ctx, float64(time.Since(startedAt).Microseconds())/1000, attrs)
+func getSnapshotOutcome(ctx context.Context, err error) string {
+	switch {
+	case err == nil:
+		return metrics.OutcomeSuccess
+	case errors.Is(ctx.Err(), context.Canceled):
+		return metrics.OutcomeCancelled
+	default:
+		return metrics.OutcomeFailure
+	}
 }

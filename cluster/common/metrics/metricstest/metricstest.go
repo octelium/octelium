@@ -28,6 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/metric/noop"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 	"go.opentelemetry.io/otel/sdk/metric/metricdata"
 )
@@ -45,9 +46,13 @@ var (
 	}
 
 	allowedAttributes = []attribute.Key{
-		metrics.AttrServiceName, metrics.AttrNamespaceName,
+		metrics.AttrServiceName, metrics.AttrNamespaceName, metrics.AttrCertificateName,
 	}
 )
+
+func init() {
+	otel.SetMeterProvider(noop.NewMeterProvider())
+}
 
 type Reader struct {
 	t      testing.TB

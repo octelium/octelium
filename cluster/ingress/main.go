@@ -27,5 +27,7 @@ func init() {
 }
 
 func main() {
-	components.RunComponent(ingress.Run, nil)
+	components.RunComponent(ingress.Run, &components.RunComponentOpts{
+		CancelOnSIGTERM: true,
+	})
 }

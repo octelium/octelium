@@ -63,6 +63,9 @@ const (
 	AttrDNSQuestionType = attribute.Key("octelium.dns.question.type")
 	AttrDNSResponseCode = attribute.Key("octelium.dns.response_code")
 
+	AttrIngressXDSType  = attribute.Key("octelium.ingress.xds.type")
+	AttrCertificateName = attribute.Key("octelium.certificate.name")
+
 	AttrCPUMode                = semconv.CPUModeKey
 	AttrGoMemoryType           = semconv.GoMemoryTypeKey
 	AttrErrorType              = semconv.ErrorTypeKey

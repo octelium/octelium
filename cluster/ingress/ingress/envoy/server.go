@@ -94,9 +94,9 @@ type Server struct {
 
 	versions map[resource.Type]resourceVersion
 
-	certs map[string]*corev1.Secret
+	certs     map[string]*corev1.Secret
+	certState atomic.Pointer[certState]
 
-	metrics        *metrics
 	lastSnapshotAt atomic.Pointer[time.Time]
 }
 
@@ -117,17 +117,6 @@ func NewServer(ctx context.Context, domain string, octeliumC octeliumc.ClientInt
 		triggerCh:     make(chan struct{}, 1),
 	}
 
-	var err error
-	server.metrics, err = newMetrics(server)
-	if err != nil {
-		return nil, err
-	}
-
-	callback, err := xdscb.NewCallback(server.getVersion)
-	if err != nil {
-		return nil, err
-	}
-
 	cred, err := spiffec.GetGRPCServerCred(ctx, nil)
 	if err != nil {
 		return nil, err
@@ -141,10 +130,12 @@ func NewServer(ctx context.Context, domain string, octeliumC octeliumc.ClientInt
 
 	server.snapshotCache = cache.NewSnapshotCache(false, hasher{}, logger{})
 
-	server.xdsServer = xds.NewServer(context.Background(), server.snapshotCache, callback)
+	server.xdsServer = xds.NewServer(context.Background(), server.snapshotCache,
+		xdscb.NewCallback(server.getVersion))
 
 	var grpcOptions []grpc.ServerOption
-	grpcOptions = append(grpcOptions, cred, grpc.MaxConcurrentStreams(1000000))
+	grpcOptions = append(grpcOptions, cred,
+		grpc.MaxConcurrentStreams(1000000), grpc.WaitForHandlers(true))
 	server.grpcServer = grpc.NewServer(grpcOptions...)
 
 	discoverygrpc.RegisterAggregatedDiscoveryServiceServer(server.grpcServer, server.xdsServer)
@@ -153,6 +144,8 @@ func NewServer(ctx context.Context, domain string, octeliumC octeliumc.ClientInt
 	routeservice.RegisterRouteDiscoveryServiceServer(server.grpcServer, server.xdsServer)
 	listenerservice.RegisterListenerDiscoveryServiceServer(server.grpcServer, server.xdsServer)
 	secretservice.RegisterSecretDiscoveryServiceServer(server.grpcServer, server.xdsServer)
+
+	server.observeMetrics()
 
 	return server, nil
 }
@@ -268,7 +261,10 @@ func (s *Server) Run(ctx context.Context) error {
 }
 
 func (s *Server) Close() error {
-	return s.listener.Close()
+	err := s.listener.Close()
+	s.grpcServer.Stop()
+
+	return err
 }
 
 func (s *Server) doSnapshot(ctx context.Context) error {
@@ -281,7 +277,7 @@ func (s *Server) doSnapshot(ctx context.Context) error {
 	if err == nil {
 		s.lastSnapshotAt.Store(&startedAt)
 	}
-	s.metrics.atSnapshotEnd(startedAt, err)
+	recordSnapshot(ctx, startedAt, err)
 
 	return err
 }

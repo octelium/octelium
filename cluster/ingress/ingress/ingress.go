@@ -90,5 +90,10 @@ func Run(ctx context.Context) error {
 
 	<-ctx.Done()
 
+	zap.L().Debug("Received TERM signal. Shutting down...")
+	if err := envoyServer.Close(); err != nil {
+		zap.L().Warn("Could not close the Envoy server", zap.Error(err))
+	}
+
 	return nil
 }

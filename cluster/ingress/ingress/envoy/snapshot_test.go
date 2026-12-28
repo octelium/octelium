@@ -107,9 +107,7 @@ func newTstServer(t *testing.T, b *tstBackend) *Server {
 		triggerCh:     make(chan struct{}, 1),
 		snapshotCache: cache.NewSnapshotCache(false, hasher{}, logger{}),
 	}
-	var err error
-	ret.metrics, err = newMetrics(ret)
-	require.Nil(t, err)
+	ret.observeMetrics()
 	return ret
 }
 

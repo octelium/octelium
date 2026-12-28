@@ -19,43 +19,42 @@ package xdscb
 import (
 	"context"
 
-	"github.com/octelium/octelium/cluster/common/otelutils"
-	"go.opentelemetry.io/otel/attribute"
-	"go.opentelemetry.io/otel/metric"
+	"github.com/envoyproxy/go-control-plane/pkg/resource/v3"
+	"github.com/octelium/octelium/cluster/common/metrics"
 )
 
-type metrics struct {
-	activeStreams  metric.Int64UpDownCounter
-	totalResponses metric.Int64Counter
+func (c *Callback) observeMetrics() {
+	metrics.IngressXDSStreamActive.Observe(func(observe metrics.ObserveFn[int64]) {
+		for typ, count := range c.countStreams() {
+			observe(count, metrics.AttrIngressXDSType.String(getTypeName(typ)))
+		}
+	})
 }
 
-func newMetrics() (*metrics, error) {
-	ret := &metrics{}
-	var err error
-
-	meter := otelutils.GetMeter()
-
-	ret.activeStreams, err = meter.Int64UpDownCounter("xds.stream.active",
-		metric.WithDescription("Number of active Envoy xDS streams"))
-	if err != nil {
-		return nil, err
+func (c *Callback) countStreams() map[string]int64 {
+	ret := map[string]int64{
+		resource.ClusterType:  0,
+		resource.ListenerType: 0,
+		resource.RouteType:    0,
+		resource.SecretType:   0,
 	}
 
-	ret.totalResponses, err = meter.Int64Counter("xds.response.total",
-		metric.WithDescription("Total number of xDS responses accepted or rejected by Envoy"))
-	if err != nil {
-		return nil, err
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	for _, s := range c.streams {
+		ret[s.typ]++
 	}
 
-	return ret, nil
+	return ret
 }
 
-func (m *metrics) addActiveStream(typ string, delta int64) {
-	m.activeStreams.Add(context.Background(), delta,
-		metric.WithAttributes(attribute.String("type", getTypeName(typ))))
-}
+func addResponse(ctx context.Context, typ string, isRejected bool) {
+	outcome := metrics.OutcomeSuccess
+	if isRejected {
+		outcome = metrics.OutcomeRejected
+	}
 
-func (m *metrics) addResponse(typ string, isRejected bool) {
-	m.totalResponses.Add(context.Background(), 1,
-		metric.WithAttributes(attribute.String("type", getTypeName(typ)), attribute.Bool("error", isRejected)))
+	metrics.IngressXDSResponses.Add(ctx, 1,
+		metrics.AttrIngressXDSType.String(getTypeName(typ)), metrics.AttrOutcome.String(outcome))
 }

@@ -39,7 +39,6 @@ type Callback struct {
 	mu         sync.Mutex
 	streams    map[int64]*stream
 	getVersion func(node, typ string) string
-	metrics    *metrics
 }
 
 type stream struct {
@@ -55,17 +54,14 @@ type response struct {
 	retryInterval   time.Duration
 }
 
-func NewCallback(getVersion func(node, typ string) string) (*Callback, error) {
-	metrics, err := newMetrics()
-	if err != nil {
-		return nil, err
-	}
-
-	return &Callback{
+func NewCallback(getVersion func(node, typ string) string) *Callback {
+	ret := &Callback{
 		streams:    make(map[int64]*stream),
 		getVersion: getVersion,
-		metrics:    metrics,
-	}, nil
+	}
+	ret.observeMetrics()
+
+	return ret
 }
 
 func (c *Callback) getStream(id int64) *stream {
@@ -84,7 +80,6 @@ func (c *Callback) OnStreamOpen(ctx context.Context, id int64, typ string) error
 	}
 	c.mu.Unlock()
 
-	c.metrics.addActiveStream(typ, 1)
 	zap.L().Info("Envoy xDS stream opened", zap.Int64("id", id), zap.String("type", getTypeName(typ)))
 
 	return nil
@@ -104,7 +99,6 @@ func (c *Callback) OnStreamClosed(id int64, node *corev3.Node) {
 		return
 	}
 
-	c.metrics.addActiveStream(s.typ, -1)
 	zap.L().Info("Envoy xDS stream closed", zap.Int64("id", id), zap.String("type", getTypeName(s.typ)))
 }
 
@@ -122,7 +116,7 @@ func (c *Callback) OnStreamRequest(id int64, req *discovery.DiscoveryRequest) er
 	}
 	resp.nonce = ""
 
-	c.metrics.addResponse(req.TypeUrl, req.ErrorDetail != nil)
+	addResponse(s.ctx, req.TypeUrl, req.ErrorDetail != nil)
 
 	if req.ErrorDetail == nil {
 		resp.rejectedVersion = ""

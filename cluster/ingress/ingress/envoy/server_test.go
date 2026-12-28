@@ -41,10 +41,13 @@ import (
 	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/apis/rsc/rcorev1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
+	"github.com/octelium/octelium/cluster/common/metrics"
+	"github.com/octelium/octelium/cluster/common/metrics/metricstest"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/postgresutils"
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/octelium/octelium/cluster/common/urscsrv"
+	"github.com/octelium/octelium/cluster/ingress/ingress"
 	certcontroller "github.com/octelium/octelium/cluster/ingress/ingress/controllers/certificates"
 	svccontroller "github.com/octelium/octelium/cluster/ingress/ingress/controllers/services"
 	"github.com/octelium/octelium/cluster/ingress/ingress/envoy"
@@ -53,6 +56,7 @@ import (
 	utils_cert "github.com/octelium/octelium/pkg/utils/cert"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel"
 	"go.uber.org/zap"
 	"go.uber.org/zap/zaptest/observer"
 	"google.golang.org/grpc"
@@ -375,6 +379,105 @@ func TestServerDiscoveryStreams(t *testing.T) {
 	}
 	assert.ElementsMatch(t, []string{"svc-svc-app-default", "octelium-health-check"}, names)
 	require.Nil(t, delta.Send(&discovery.DeltaDiscoveryRequest{TypeUrl: resource.ClusterType, ResponseNonce: response.Nonce}))
+}
+
+func TestServerClose(t *testing.T) {
+	t.Setenv("OCTELIUM_ENABLE_SPIFFE_CSI", "false")
+	t.Setenv("SPIFFE_ENDPOINT_SOCKET", "")
+	t.Setenv("OCTELIUM_REGION_NAME", "region")
+	r := metricstest.New(t)
+	b := &tstIngressBackend{}
+	s, err := envoy.NewServer(t.Context(), "example.com",
+		&tstIngressClient{coreC: rcorev1.NewResourceServiceClient(b)}, nil)
+	require.Nil(t, err)
+	require.Nil(t, s.Run(t.Context()))
+	conn, err := grpc.NewClient("localhost:8080", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.Nil(t, err)
+	defer conn.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+	defer cancel()
+
+	const idleCount = 100
+	var streams []interface {
+		Recv() (*discovery.DiscoveryResponse, error)
+	}
+	for range idleCount {
+		idle, err := listenerservice.NewListenerDiscoveryServiceClient(conn).StreamListeners(ctx)
+		require.Nil(t, err)
+		require.Nil(t, idle.Send(&discovery.DiscoveryRequest{Node: &core.Node{Id: "octelium-ingress"}, TypeUrl: resource.ListenerType}))
+		_, err = idle.Recv()
+		require.Nil(t, err)
+		streams = append(streams, idle)
+	}
+
+	rejected, err := clusterservice.NewClusterDiscoveryServiceClient(conn).StreamClusters(ctx)
+	require.Nil(t, err)
+	require.Nil(t, rejected.Send(&discovery.DiscoveryRequest{Node: &core.Node{Id: "octelium-ingress"}, TypeUrl: resource.ClusterType}))
+	for range 3 {
+		resp, err := rejected.Recv()
+		require.Nil(t, err)
+		require.Nil(t, rejected.Send(&discovery.DiscoveryRequest{
+			TypeUrl: resp.TypeUrl, ResponseNonce: resp.Nonce, ErrorDetail: status.New(codes.InvalidArgument, "rejected").Proto(),
+		}))
+	}
+	require.Eventually(t, func() bool {
+		return r.GetValue(metrics.IngressXDSResponses.Definition,
+			metrics.AttrIngressXDSType.String("Cluster"), metrics.AttrOutcome.String(metrics.OutcomeRejected)) == 3
+	}, 3*time.Second, 10*time.Millisecond)
+	assert.Equal(t, float64(idleCount+1), r.GetValue(metrics.IngressXDSStreamActive.Definition))
+
+	startedAt := time.Now()
+	assert.Nil(t, s.Close())
+	assert.Zero(t, r.GetValue(metrics.IngressXDSStreamActive.Definition))
+	assert.Less(t, time.Since(startedAt), 2*time.Second)
+	for _, stream := range append(streams, rejected) {
+		_, err := stream.Recv()
+		assert.Equal(t, codes.Unavailable, status.Code(err))
+	}
+
+	l, err := net.Listen("tcp", ":8080")
+	require.Nil(t, err)
+	assert.Nil(t, l.Close())
+}
+
+func TestRun(t *testing.T) {
+	t.Setenv("OCTELIUM_ENABLE_SPIFFE_CSI", "false")
+	t.Setenv("SPIFFE_ENDPOINT_SOCKET", "")
+	t.Setenv("OCTELIUM_REGION_NAME", "default")
+	originalLogger := zap.L()
+	t.Cleanup(func() { zap.ReplaceGlobals(originalLogger) })
+	previousProvider := otel.GetMeterProvider()
+	t.Cleanup(func() { otel.SetMeterProvider(previousProvider) })
+	tst, err := tests.Initialize(nil)
+	require.Nil(t, err)
+	t.Cleanup(func() { assert.Nil(t, tst.Destroy()) })
+	conn, err := grpc.NewClient("localhost:8080", grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.Nil(t, err)
+	t.Cleanup(func() { assert.Nil(t, conn.Close()) })
+
+	runCtx, cancelRun := context.WithCancel(t.Context())
+	defer cancelRun()
+	errCh := make(chan error, 1)
+	go func() { errCh <- ingress.Run(runCtx) }()
+
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	stream, err := listenerservice.NewListenerDiscoveryServiceClient(conn).StreamListeners(ctx, grpc.WaitForReady(true))
+	require.Nil(t, err)
+	require.Nil(t, stream.Send(&discovery.DiscoveryRequest{Node: &core.Node{Id: "octelium-ingress"}, TypeUrl: resource.ListenerType}))
+	resp, err := stream.Recv()
+	require.Nil(t, err)
+	assert.Len(t, resp.Resources, 2)
+
+	cancelRun()
+	_, err = stream.Recv()
+	assert.Equal(t, codes.Unavailable, status.Code(err))
+	select {
+	case err := <-errCh:
+		assert.Nil(t, err)
+	case <-ctx.Done():
+		assert.Fail(t, "the ingress did not stop")
+	}
 }
 
 func TestServerNodeIsolation(t *testing.T) {
