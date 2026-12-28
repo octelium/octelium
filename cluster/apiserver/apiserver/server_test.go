@@ -414,9 +414,9 @@ func TestGRPCServerPanic(t *testing.T) {
 
 			assert.Equal(t, 20.0, r.GetValue(metrics.PanicRecoveries.Definition))
 			assert.Equal(t, 10, r.GetCount(metrics.RPCServerCallDuration.Definition,
-				metrics.AttrRPCStatusCode.String("INTERNAL"), metrics.AttrErrorType.String("INTERNAL")))
+				metrics.AttrRPCResponseStatusCode.String("INTERNAL"), metrics.AttrErrorType.String("INTERNAL")))
 			assert.Equal(t, 1, r.GetCount(metrics.RPCServerCallDuration.Definition,
-				metrics.AttrRPCStatusCode.String("OK")))
+				metrics.AttrRPCResponseStatusCode.String("OK")))
 
 			entries := logs.All()
 			assert.Equal(t, 20, len(entries))

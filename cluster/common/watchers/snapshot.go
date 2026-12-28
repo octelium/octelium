@@ -26,20 +26,21 @@ import (
 )
 
 type storeSnapshot struct {
-	id        uint64
-	startedAt time.Time
-	names     map[string]string
+	id           uint64
+	startedAt    time.Time
+	names        map[string]string
+	isIncomplete bool
 }
 
 func (s *itemStore) isInSnapshot() bool {
 	return !s.snapshot.startedAt.IsZero()
 }
 
-func (s *itemStore) hasSnapshot() bool {
+func (s *itemStore) isInSync() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	return s.isInSnapshot()
+	return !s.isInSnapshot() && !s.snapshot.isIncomplete
 }
 
 func (s *itemStore) isReplacement(itm *storeItem) bool {
@@ -76,6 +77,8 @@ func (s *itemStore) discardSnapshot() {
 }
 
 func (s *itemStore) doDiscardSnapshot() {
+	s.snapshot.isIncomplete = false
+
 	if !s.isInSnapshot() {
 		return
 	}
@@ -111,6 +114,7 @@ func (s *itemStore) endSnapshot(isComplete bool) (map[string]*storeItem, map[str
 
 	s.snapshot.startedAt = time.Time{}
 	s.snapshot.names = nil
+	s.snapshot.isIncomplete = !isComplete
 
 	deleted := make(map[string]*storeItem)
 	deletedNames := make(map[string]struct{})

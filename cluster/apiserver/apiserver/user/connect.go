@@ -167,7 +167,7 @@ func (s *Server) Connect(stream userv1.MainService_ConnectServer) error {
 			if !isActive {
 				zap.L().Debug("The Connection is no longer active. Exiting the loop",
 					zap.String("name", i.Session.Metadata.Name))
-				cs.setCloseReason(metrics.ConnectionClosureReasonDisconnected)
+				cs.setDisconnected()
 				return nil
 			}
 
@@ -186,9 +186,10 @@ func (s *Server) setupConnection(ctx context.Context, i *userctx.UserCtx,
 	}
 	defer release()
 
-	s.connServer.setDisplaced(i.Session.Metadata.Uid)
+	s.connServer.setReplacing(i.Session.Metadata.Uid, true)
 
 	if _, err := s.doDisconnect(ctx, i); err != nil {
+		s.connServer.setReplacing(i.Session.Metadata.Uid, false)
 		return nil, nil, err
 	}
 

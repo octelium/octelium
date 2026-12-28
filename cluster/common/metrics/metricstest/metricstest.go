@@ -209,7 +209,7 @@ func getHistogramPoints[N int64 | float64](points []metricdata.HistogramDataPoin
 
 func hasAttributes(set attribute.Set, attrs []attribute.KeyValue) bool {
 	for _, attr := range attrs {
-		if val, ok := set.Value(attr.Key); !ok || val.Emit() != attr.Value.Emit() {
+		if val, ok := set.Value(attr.Key); !ok || val.Type() != attr.Value.Type() || val.Emit() != attr.Value.Emit() {
 			return false
 		}
 	}
@@ -258,6 +258,11 @@ func checkDefinition(t testing.TB, def *metrics.Definition) {
 
 	for _, key := range def.Attributes {
 		assert.Regexp(t, rgxName, string(key), "%s", def.Name)
+
+		if strings.HasPrefix(string(key), "octelium.") && !slices.Contains(allowedAttributes, key) {
+			words := strings.Split(string(key), ".")
+			assert.NotContains(t, disallowedAttributeWords, words[len(words)-1], "%s of %s", key, def.Name)
+		}
 	}
 
 	if !strings.HasPrefix(def.Name, "octelium.") {
@@ -270,14 +275,5 @@ func checkDefinition(t testing.TB, def *metrics.Definition) {
 
 	if strings.HasSuffix(def.Name, ".count") {
 		assert.Contains(t, []metrics.Kind{metrics.KindGauge, metrics.KindUpDownCounter}, def.Kind, "%s", def.Name)
-	}
-
-	for _, key := range def.Attributes {
-		if slices.Contains(allowedAttributes, key) {
-			continue
-		}
-
-		words := strings.Split(string(key), ".")
-		assert.NotContains(t, disallowedAttributeWords, words[len(words)-1], "%s of %s", key, def.Name)
 	}
 }

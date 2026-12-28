@@ -31,6 +31,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/types/known/anypb"
 )
 
 func getTstMetricAttributes(attrs ...attribute.KeyValue) []attribute.KeyValue {
@@ -122,6 +123,72 @@ func TestWatcherLagWithoutMarkers(t *testing.T) {
 	assert.True(t, w.getLag() > 0)
 	strm.send(newTstCreateEvent(newTstService(vutils.UUIDv4(), vutils.UUIDv7(), "", 1)))
 	waitForTstLag(t, w, true)
+}
+
+func TestWatcherLagIncompleteSnapshot(t *testing.T) {
+	invalidEvent := newTstCreateEvent(newTstNamedService("invalid"))
+	invalidEvent.Event.GetCreate().Item = &anypb.Any{
+		TypeUrl: "type.googleapis.com/octelium.api.main.core.v1.Service",
+		Value:   []byte{0xff},
+	}
+	liveEvent := newTstCreateEvent(newTstNamedService("live"))
+	liveEvent.Id = "1-0"
+
+	for name, ev := range map[string]*rmetav1.WatchEvent{
+		"invalid": invalidEvent,
+		"live":    liveEvent,
+	} {
+		t.Run(name, func(t *testing.T) {
+			client := newTstWatchClient()
+			r := &tstRecorder{}
+			w := newTstRunningWatcher(t, t.Context(), client, r.onCreate, r.onUpdate, r.onDelete)
+
+			svcA := newTstNamedService("a")
+			svcB := newTstNamedService("b")
+			strm := client.waitForStream(t)
+			for _, ev := range getTstSnapshotEvents(svcA, svcB) {
+				strm.send(ev)
+			}
+			waitForTstLag(t, w, true)
+
+			strm.fail(status.Error(codes.Unavailable, "unavailable"))
+			waitForTstLag(t, w, false)
+			lostAt := time.Now()
+
+			strm = client.waitForStream(t)
+			last := newTstNamedService("last")
+			for _, ev := range []*rmetav1.WatchEvent{
+				newTstStartEvent(), newTstCreateEvent(svcA), ev, newTstEndEvent(), newTstCreateEvent(last),
+			} {
+				strm.send(ev)
+			}
+			assert.Eventually(t, func() bool {
+				return len(r.getByUID(last.Metadata.Uid)) == 1
+			}, 10*time.Second, 5*time.Millisecond)
+			waitForTstQueue(t, w)
+			assert.Empty(t, r.getByUID(svcB.Metadata.Uid)[1:])
+			assert.True(t, w.getLag() >= time.Since(lostAt)-time.Millisecond)
+
+			for _, ev := range getTstSnapshotEvents(svcA) {
+				strm.send(ev)
+			}
+			waitForTstLag(t, w, true)
+			waitForTstQueue(t, w)
+			assert.Equal(t, []string{"create:" + svcB.Metadata.Uid, "delete:" + svcB.Metadata.Uid},
+				getTstCallbackTypes(r.getByUID(svcB.Metadata.Uid)))
+
+			strm.fail(status.Error(codes.Unavailable, "unavailable"))
+			waitForTstLag(t, w, false)
+			strm = client.waitForStream(t)
+			strm.send(newTstStartEvent())
+			strm.send(ev)
+			strm.fail(status.Error(codes.Unavailable, "unavailable"))
+			strm = client.waitForStream(t)
+			assert.True(t, w.getLag() > 0)
+			strm.send(newTstCreateEvent(newTstNamedService("unmarked")))
+			waitForTstLag(t, w, true)
+		})
+	}
 }
 
 func TestWatcherReconnects(t *testing.T) {

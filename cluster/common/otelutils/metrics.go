@@ -49,7 +49,10 @@ func CreateMetricsProvider(ctx context.Context, addr string) (*sdkmetric.MeterPr
 
 func newMetricsProvider(ctx context.Context, conn *grpc.ClientConn) (*sdkmetric.MeterProvider, error) {
 
-	exporter, err := otlpmetricgrpc.New(ctx, otlpmetricgrpc.WithGRPCConn(conn))
+	exporter, err := otlpmetricgrpc.New(ctx,
+		otlpmetricgrpc.WithGRPCConn(conn),
+		otlpmetricgrpc.WithTemporalitySelector(sdkmetric.DefaultTemporalitySelector),
+		otlpmetricgrpc.WithAggregationSelector(sdkmetric.DefaultAggregationSelector))
 	if err != nil {
 		return nil, err
 	}

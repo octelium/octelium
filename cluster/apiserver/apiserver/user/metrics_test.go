@@ -171,9 +171,26 @@ func TestConnectionClosureMetrics(t *testing.T) {
 				&corev1.Session_Status_Connection{X25519PublicKey: []byte("other")}))
 		}, metrics.ConnectionClosureReasonClient},
 		{"displaced", func(t *testing.T, s *Server, cs *connectedSession) {
-			s.connServer.setDisplaced(cs.sess.Metadata.Uid)
+			s.connServer.setReplacing(cs.sess.Metadata.Uid, true)
 			assert.Nil(t, s.connServer.SendMessage(newDisconnect(), cs.sess.Metadata.Uid))
+			s.connServer.setReplacing(cs.sess.Metadata.Uid, false)
 		}, metrics.ConnectionClosureReasonDisplaced},
+		{"displaced-connection", func(t *testing.T, s *Server, cs *connectedSession) {
+			s.connServer.setReplacing(cs.sess.Metadata.Uid, true)
+			assert.Nil(t, s.connServer.SendMessageToConnection(newDisconnect(), cs.sess.Metadata.Uid, cs.conn))
+		}, metrics.ConnectionClosureReasonDisplaced},
+		{"displaced-closed", func(t *testing.T, s *Server, cs *connectedSession) {
+			s.connServer.setReplacing(cs.sess.Metadata.Uid, true)
+		}, metrics.ConnectionClosureReasonDisplaced},
+		{"replacement-failed", func(t *testing.T, s *Server, cs *connectedSession) {
+			s.connServer.setReplacing(cs.sess.Metadata.Uid, true)
+			s.connServer.setReplacing(cs.sess.Metadata.Uid, false)
+		}, metrics.ConnectionClosureReasonClient},
+		{"replacement-failed-disconnect", func(t *testing.T, s *Server, cs *connectedSession) {
+			s.connServer.setReplacing(cs.sess.Metadata.Uid, true)
+			s.connServer.setReplacing(cs.sess.Metadata.Uid, false)
+			assert.Nil(t, s.connServer.SendMessage(newDisconnect(), cs.sess.Metadata.Uid))
+		}, metrics.ConnectionClosureReasonDisconnected},
 		{"broadcast-queue-full", func(t *testing.T, s *Server, cs *connectedSession) {
 			assert.Nil(t, s.connServer.BroadcastMessage(&userv1.ConnectResponse{}))
 			assert.Nil(t, s.connServer.BroadcastMessage(&userv1.ConnectResponse{}))
@@ -282,6 +299,44 @@ func TestConnectMetrics(t *testing.T) {
 	assert.Equal(t, setups, int(r.GetValue(metrics.ConnectionClosures.Definition)))
 	assert.Equal(t, 0, getTstActiveConnections(r))
 	assert.Equal(t, 7, r.GetCount(metrics.ConnectionSetupDuration.Definition))
+}
+
+func TestConnectFailedReplacementMetrics(t *testing.T) {
+	c := newTstSetupLimit(t, 1, time.Minute)
+	errInternal := status.Error(codes.Internal, "internal")
+
+	for _, tc := range []struct {
+		name string
+		set  func(err error)
+	}{
+		{"get", func(err error) {
+			c.coreC.setGetSessionFn(func() error { return err })
+		}},
+		{"update", func(err error) {
+			c.coreC.setErrs(err, nil)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r := metricstest.New(t)
+			usr := c.newUser(t)
+
+			conn := c.connect(usr.Ctx())
+			requireTstSetupState(t, conn)
+			assert.Eventually(t, func() bool {
+				return len(c.s.connServer.countActiveConnections()) == 1
+			}, 10*time.Second, 5*time.Millisecond)
+
+			tc.set(errInternal)
+			requireTstSetupErr(t, c.connect(usr.Ctx()))
+			tc.set(nil)
+			assert.Equal(t, 1, getTstSetups(r, metrics.OutcomeFailure, metrics.ConnectionSetupReasonInternal))
+			assert.Equal(t, 0, int(r.GetValue(metrics.ConnectionClosures.Definition)))
+
+			conn.stop(t)
+			assert.Equal(t, 1, getTstClosures(r, metrics.ConnectionClosureReasonClient))
+			assert.Equal(t, 1, int(r.GetValue(metrics.ConnectionClosures.Definition)))
+		})
+	}
 }
 
 func TestConnectSendMetrics(t *testing.T) {

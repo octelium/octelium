@@ -19,6 +19,7 @@ package metrics_test
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -30,6 +31,10 @@ import (
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
 	"go.opentelemetry.io/otel/metric/noop"
+	"go.opentelemetry.io/otel/semconv/v1.43.0/goconv"
+	"go.opentelemetry.io/otel/semconv/v1.43.0/httpconv"
+	"go.opentelemetry.io/otel/semconv/v1.43.0/processconv"
+	"go.opentelemetry.io/otel/semconv/v1.43.0/rpcconv"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -234,7 +239,7 @@ func TestUnaryServerInterceptor(t *testing.T) {
 			want := []attribute.KeyValue{
 				metrics.AttrRPCSystemName.String("grpc"),
 				metrics.AttrRPCMethod.String("octelium.api.main.user.v1.MainService/GetStatus"),
-				metrics.AttrRPCStatusCode.String(tc.code),
+				metrics.AttrRPCResponseStatusCode.String(tc.code),
 			}
 			if tc.errorType != "" {
 				want = append(want, metrics.AttrErrorType.String(tc.errorType))
@@ -259,8 +264,59 @@ func TestUnaryClientInterceptor(t *testing.T) {
 	def := metrics.RPCClientCallDuration.Definition
 	method := metrics.AttrRPCMethod.String("svc.v1.MainService/Get")
 	assert.Equal(t, 2, r.GetCount(def, method))
-	assert.Equal(t, 1, r.GetCount(def, method, metrics.AttrRPCStatusCode.String("OK")))
+	assert.Equal(t, 1, r.GetCount(def, method, metrics.AttrRPCResponseStatusCode.String("OK")))
 	assert.Equal(t, 1, r.GetCount(def, method, metrics.AttrErrorType.String("NOT_FOUND")))
+}
+
+func TestUnaryClientInterceptorAttributes(t *testing.T) {
+	r := metricstest.New(t)
+	invoker := func(ctx context.Context, method string, req, reply any,
+		cc *grpc.ClientConn, opts ...grpc.CallOption) error {
+		return nil
+	}
+
+	interceptor := metrics.UnaryClientInterceptor()
+	ctx := metrics.WithRPCClientAttributes(t.Context(), metrics.AttrServiceName.String("svc.ns"))
+	require.Nil(t, interceptor(ctx, "/svc.v1.MainService/Get", nil, nil, nil, invoker))
+	require.Nil(t, interceptor(t.Context(), "/svc.v1.MainService/Get", nil, nil, nil, invoker))
+
+	def := metrics.RPCClientCallDuration.Definition
+	assert.Equal(t, 2, r.GetCount(def))
+	assert.Equal(t, 1, r.GetCount(def, metrics.AttrServiceName.String("svc.ns")))
+}
+
+func TestStandardDefinitions(t *testing.T) {
+	standard := map[string]interface {
+		Name() string
+		Unit() string
+		Description() string
+	}{}
+	for _, m := range []interface {
+		Name() string
+		Unit() string
+		Description() string
+	}{
+		processconv.CPUTime{}, processconv.MemoryUsage{}, processconv.Uptime{},
+		goconv.MemoryUsed{}, goconv.MemoryLimit{}, goconv.MemoryGCGoal{}, goconv.MemoryGCCycles{},
+		goconv.GoroutineCount{}, goconv.ProcessorLimit{},
+		rpcconv.ServerCallDuration{}, rpcconv.ClientCallDuration{}, httpconv.ServerRequestDuration{},
+	} {
+		standard[m.Name()] = m
+	}
+
+	var count int
+	for _, def := range metrics.ListDefinitions() {
+		if strings.HasPrefix(def.Name, "octelium.") {
+			continue
+		}
+
+		count++
+		m, ok := standard[def.Name]
+		require.True(t, ok, "%s", def.Name)
+		assert.Equal(t, m.Unit(), def.Unit, "%s", def.Name)
+		assert.True(t, strings.HasPrefix(def.Description, m.Description()), "%s", def.Name)
+	}
+	assert.Len(t, standard, count)
 }
 
 func BenchmarkCounter(b *testing.B) {

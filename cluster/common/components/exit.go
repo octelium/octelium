@@ -49,14 +49,18 @@ func runExitFns() {
 	exitCtl.fns = nil
 	exitCtl.mu.Unlock()
 
-	ctx, cancel := context.WithTimeout(context.Background(), exitTimeout)
-	defer cancel()
-
 	for _, fn := range slices.Backward(fns) {
-		if err := fn(ctx); err != nil {
+		if err := runExitFn(fn); err != nil {
 			zap.L().Debug("Could not run exit fn", zap.Error(err))
 		}
 	}
+}
+
+func runExitFn(fn exitFn) error {
+	ctx, cancel := context.WithTimeout(context.Background(), exitTimeout)
+	defer cancel()
+
+	return fn(ctx)
 }
 
 type exitHook struct {

@@ -78,21 +78,22 @@ var RPCServerCallDuration = NewHistogram(&Opts{
 	Name:        "rpc.server.call.duration",
 	Unit:        "s",
 	Description: "Measures the duration of an incoming Remote Procedure Call (RPC).",
-	Attributes:  []attribute.Key{AttrRPCSystemName, AttrRPCMethod, AttrRPCStatusCode, AttrErrorType},
+	Attributes:  []attribute.Key{AttrRPCSystemName, AttrRPCMethod, AttrRPCResponseStatusCode, AttrErrorType},
 })
 
 var RPCClientCallDuration = NewHistogram(&Opts{
 	Name:        "rpc.client.call.duration",
 	Unit:        "s",
 	Description: "Measures the duration of an outgoing Remote Procedure Call (RPC).",
-	Attributes:  []attribute.Key{AttrRPCSystemName, AttrRPCMethod, AttrRPCStatusCode, AttrErrorType},
+	Attributes: withServiceAttributes(AttrRPCSystemName, AttrRPCMethod,
+		AttrRPCResponseStatusCode, AttrErrorType),
 })
 
 var WatchLag = NewObservableGauge[float64](&Opts{
 	Name: "octelium.watch.lag",
 	Unit: "s",
 	Description: "How far this process is behind the state of the Cluster resources that it watches. " +
-		"It is 0 when all changes have been received and applied.",
+		"It is 0 when the whole state has been received and no change is waiting to be applied.",
 })
 
 var WatchReconnects = NewCounter(&Opts{
@@ -118,7 +119,7 @@ const (
 var LogRecords = NewCounter(&Opts{
 	Name:        "octelium.telemetry.log.records",
 	Unit:        "{record}",
-	Description: "Number of log records sent to the Collector, or lost before they reached it.",
+	Description: "Number of log records sent to the Collector, dropped, or without a confirmed delivery.",
 	Attributes:  []attribute.Key{AttrLogType, AttrOutcome, AttrReason},
 })
 

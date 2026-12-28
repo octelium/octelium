@@ -23,10 +23,12 @@ import (
 
 	"github.com/octelium/octelium/apis/cluster/coctovigilv1"
 	"github.com/octelium/octelium/apis/main/corev1"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/octovigilc"
 	"github.com/octelium/octelium/cluster/octovigil/octovigil"
 	"github.com/octelium/octelium/cluster/octovigil/octovigil/acache"
+	"github.com/octelium/octelium/cluster/vigil/vigil/metricutils"
 	"github.com/octelium/octelium/cluster/vigil/vigil/vcache"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/octelium/octelium/pkg/utils/ldflags"
@@ -146,7 +148,7 @@ func (c *Client) doAuthenticateAndAuthorize(ctx context.Context,
 		return resp, nil
 	} else {
 		// zap.L().Debug("Starting a remote AuthenticateAndAuthorize")
-		ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+		ctx, cancel := c.getRemoteContext(ctx)
 		defer cancel()
 
 		body := unsetRequestBody(req.Request.GetRequest())
@@ -209,7 +211,7 @@ func (c *Client) Authorize(ctx context.Context, req *coctovigilv1.AuthorizeReque
 		return c.embeddedSrv.DoAuthorize(ctx, reqCtx, nil)
 	} else {
 		// zap.L().Debug("Starting a remote Authorize")
-		ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+		ctx, cancel := c.getRemoteContext(ctx)
 		defer cancel()
 
 		return c.remoteC.InternalC().Authorize(ctx, &coctovigilv1.AuthorizeRequest{
@@ -218,6 +220,13 @@ func (c *Client) Authorize(ctx context.Context, req *coctovigilv1.AuthorizeReque
 			Request:    req.Request,
 		})
 	}
+}
+
+func (c *Client) getRemoteContext(ctx context.Context) (context.Context, context.CancelFunc) {
+	ctx = metrics.WithRPCClientAttributes(ctx,
+		metricutils.GetServiceAttributes(c.vCache.GetServiceReadOnly())...)
+
+	return context.WithTimeout(ctx, requestTimeout)
 }
 
 func unsetRequestBody(req *corev1.RequestContext_Request) []byte {

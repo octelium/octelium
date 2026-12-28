@@ -537,8 +537,8 @@ func TestGRPCCalls(t *testing.T) {
 					newTestGRPCReqCtx(svc, "acme.v1.Greeter", "SayHello")))
 
 			assertPoint(t, reader, metrics.GRPCCalls.Definition, 1, map[string]string{
-				"rpc.method":      tc.rpcMethod,
-				"rpc.status_code": tc.rpcStatus,
+				"rpc.method":               tc.rpcMethod,
+				"rpc.response.status_code": tc.rpcStatus,
 			})
 		})
 	}

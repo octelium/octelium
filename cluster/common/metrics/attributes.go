@@ -16,7 +16,10 @@
 
 package metrics
 
-import "go.opentelemetry.io/otel/attribute"
+import (
+	"go.opentelemetry.io/otel/attribute"
+	semconv "go.opentelemetry.io/otel/semconv/v1.43.0"
+)
 
 const (
 	AttrOutcome            = attribute.Key("octelium.outcome")
@@ -59,17 +62,16 @@ const (
 	AttrDNSQuestionType = attribute.Key("octelium.dns.question.type")
 	AttrDNSResponseCode = attribute.Key("octelium.dns.response_code")
 
-	AttrCPUMode       = attribute.Key("cpu.mode")
-	AttrGoMemoryType  = attribute.Key("go.memory.type")
-	AttrErrorType     = attribute.Key("error.type")
-	AttrRPCSystemName = attribute.Key("rpc.system.name")
-	AttrRPCMethod     = attribute.Key("rpc.method")
-	AttrRPCStatusCode = attribute.Key("rpc.status_code")
-
-	AttrHTTPRequestMethod      = attribute.Key("http.request.method")
-	AttrHTTPResponseStatusCode = attribute.Key("http.response.status_code")
-	AttrURLScheme              = attribute.Key("url.scheme")
-	AttrNetworkIODirection     = attribute.Key("network.io.direction")
+	AttrCPUMode                = semconv.CPUModeKey
+	AttrGoMemoryType           = semconv.GoMemoryTypeKey
+	AttrErrorType              = semconv.ErrorTypeKey
+	AttrRPCSystemName          = semconv.RPCSystemNameKey
+	AttrRPCMethod              = semconv.RPCMethodKey
+	AttrRPCResponseStatusCode  = semconv.RPCResponseStatusCodeKey
+	AttrHTTPRequestMethod      = semconv.HTTPRequestMethodKey
+	AttrHTTPResponseStatusCode = semconv.HTTPResponseStatusCodeKey
+	AttrURLScheme              = semconv.URLSchemeKey
+	AttrNetworkIODirection     = semconv.NetworkIODirectionKey
 )
 
 const (

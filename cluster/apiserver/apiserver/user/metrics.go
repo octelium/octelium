@@ -77,6 +77,8 @@ func (s *connServer) recordConnectionClosure(cs *connectedSession) {
 	reason := metrics.ConnectionClosureReasonClient
 	if closeReason := cs.closeReason.Load(); closeReason != nil {
 		reason = *closeReason
+	} else if cs.isReplacing.Load() {
+		reason = metrics.ConnectionClosureReasonDisplaced
 	} else if s.isShuttingDown.Load() {
 		reason = metrics.ConnectionClosureReasonShutdown
 	}

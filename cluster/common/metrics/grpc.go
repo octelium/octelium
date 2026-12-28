@@ -43,6 +43,17 @@ func UnaryServerInterceptor() grpc.UnaryServerInterceptor {
 	}
 }
 
+type rpcClientAttributesKey struct{}
+
+func WithRPCClientAttributes(ctx context.Context, attrs ...attribute.KeyValue) context.Context {
+	return context.WithValue(ctx, rpcClientAttributesKey{}, attrs)
+}
+
+func getRPCClientAttributes(ctx context.Context) []attribute.KeyValue {
+	ret, _ := ctx.Value(rpcClientAttributesKey{}).([]attribute.KeyValue)
+	return ret
+}
+
 func UnaryClientInterceptor() grpc.UnaryClientInterceptor {
 	return func(ctx context.Context, method string, req, reply any,
 		cc *grpc.ClientConn, invoker grpc.UnaryInvoker, opts ...grpc.CallOption) error {
@@ -52,7 +63,8 @@ func UnaryClientInterceptor() grpc.UnaryClientInterceptor {
 
 		statusCode := getStatusCode(err)
 		RPCClientCallDuration.RecordSince(ctx, startedAt,
-			getRPCAttributes(method, statusCode, statusCode != codes.OK)...)
+			append(getRPCAttributes(method, statusCode, statusCode != codes.OK),
+				getRPCClientAttributes(ctx)...)...)
 
 		return err
 	}
@@ -86,7 +98,7 @@ func getRPCAttributes(fullMethod string, statusCode codes.Code, isError bool) []
 	ret := []attribute.KeyValue{
 		AttrRPCSystemName.String("grpc"),
 		AttrRPCMethod.String(strings.TrimPrefix(fullMethod, "/")),
-		AttrRPCStatusCode.String(val),
+		AttrRPCResponseStatusCode.String(val),
 	}
 
 	if isError {

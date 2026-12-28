@@ -91,6 +91,7 @@ type connectedSession struct {
 	cancel context.CancelFunc
 
 	closeReason atomic.Pointer[string]
+	isReplacing atomic.Bool
 }
 
 func (cs *connectedSession) Done() <-chan struct{} {
@@ -99,6 +100,15 @@ func (cs *connectedSession) Done() <-chan struct{} {
 
 func (cs *connectedSession) setCloseReason(reason string) {
 	cs.closeReason.CompareAndSwap(nil, &reason)
+}
+
+func (cs *connectedSession) setDisconnected() {
+	if cs.isReplacing.Load() {
+		cs.setCloseReason(metrics.ConnectionClosureReasonDisplaced)
+		return
+	}
+
+	cs.setCloseReason(metrics.ConnectionClosureReasonDisconnected)
 }
 
 func (cs *connectedSession) close(reason string) {
@@ -211,12 +221,12 @@ func (s *connServer) removeConnectedSess(cs *connectedSession) {
 	s.recordConnectionClosure(cs)
 }
 
-func (s *connServer) setDisplaced(sessUID string) {
+func (s *connServer) setReplacing(sessUID string, isReplacing bool) {
 	s.RLock()
 	defer s.RUnlock()
 
 	if cs, ok := s.connectedSessMap[sessUID]; ok {
-		cs.setCloseReason(metrics.ConnectionClosureReasonDisplaced)
+		cs.isReplacing.Store(isReplacing)
 	}
 }
 
@@ -296,7 +306,7 @@ func (s *connServer) SendMessage(msg *userv1.ConnectResponse, sessUID string) er
 	// zap.L().Debug("Sending unicast msg", zap.Any("msg", msg), zap.String("sessUID", sessUID))
 
 	if msg.GetDisconnect() != nil {
-		conn.setCloseReason(metrics.ConnectionClosureReasonDisconnected)
+		conn.setDisconnected()
 	}
 
 	if !conn.enqueue(msg) {
@@ -328,7 +338,7 @@ func (s *connServer) SendMessageToConnection(msg *userv1.ConnectResponse, sessUI
 	}
 
 	if msg.GetDisconnect() != nil {
-		cs.setCloseReason(metrics.ConnectionClosureReasonDisconnected)
+		cs.setDisconnected()
 	}
 
 	if !cs.enqueue(msg) {

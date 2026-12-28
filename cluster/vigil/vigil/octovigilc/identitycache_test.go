@@ -400,7 +400,7 @@ func newTestClusterConfig(v4, v6 string) *corev1.ClusterConfig {
 }
 
 func newTestIdentityClient(internalC coctovigilv1.InternalServiceClient) *Client {
-	c := &Client{svcUID: "service", remoteC: &tstRemoteC{internalC: internalC}}
+	c := &Client{svcUID: "service", vCache: newTestVCache(corev1.Service_Spec_HTTP), remoteC: &tstRemoteC{internalC: internalC}}
 	if err := c.setClusterNetwork(newTestClusterConfig("10.0.0.0/16", "fd00::/64")); err != nil {
 		panic(err)
 	}

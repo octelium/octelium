@@ -193,7 +193,7 @@ var GRPCCalls = NewCounter(&Opts{
 	Name:        "octelium.grpc.calls",
 	Unit:        "{call}",
 	Description: "Number of gRPC calls to Services in the GRPC mode.",
-	Attributes:  withServiceAttributes(AttrRPCMethod, AttrRPCStatusCode),
+	Attributes:  withServiceAttributes(AttrRPCMethod, AttrRPCResponseStatusCode),
 })
 
 var KubernetesRequests = NewCounter(&Opts{

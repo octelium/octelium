@@ -19,6 +19,8 @@ package otelutils
 import (
 	"context"
 	"errors"
+	"maps"
+	"sync"
 	"testing"
 	"time"
 
@@ -35,6 +37,16 @@ type blockingLogExporter struct {
 	testLogExporter
 	startedCh chan struct{}
 	releaseCh chan struct{}
+
+	mu     sync.Mutex
+	bodies map[string]int
+}
+
+func (e *blockingLogExporter) getBodies() map[string]int {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	return maps.Clone(e.bodies)
 }
 
 func (e *blockingLogExporter) Export(ctx context.Context, records []sdklog.Record) error {
@@ -47,6 +59,16 @@ func (e *blockingLogExporter) Export(ctx context.Context, records []sdklog.Recor
 	case <-e.releaseCh:
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	if e.bodies == nil {
+		e.bodies = make(map[string]int)
+	}
+	for i := range records {
+		e.bodies[records[i].Body().AsString()]++
 	}
 
 	return nil
@@ -136,12 +158,12 @@ func TestLogProcessorQueueFull(t *testing.T) {
 	}
 
 	for range logQueueSize {
-		logger.Emit(ctx, newTestLogRecord("component"))
+		logger.Emit(ctx, newTestLogRecord("queued"))
 	}
 	assert.Equal(t, 0, getLogRecords(r, metrics.LogTypeComponent, metrics.OutcomeFailure))
 
 	for range dropped {
-		logger.Emit(ctx, newTestLogRecord("component"))
+		logger.Emit(ctx, newTestLogRecord("dropped"))
 	}
 	assert.Equal(t, dropped, getLogRecords(r, metrics.LogTypeComponent, metrics.OutcomeFailure,
 		metrics.AttrReason.String(metrics.LogRecordReasonQueueFull)))
@@ -151,6 +173,7 @@ func TestLogProcessorQueueFull(t *testing.T) {
 	close(component.releaseCh)
 	require.Nil(t, provider.ForceFlush(ctx))
 
+	assert.Equal(t, map[string]int{"component": batchSize, "queued": logQueueSize}, component.getBodies())
 	assert.Len(t, access.records, 1)
 	assert.Equal(t, 1, getLogRecords(r, metrics.LogTypeAccess, metrics.OutcomeSuccess))
 	assert.Equal(t, batchSize+logQueueSize, getLogRecords(r, metrics.LogTypeComponent, metrics.OutcomeSuccess))
@@ -158,6 +181,78 @@ func TestLogProcessorQueueFull(t *testing.T) {
 	assert.Equal(t, int64(0), processor.component.stats.pending.Load())
 
 	assert.Nil(t, provider.Shutdown(ctx))
+}
+
+func TestLogProcessorConcurrentQueueFull(t *testing.T) {
+	r := metricstest.New(t)
+
+	access := &blockingLogExporter{
+		startedCh: make(chan struct{}, 1),
+		releaseCh: make(chan struct{}),
+	}
+	close(access.releaseCh)
+
+	processor := newTestLogProcessor(access, &testLogExporter{})
+	provider := sdklog.NewLoggerProvider(sdklog.WithProcessor(processor))
+	logger := provider.Logger(accessLoggerName)
+
+	const producers = 8
+	const count = 50000
+
+	var wg sync.WaitGroup
+	for range producers {
+		wg.Go(func() {
+			for range count {
+				logger.Emit(t.Context(), newTestLogRecord("access"))
+			}
+		})
+	}
+	wg.Wait()
+	require.Nil(t, provider.ForceFlush(t.Context()))
+
+	exported := access.getBodies()["access"]
+	assert.Equal(t, exported, getLogRecords(r, metrics.LogTypeAccess, metrics.OutcomeSuccess))
+	assert.Equal(t, producers*count-exported, getLogRecords(r, metrics.LogTypeAccess, metrics.OutcomeFailure))
+	assert.Equal(t, int64(0), processor.access.stats.pending.Load())
+
+	assert.Nil(t, provider.Shutdown(t.Context()))
+}
+
+func TestLogProcessorShutdownTimeout(t *testing.T) {
+	r := metricstest.New(t)
+
+	access := &blockingLogExporter{
+		startedCh: make(chan struct{}, 1),
+		releaseCh: make(chan struct{}),
+	}
+	component := &blockingLogExporter{
+		startedCh: make(chan struct{}, 1),
+		releaseCh: make(chan struct{}),
+	}
+	close(component.releaseCh)
+
+	provider := sdklog.NewLoggerProvider(sdklog.WithProcessor(newTestLogProcessor(access, component)))
+	for range logQueueSize {
+		provider.Logger(accessLoggerName).Emit(t.Context(), newTestLogRecord("access"))
+	}
+	provider.Logger(componentLoggerName).Emit(t.Context(), newTestLogRecord("component"))
+
+	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
+	defer cancel()
+	assert.ErrorIs(t, provider.Shutdown(ctx), context.DeadlineExceeded)
+
+	assert.Equal(t, logQueueSize, getLogRecords(r, metrics.LogTypeAccess, metrics.OutcomeFailure,
+		metrics.AttrReason.String(metrics.LogRecordReasonExport)))
+
+	close(access.releaseCh)
+	assert.Eventually(t, func() bool {
+		return len(access.getBodies()) > 0
+	}, 10*time.Second, 5*time.Millisecond)
+	time.Sleep(50 * time.Millisecond)
+	assert.Equal(t, logQueueSize, getLogRecords(r, metrics.LogTypeAccess, metrics.OutcomeFailure))
+	assert.Equal(t, 0, getLogRecords(r, metrics.LogTypeAccess, metrics.OutcomeSuccess))
+	assert.Equal(t, 1, getLogRecords(r, metrics.LogTypeComponent, metrics.OutcomeSuccess))
+	assert.Equal(t, 0, getLogRecords(r, metrics.LogTypeComponent, metrics.OutcomeFailure))
 }
 
 func BenchmarkLogProcessor(b *testing.B) {

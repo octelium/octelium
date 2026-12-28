@@ -211,7 +211,7 @@ func (r *recorder) recordGRPC(hdr http.Header) {
 
 	r.metrics.Add(metrics.GRPCCalls, 1,
 		metrics.AttrRPCMethod.String(r.getGRPCMethod(statusCode)),
-		metrics.AttrRPCStatusCode.String(getGRPCStatusName(statusCode)))
+		metrics.AttrRPCResponseStatusCode.String(getGRPCStatusName(statusCode)))
 }
 
 func (r *recorder) getGRPCMethod(statusCode code.Code) string {

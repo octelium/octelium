@@ -32,12 +32,15 @@ import (
 	"go.opentelemetry.io/otel"
 	collogpb "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	colmetricpb "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
+	metricpb "go.opentelemetry.io/proto/otlp/metrics/v1"
 	"go.uber.org/zap"
 	"google.golang.org/grpc"
 )
 
 type testCollector struct {
 	mu      sync.Mutex
+	sums    map[metricpb.AggregationTemporality]int
+	bounds  map[string][]float64
 	logs    map[string]int
 	metrics map[string]int
 	svcs    map[string]int
@@ -81,6 +84,12 @@ func (s *testCollectorMetrics) Export(ctx context.Context,
 		for _, scope := range resource.ScopeMetrics {
 			for _, metric := range scope.Metrics {
 				s.c.metrics[metric.Name]++
+				if sum := metric.GetSum(); sum != nil {
+					s.c.sums[sum.AggregationTemporality]++
+				}
+				for _, point := range metric.GetHistogram().GetDataPoints() {
+					s.c.bounds[metric.Name] = point.ExplicitBounds
+				}
 			}
 		}
 	}
@@ -98,6 +107,8 @@ func runTestCollector(t *testing.T) *testCollector {
 		logs:    make(map[string]int),
 		metrics: make(map[string]int),
 		svcs:    make(map[string]int),
+		sums:    make(map[metricpb.AggregationTemporality]int),
+		bounds:  make(map[string][]float64),
 	}
 
 	srv := grpc.NewServer()
@@ -153,6 +164,27 @@ func TestRunOTELFlushOnExit(t *testing.T) {
 	} {
 		assert.Equal(t, 1, c.metrics[name], "%s", name)
 	}
+}
+
+func TestRunOTELEnvironment(t *testing.T) {
+	t.Setenv("OTEL_EXPORTER_OTLP_METRICS_TEMPORALITY_PREFERENCE", "delta")
+	t.Setenv("OTEL_EXPORTER_OTLP_METRICS_DEFAULT_HISTOGRAM_AGGREGATION", "base2_exponential_bucket_histogram")
+	c := runTestCollector(t)
+
+	components.RunComponent(func(ctx context.Context) error {
+		require.Nil(t, RunMetrics(ctx))
+		metrics.PanicRecoveries.Add(ctx, 1)
+		metrics.ConnectionSetupDuration.Record(ctx, 1)
+		return nil
+	}, nil)
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	assert.Equal(t, 1, c.metrics[metrics.PanicRecoveries.Name])
+	assert.Positive(t, c.sums[metricpb.AggregationTemporality_AGGREGATION_TEMPORALITY_CUMULATIVE])
+	assert.Zero(t, c.sums[metricpb.AggregationTemporality_AGGREGATION_TEMPORALITY_DELTA])
+	assert.Equal(t, metrics.ConnectionSetupDuration.Buckets, c.bounds[metrics.ConnectionSetupDuration.Name])
 }
 
 func TestRunMetricsFlushOnExit(t *testing.T) {

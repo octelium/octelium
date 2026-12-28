@@ -29,6 +29,8 @@ import (
 	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/admin"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/user"
+	"github.com/octelium/octelium/cluster/common/metrics"
+	"github.com/octelium/octelium/cluster/common/metrics/metricstest"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/octelium/octelium/cluster/common/tests/tstuser"
@@ -156,7 +158,7 @@ func TestRemotePreservesParentDeadline(t *testing.T) {
 			return &coctovigilv1.AuthorizeResponse{IsAuthorized: true}, nil
 		},
 	}
-	c := &Client{svcUID: "service", remoteC: &tstRemoteC{internalC: internal}}
+	c := &Client{svcUID: "service", vCache: newTestVCache(corev1.Service_Spec_HTTP), remoteC: &tstRemoteC{internalC: internal}}
 	resp, err := c.AuthenticateAndAuthorize(ctx, &AuthenticateAndAuthorizeRequest{Request: &coctovigilv1.DownstreamRequest{}})
 	require.Nil(t, err)
 	assert.True(t, resp.IsAuthorized)
@@ -175,7 +177,7 @@ func TestRemoteUnparsedBodyIsPreserved(t *testing.T) {
 			Request: pbutils.Clone(req.Request.Request).(*corev1.RequestContext_Request),
 		}}, nil
 	}}
-	c := &Client{svcUID: "service", remoteC: &tstRemoteC{internalC: internal}}
+	c := &Client{svcUID: "service", vCache: newTestVCache(corev1.Service_Spec_HTTP), remoteC: &tstRemoteC{internalC: internal}}
 	resp, err := c.AuthenticateAndAuthorize(t.Context(), &AuthenticateAndAuthorizeRequest{Request: &coctovigilv1.DownstreamRequest{
 		Request: &corev1.RequestContext_Request{Type: &corev1.RequestContext_Request_Http{Http: h}},
 	}})
@@ -219,7 +221,7 @@ func TestRemoteBodyRestoredOnError(t *testing.T) {
 					assert.LessOrEqual(t, time.Until(deadline), requestTimeout)
 					return nil, status.Error(code, "unavailable decision")
 				}}
-				c := &Client{svcUID: "service", remoteC: &tstRemoteC{internalC: internal}}
+				c := &Client{svcUID: "service", vCache: newTestVCache(corev1.Service_Spec_HTTP), remoteC: &tstRemoteC{internalC: internal}}
 				resp, err := c.AuthenticateAndAuthorize(t.Context(), &AuthenticateAndAuthorizeRequest{
 					Request: &coctovigilv1.DownstreamRequest{Request: tc.wrap(h)},
 				})
@@ -243,7 +245,7 @@ func TestRemoteAuthorizeServiceBinding(t *testing.T) {
 		assert.Equal(t, request, in.Request)
 		return &coctovigilv1.AuthorizeResponse{IsAuthorized: false}, nil
 	}}
-	c := &Client{svcUID: "service", remoteC: &tstRemoteC{internalC: internal}}
+	c := &Client{svcUID: "service", vCache: newTestVCache(corev1.Service_Spec_HTTP), remoteC: &tstRemoteC{internalC: internal}}
 	resp, err := c.Authorize(t.Context(), &coctovigilv1.AuthorizeRequest{
 		ServiceUID: "other-service", SessionUID: "session", Request: request,
 	})
@@ -259,7 +261,7 @@ func TestConcurrentRemoteRequests(t *testing.T) {
 			Request: pbutils.Clone(in.Request.Request).(*corev1.RequestContext_Request),
 		}}, nil
 	}}
-	c := &Client{svcUID: "service", remoteC: &tstRemoteC{internalC: internal}}
+	c := &Client{svcUID: "service", vCache: newTestVCache(corev1.Service_Spec_HTTP), remoteC: &tstRemoteC{internalC: internal}}
 	var wg sync.WaitGroup
 	for i := range 64 {
 		wg.Go(func() {
@@ -302,6 +304,57 @@ func (c *tstRemoteC) InternalC() coctovigilv1.InternalServiceClient {
 	return c.internalC
 }
 
+func newTestVCache(mode corev1.Service_Spec_Mode) *vcache.Cache {
+	ret := &vcache.Cache{}
+	ret.SetService(&corev1.Service{
+		Metadata: &metav1.Metadata{Uid: "service", Name: "svc.ns"},
+		Spec:     &corev1.Service_Spec{Mode: mode},
+		Status:   &corev1.Service_Status{NamespaceRef: &metav1.ObjectReference{Name: "ns"}},
+	})
+
+	return ret
+}
+
+func TestRemoteMetrics(t *testing.T) {
+	r := metricstest.New(t)
+
+	invoke := func(ctx context.Context, method string) error {
+		return metrics.UnaryClientInterceptor()(ctx, method, nil, nil, nil,
+			func(ctx context.Context, method string, req, reply any,
+				cc *grpc.ClientConn, opts ...grpc.CallOption) error {
+				return nil
+			})
+	}
+	internal := &tstInternalErrC{
+		authenticate: func(ctx context.Context, req *coctovigilv1.AuthenticateAndAuthorizeRequest) (*coctovigilv1.AuthenticateAndAuthorizeResponse, error) {
+			return &coctovigilv1.AuthenticateAndAuthorizeResponse{},
+				invoke(ctx, coctovigilv1.InternalService_AuthenticateAndAuthorize_FullMethodName)
+		},
+		authorize: func(ctx context.Context, req *coctovigilv1.AuthorizeRequest) (*coctovigilv1.AuthorizeResponse, error) {
+			return &coctovigilv1.AuthorizeResponse{},
+				invoke(ctx, coctovigilv1.InternalService_Authorize_FullMethodName)
+		},
+	}
+	c := &Client{svcUID: "service", remoteC: &tstRemoteC{internalC: internal}}
+
+	for _, mode := range []corev1.Service_Spec_Mode{corev1.Service_Spec_TCP, corev1.Service_Spec_POSTGRES} {
+		c.vCache = newTestVCache(mode)
+		_, err := c.AuthenticateAndAuthorize(t.Context(), &AuthenticateAndAuthorizeRequest{Request: &coctovigilv1.DownstreamRequest{}})
+		require.Nil(t, err)
+		_, err = c.Authorize(t.Context(), &coctovigilv1.AuthorizeRequest{SessionUID: "session"})
+		require.Nil(t, err)
+
+		points := r.ListPoints(metrics.RPCClientCallDuration.Definition,
+			metrics.AttrServiceName.String("svc.ns"),
+			metrics.AttrNamespaceName.String("ns"),
+			metrics.AttrServiceMode.String(mode.String()))
+		require.Len(t, points, 2)
+		for _, point := range points {
+			assert.Equal(t, uint64(1), point.Count)
+		}
+	}
+}
+
 func TestRequestBodyIsNotSentToOctovigil(t *testing.T) {
 
 	ctx := context.Background()
@@ -325,7 +378,7 @@ func TestRequestBodyIsNotSentToOctovigil(t *testing.T) {
 
 	{
 		internalC := &tstInternalC{}
-		c := &Client{remoteC: &tstRemoteC{internalC: internalC}}
+		c := &Client{vCache: newTestVCache(corev1.Service_Spec_HTTP), remoteC: &tstRemoteC{internalC: internalC}}
 
 		req := newReq(pbutils.MapToStructMust(map[string]any{"model": "gpt"}))
 
@@ -343,7 +396,7 @@ func TestRequestBodyIsNotSentToOctovigil(t *testing.T) {
 
 	{
 		internalC := &tstInternalC{}
-		c := &Client{remoteC: &tstRemoteC{internalC: internalC}}
+		c := &Client{vCache: newTestVCache(corev1.Service_Spec_HTTP), remoteC: &tstRemoteC{internalC: internalC}}
 
 		req := newReq(nil)
 
@@ -432,7 +485,7 @@ func TestRemoteOmittedRequestContext(t *testing.T) {
 							}
 							return pbutils.Clone(ret).(*coctovigilv1.AuthenticateAndAuthorizeResponse), nil
 						}}
-						c := &Client{svcUID: "service", remoteC: &tstRemoteC{internalC: internal}}
+						c := &Client{svcUID: "service", vCache: newTestVCache(corev1.Service_Spec_HTTP), remoteC: &tstRemoteC{internalC: internal}}
 						resp, err := c.AuthenticateAndAuthorize(t.Context(), &AuthenticateAndAuthorizeRequest{
 							Request: &coctovigilv1.DownstreamRequest{Request: request},
 							Service: svc,
@@ -522,7 +575,7 @@ func TestRemoteAuthenticate(t *testing.T) {
 				}
 				return pbutils.Clone(tc.resp).(*coctovigilv1.AuthenticateAndAuthorizeResponse), nil
 			}}
-			c := &Client{svcUID: "service", remoteC: &tstRemoteC{internalC: internal}}
+			c := &Client{svcUID: "service", vCache: newTestVCache(corev1.Service_Spec_HTTP), remoteC: &tstRemoteC{internalC: internal}}
 			req := &AuthenticateAndAuthorizeRequest{
 				Request: &coctovigilv1.DownstreamRequest{Request: request},
 				Service: svc,

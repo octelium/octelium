@@ -23,6 +23,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -52,6 +53,30 @@ func TestOnExit(t *testing.T) {
 
 	runExitFns()
 	assert.Equal(t, []string{"second", "first"}, got)
+}
+
+func TestOnExitTimeout(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		startedAt := time.Now()
+		var isRun bool
+
+		OnExit(func(ctx context.Context) error {
+			assert.Nil(t, ctx.Err())
+			deadline, ok := ctx.Deadline()
+			assert.True(t, ok)
+			assert.Equal(t, exitTimeout, time.Until(deadline))
+			isRun = true
+			return nil
+		})
+		OnExit(func(ctx context.Context) error {
+			<-ctx.Done()
+			return ctx.Err()
+		})
+
+		runExitFns()
+		assert.True(t, isRun)
+		assert.Equal(t, exitTimeout, time.Since(startedAt))
+	})
 }
 
 func TestOnExitMainErr(t *testing.T) {

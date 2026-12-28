@@ -108,7 +108,7 @@ func (w *Watcher) checkInSync() {
 	w.mu.Lock()
 	defer w.mu.Unlock()
 
-	if !w.outOfSyncAt.IsZero() && !w.store.hasSnapshot() {
+	if !w.outOfSyncAt.IsZero() && w.store.isInSync() {
 		w.outOfSyncAt = time.Time{}
 	}
 }

@@ -35,8 +35,9 @@ const (
 )
 
 type logStats struct {
-	size    int64
-	pending atomic.Int64
+	size      int64
+	pending   atomic.Int64
+	exporting atomic.Int64
 
 	successSet     attribute.Set
 	queueFullSet   attribute.Set
@@ -59,26 +60,39 @@ func newLogStats(logType string, size int) *logStats {
 	}
 }
 
-func (s *logStats) onEnqueue(ctx context.Context) {
+func (s *logStats) onEnqueue(ctx context.Context) bool {
 	if s.pending.Add(1) <= s.size {
-		return
+		return true
 	}
 
 	s.pending.Add(-1)
 	metrics.LogRecords.AddSet(ctx, 1, s.queueFullSet)
+
+	return false
 }
 
 func (s *logStats) onDequeue(count int) {
 	s.pending.Add(-int64(count))
+	s.exporting.Add(int64(count))
 }
 
 func (s *logStats) onExport(ctx context.Context, count int, err error) {
+	if s.exporting.Add(-int64(count)) < 0 {
+		return
+	}
+
 	if err != nil {
 		metrics.LogRecords.AddSet(ctx, int64(count), s.exportErrorSet)
 		return
 	}
 
 	metrics.LogRecords.AddSet(ctx, int64(count), s.successSet)
+}
+
+func (s *logStats) onShutdown(ctx context.Context) {
+	if count := s.pending.Swap(0) + s.exporting.Swap(0); count > 0 {
+		metrics.LogRecords.AddSet(ctx, count, s.exportErrorSet)
+	}
 }
 
 type logQueue struct {
@@ -101,9 +115,21 @@ func newLogQueue(logType string, exporter sdklog.Exporter, opts ...sdklog.BatchP
 }
 
 func (q *logQueue) onEmit(ctx context.Context, record *sdklog.Record) error {
-	processor := q.getProcessor()
-	q.stats.onEnqueue(ctx)
-	return processor.OnEmit(ctx, record)
+	if !q.stats.onEnqueue(ctx) {
+		return nil
+	}
+
+	return q.getProcessor().OnEmit(ctx, record)
+}
+
+func (q *logQueue) shutdown(ctx context.Context) error {
+	defer q.stats.onShutdown(ctx)
+
+	return q.getProcessor().Shutdown(ctx)
+}
+
+func (q *logQueue) forceFlush(ctx context.Context) error {
+	return q.getProcessor().ForceFlush(ctx)
 }
 
 type logProcessor struct {
@@ -124,26 +150,26 @@ func (p *logProcessor) OnEmit(ctx context.Context, record *sdklog.Record) error 
 }
 
 func (p *logProcessor) Shutdown(ctx context.Context) error {
-	return p.doAll(func(processor *sdklog.BatchProcessor) error {
-		return processor.Shutdown(ctx)
+	return p.doAll(func(q *logQueue) error {
+		return q.shutdown(ctx)
 	})
 }
 
 func (p *logProcessor) ForceFlush(ctx context.Context) error {
-	return p.doAll(func(processor *sdklog.BatchProcessor) error {
-		return processor.ForceFlush(ctx)
+	return p.doAll(func(q *logQueue) error {
+		return q.forceFlush(ctx)
 	})
 }
 
-func (p *logProcessor) doAll(fn func(processor *sdklog.BatchProcessor) error) error {
+func (p *logProcessor) doAll(fn func(q *logQueue) error) error {
 	var wg sync.WaitGroup
 	var accessErr, componentErr error
 
 	wg.Go(func() {
-		accessErr = fn(p.access.getProcessor())
+		accessErr = fn(p.access)
 	})
 	wg.Go(func() {
-		componentErr = fn(p.component.getProcessor())
+		componentErr = fn(p.component)
 	})
 
 	wg.Wait()
