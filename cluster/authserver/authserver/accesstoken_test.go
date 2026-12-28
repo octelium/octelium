@@ -351,21 +351,6 @@ func TestReauthRateLimitExceeded(t *testing.T) {
 		})
 	}
 
-	for _, authentication := range lastAuthentications {
-		authentication.Info = &corev1.Session_Status_Authentication_Info{
-			Details: &corev1.Session_Status_Authentication_Info_Authenticator_{
-				Authenticator: &corev1.Session_Status_Authentication_Info_Authenticator{
-					Mode: corev1.Session_Status_Authentication_Info_Authenticator_STEP_UP,
-				},
-			},
-		}
-	}
-	assert.False(t, srv.reauthRateLimitExceeded(&corev1.Session{
-		Status: &corev1.Session_Status{
-			LastAuthentications: lastAuthentications,
-		},
-	}))
-
 	oldAuthentications := []*corev1.Session_Status_Authentication{}
 	for i := 0; i < maxAuthenticationsPerHour*2; i++ {
 		oldAuthentications = append(oldAuthentications, &corev1.Session_Status_Authentication{

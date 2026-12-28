@@ -188,7 +188,43 @@ func TestSessionAuthenticationHistory(t *testing.T) {
 	assert.Nil(t, sess.Status.Authentication.Info)
 }
 
-func TestAddStepUpAuthentication(t *testing.T) {
+func TestSetCurrAuthenticationAAL(t *testing.T) {
+	cc := &corev1.ClusterConfig{Spec: &corev1.ClusterConfig_Spec{}}
+	sess, err := sessionc.NewSession(t.Context(), &sessionc.CreateSessionOpts{
+		Usr:           &corev1.User{Metadata: &metav1.Metadata{Name: "user", Uid: vutils.UUIDv4()}, Spec: &corev1.User_Spec{Type: corev1.User_Spec_HUMAN}},
+		ClusterConfig: cc, SessType: corev1.Session_Status_CLIENTLESS, IsBrowser: true,
+		AuthenticationInfo: &corev1.Session_Status_Authentication_Info{
+			Type: corev1.Session_Status_Authentication_Info_IDENTITY_PROVIDER,
+			Aal:  corev1.Session_Status_Authentication_Info_AAL2,
+		},
+	})
+	assert.Nil(t, err)
+
+	for _, tc := range []struct {
+		typ      corev1.Session_Status_Authentication_Info_Type
+		aal      corev1.Session_Status_Authentication_Info_AAL
+		expected corev1.Session_Status_Authentication_Info_AAL
+	}{
+		{typ: corev1.Session_Status_Authentication_Info_AUTHENTICATOR, expected: corev1.Session_Status_Authentication_Info_AAL2},
+		{typ: corev1.Session_Status_Authentication_Info_REFRESH_TOKEN, expected: corev1.Session_Status_Authentication_Info_AAL2},
+		{typ: corev1.Session_Status_Authentication_Info_AUTHENTICATOR, expected: corev1.Session_Status_Authentication_Info_AAL2},
+		{typ: corev1.Session_Status_Authentication_Info_IDENTITY_PROVIDER,
+			aal: corev1.Session_Status_Authentication_Info_AAL1, expected: corev1.Session_Status_Authentication_Info_AAL1},
+		{typ: corev1.Session_Status_Authentication_Info_REFRESH_TOKEN, expected: corev1.Session_Status_Authentication_Info_AAL1},
+		{typ: corev1.Session_Status_Authentication_Info_IDENTITY_PROVIDER},
+		{typ: corev1.Session_Status_Authentication_Info_AUTHENTICATOR},
+	} {
+		sessionc.SetCurrAuthentication(&sessionc.SetCurrAuthenticationOpts{
+			Session: sess, ClusterConfig: cc,
+			AuthInfo: &corev1.Session_Status_Authentication_Info{Type: tc.typ, Aal: tc.aal},
+		})
+		assert.Equal(t, tc.typ, sess.Status.Authentication.Info.Type)
+		assert.Equal(t, tc.expected, sess.Status.Authentication.Info.Aal, tc.typ.String())
+	}
+	assert.Equal(t, corev1.Session_Status_Authentication_Info_AAL2, sess.Status.InitialAuthentication.Info.Aal)
+}
+
+func TestAddLastAuthentication(t *testing.T) {
 	cc := &corev1.ClusterConfig{Spec: &corev1.ClusterConfig_Spec{Ingress: &corev1.ClusterConfig_Spec_Ingress{UseForwardedForHeader: true}}}
 	sess, err := sessionc.NewSession(t.Context(), &sessionc.CreateSessionOpts{
 		Usr:           &corev1.User{Metadata: &metav1.Metadata{Name: "user", Uid: vutils.UUIDv4()}, Spec: &corev1.User_Spec{Type: corev1.User_Spec_HUMAN}},
@@ -201,7 +237,7 @@ func TestAddStepUpAuthentication(t *testing.T) {
 	const tpm = corev1.Authenticator_Status_TPM
 
 	add := func(uid string, typ corev1.Authenticator_Status_Type, isVerified bool) {
-		sessionc.AddStepUpAuthentication(&sessionc.SetCurrAuthenticationOpts{
+		sessionc.AddLastAuthentication(&sessionc.SetCurrAuthenticationOpts{
 			Session: sess, ClusterConfig: cc, ClientAddr: "8.8.8.8", UserAgent: "octelium-cli/1.2.3 linux",
 			AuthInfo: &corev1.Session_Status_Authentication_Info{
 				Type: corev1.Session_Status_Authentication_Info_AUTHENTICATOR,
@@ -231,6 +267,9 @@ func TestAddStepUpAuthentication(t *testing.T) {
 
 	current := pbutils.Clone(sess.Status.Authentication).(*corev1.Session_Status_Authentication)
 	add("fido", fido, true)
+	assert.NotEmpty(t, sess.Status.Authentication.TokenID)
+	assert.NotEqual(t, current.TokenID, sess.Status.Authentication.TokenID)
+	current.TokenID = sess.Status.Authentication.TokenID
 	assert.True(t, pbutils.IsEqual(current, sess.Status.Authentication))
 	assert.EqualValues(t, 2, sess.Status.TotalAuthentications)
 	assert.Len(t, sess.Status.LastAuthentications, 1)

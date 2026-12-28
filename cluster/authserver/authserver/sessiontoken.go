@@ -33,6 +33,7 @@ import (
 	"github.com/octelium/octelium/cluster/common/oscope"
 	"github.com/octelium/octelium/cluster/common/sessionc"
 	"github.com/octelium/octelium/cluster/common/vutils"
+	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	"github.com/octelium/octelium/pkg/common/opkce"
 	"github.com/octelium/octelium/pkg/common/pbutils"
@@ -57,8 +58,8 @@ func (s *server) generateSessionTokenResponse(ctx context.Context, sess *corev1.
 	}
 
 	ret := &authv1.SessionToken{
-		ExpiresIn:             umetav1.ToDuration(sess.Status.Authentication.AccessTokenDuration).ToSeconds(),
-		RefreshTokenExpiresIn: umetav1.ToDuration(sess.Status.Authentication.RefreshTokenDuration).ToSeconds(),
+		ExpiresIn:             getTokenExpiresIn(sess, sess.Status.Authentication.AccessTokenDuration),
+		RefreshTokenExpiresIn: getTokenExpiresIn(sess, sess.Status.Authentication.RefreshTokenDuration),
 		AccessToken:           accessToken,
 		RefreshToken:          refreshToken,
 	}
@@ -74,7 +75,7 @@ func (s *server) generateSessionTokenResponse(ctx context.Context, sess *corev1.
 			Domain:   s.domain,
 			Path:     "/",
 			SameSite: http.SameSiteLaxMode,
-			Expires:  time.Now().Add(umetav1.ToDuration(sess.Status.Authentication.AccessTokenDuration).ToGo()),
+			Expires:  getTokenExpiresAt(sess, sess.Status.Authentication.AccessTokenDuration),
 		}
 
 		refreshTokenCookie := &http.Cookie{
@@ -85,7 +86,7 @@ func (s *server) generateSessionTokenResponse(ctx context.Context, sess *corev1.
 			Domain:   s.domain,
 			Path:     "/",
 			SameSite: http.SameSiteLaxMode,
-			Expires:  time.Now().Add(umetav1.ToDuration(sess.Status.Authentication.RefreshTokenDuration).ToGo()),
+			Expires:  getTokenExpiresAt(sess, sess.Status.Authentication.RefreshTokenDuration),
 		}
 
 		if err := s.setCookiesGRPC(ctx, []*http.Cookie{
@@ -99,6 +100,14 @@ func (s *server) generateSessionTokenResponse(ctx context.Context, sess *corev1.
 	}
 
 	return ret, nil
+}
+
+func getTokenExpiresAt(sess *corev1.Session, duration *metav1.Duration) time.Time {
+	return sess.Status.Authentication.SetAt.AsTime().Add(umetav1.ToDuration(duration).ToGo())
+}
+
+func getTokenExpiresIn(sess *corev1.Session, duration *metav1.Duration) int64 {
+	return max(int64(time.Until(getTokenExpiresAt(sess, duration)).Round(time.Second).Seconds()), 1)
 }
 
 func (s *server) doAuthenticateWithAuthenticationToken(ctx context.Context, req *authv1.AuthenticateWithAuthenticationTokenRequest) (*authv1.SessionToken, error) {
@@ -608,8 +617,19 @@ func (s *server) doAuthenticateWithAuthenticator(ctx context.Context,
 		return nil, err
 	}
 
-	if authInfo.GetAuthenticator().Mode == corev1.Session_Status_Authentication_Info_Authenticator_STEP_UP {
-		s.addStepUpAuthenticationGRPC(ctx, sess, cc, authInfo)
+	res, err := s.getAvailableAuthenticators(ctx, sess, usr)
+	if err != nil {
+		return nil, err
+	}
+
+	if res.MainAuthenticator != nil &&
+		res.MainAuthenticator.Metadata.Uid != authInfo.GetAuthenticator().AuthenticatorRef.Uid {
+		if !ucorev1.ToSession(sess).HasValidAccessToken() {
+			attempt.SetReason(authevents.ReasonNotAllowed)
+			return nil, s.errPermissionDenied("The Session must be renewed via its main Authenticator")
+		}
+
+		s.addLastAuthenticationGRPC(ctx, sess, cc, authInfo)
 
 		if _, err := s.octeliumC.CoreC().UpdateSession(ctx, sess); err != nil {
 			return nil, grpcutils.InternalWithErr(err)
@@ -617,7 +637,7 @@ func (s *server) doAuthenticateWithAuthenticator(ctx context.Context,
 
 		attempt.Commit()
 
-		return &authv1.SessionToken{}, nil
+		return s.generateSessionTokenResponse(ctx, sess)
 	}
 
 	authn, err := s.octeliumC.CoreC().GetAuthenticator(ctx,

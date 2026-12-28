@@ -124,7 +124,7 @@ func finishTOTPRegistration(t *testing.T, sess *harness.AuthSession, authn *auth
 }
 
 func authenticateTOTP(t *testing.T,
-	sess *harness.AuthSession, authn *authv1.Authenticator, code string, isStepUp bool) (*authv1.SessionToken, error) {
+	sess *harness.AuthSession, authn *authv1.Authenticator, code string) (*authv1.SessionToken, error) {
 	t.Helper()
 
 	ctx, cancel := context.WithTimeout(t.Context(), propagationBudget)
@@ -133,7 +133,6 @@ func authenticateTOTP(t *testing.T,
 	begin, err := sess.C().AuthenticateAuthenticatorBegin(sess.Ctx(ctx),
 		&authv1.AuthenticateAuthenticatorBeginRequest{
 			AuthenticatorRef: authenticatorRef(authn),
-			IsStepUp:         isStepUp,
 		})
 	require.Nil(t, err, "could not begin the TOTP authentication")
 	require.NotNil(t, begin.ChallengeRequest)
@@ -234,15 +233,19 @@ func testAuthorizationStepUp(t *testing.T, h *harness.H) {
 	require.Equal(t, corev1.Session_Status_AUTHENTICATOR_ACTION_UNSET, session.Status.AuthenticatorAction)
 
 	token, err := authenticateTOTP(t, first, authn,
-		harness.TOTPCode(t, secret, harness.TOTPStep(time.Now())+1), true)
+		harness.TOTPCode(t, secret, harness.TOTPStep(time.Now())+1))
 	require.Nil(t, err)
-	require.Empty(t, token.AccessToken, "a step-up must not issue tokens")
-	require.Empty(t, token.RefreshToken, "a step-up must not issue tokens")
-	require.Equal(t, session.Status.Authentication.TokenID, first.Session(t).Status.Authentication.TokenID,
-		"a step-up must not replace the current authentication")
-	h.Eventually(t, "only the newly authenticated Session to pass the step-up", propagationBudget,
+	require.NotEmpty(t, token.AccessToken)
+	require.NotEmpty(t, token.RefreshToken)
+	first.SetToken(token)
+	require.NotEqual(t, session.Status.Authentication.TokenID, first.Session(t).Status.Authentication.TokenID,
+		"the authentication must rotate the tokens")
+	h.Eventually(t, "only the new token of the authenticated Session to pass the step-up", propagationBudget,
 		func(ctx context.Context) error {
-			if err := check(ctx, before, "/", http.StatusOK); err != nil {
+			if err := check(ctx, token.AccessToken, "/", http.StatusOK); err != nil {
+				return err
+			}
+			if err := check(ctx, before, "/", http.StatusUnauthorized); err != nil {
 				return err
 			}
 			return checkAll(ctx, "/", http.StatusForbidden, other, workload)
@@ -254,7 +257,7 @@ func testAuthorizationStepUp(t *testing.T, h *harness.H) {
 		&authv1.AuthenticateWithRefreshTokenRequest{})
 	require.Nil(t, err)
 	require.NotEmpty(t, refreshed.AccessToken)
-	require.True(t, before != refreshed.AccessToken, "the refresh must rotate the access token")
+	require.True(t, token.AccessToken != refreshed.AccessToken, "the refresh must rotate the access token")
 	first.SetToken(refreshed)
 	h.Eventually(t, "the refreshed Session to keep its recent TOTP authentication", propagationBudget,
 		func(ctx context.Context) error {
@@ -388,7 +391,7 @@ func testAuthenticatorAuthentication(t *testing.T, h *harness.H) {
 
 	code := harness.TOTPCode(t, secret, harness.TOTPStep(time.Now())+1)
 
-	tkn, err := authenticateTOTP(t, sess, authn, code, false)
+	tkn, err := authenticateTOTP(t, sess, authn, code)
 	require.Nil(t, err, "could not authenticate with the registered TOTP Authenticator")
 	require.NotEmpty(t, tkn.AccessToken)
 	require.NotEmpty(t, tkn.RefreshToken)
@@ -407,14 +410,14 @@ func testAuthenticatorAuthentication(t *testing.T, h *harness.H) {
 	assert.Equal(t, before.Status.TotalAuthentications+1, after.Status.TotalAuthentications)
 
 	t.Run("ReplayRejected", func(t *testing.T) {
-		_, err := authenticateTOTP(t, sess, authn, code, false)
+		_, err := authenticateTOTP(t, sess, authn, code)
 		require.NotNil(t, err, "a TOTP code must not be accepted a second time")
 		assert.True(t, grpcerr.IsPermissionDenied(err),
 			"a replayed TOTP code returned an unexpected error: %+v", err)
 	})
 
 	t.Run("InvalidCodeRejected", func(t *testing.T) {
-		_, err := authenticateTOTP(t, sess, authn, wrongTOTPCode(code), false)
+		_, err := authenticateTOTP(t, sess, authn, wrongTOTPCode(code))
 		require.NotNil(t, err, "an invalid TOTP code must not authenticate")
 		assert.True(t, grpcerr.IsPermissionDenied(err),
 			"an invalid TOTP code returned an unexpected error: %+v", err)
@@ -533,9 +536,10 @@ func testAuthenticatorAccess(t *testing.T, h *harness.H) {
 		assert.True(t, grpcerr.IsPermissionDenied(err),
 			"deleting an Authenticator returned an unexpected error: %+v", err)
 
-		_, err = authenticateTOTP(t, sess, authn,
-			harness.TOTPCode(t, secret, harness.TOTPStep(time.Now())+1), true)
+		tkn, err := authenticateTOTP(t, sess, authn,
+			harness.TOTPCode(t, secret, harness.TOTPStep(time.Now())+1))
 		require.Nil(t, err, "could not authenticate with the TOTP Authenticator")
+		sess.SetToken(tkn)
 
 		_, err = sess.C().DeleteAuthenticator(sess.Ctx(t.Context()),
 			&metav1.DeleteOptions{Uid: authn.Metadata.Uid})

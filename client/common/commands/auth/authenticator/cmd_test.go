@@ -31,28 +31,15 @@ import (
 
 type testAuthServer struct {
 	authv1.UnimplementedMainServiceServer
-	stepUpAuthenticators []*authv1.Authenticator
-	authenticator        *authv1.Authenticator
-	begins               []*authv1.AuthenticateAuthenticatorBeginRequest
-	beginErr             codes.Code
+	available *authv1.GetAvailableAuthenticatorResponse
 }
 
 func (s *testAuthServer) GetAvailableAuthenticator(ctx context.Context,
 	req *authv1.GetAvailableAuthenticatorRequest) (*authv1.GetAvailableAuthenticatorResponse, error) {
-	if !req.IsStepUp {
-		return nil, status.Error(codes.InvalidArgument, "not a step-up")
+	if s.available == nil {
+		return nil, status.Error(codes.Unimplemented, "")
 	}
-	return &authv1.GetAvailableAuthenticatorResponse{AvailableAuthenticators: s.stepUpAuthenticators}, nil
-}
-
-func (s *testAuthServer) GetAuthenticator(ctx context.Context, req *metav1.GetOptions) (*authv1.Authenticator, error) {
-	return s.authenticator, nil
-}
-
-func (s *testAuthServer) AuthenticateAuthenticatorBegin(ctx context.Context,
-	req *authv1.AuthenticateAuthenticatorBeginRequest) (*authv1.AuthenticateAuthenticatorBeginResponse, error) {
-	s.begins = append(s.begins, req)
-	return nil, status.Error(s.beginErr, "begin failed")
+	return s.available, nil
 }
 
 func newTestClient(t *testing.T, srv *testAuthServer) authv1.MainServiceClient {
@@ -80,77 +67,45 @@ func newTestAuthenticator(name string, typ authv1.Authenticator_Status_Type) *au
 	}
 }
 
-func TestIsStepUp(t *testing.T) {
-	totp := newTestAuthenticator("totp", authv1.Authenticator_Status_TOTP)
-	fido := newTestAuthenticator("fido", authv1.Authenticator_Status_FIDO)
-	tpm := newTestAuthenticator("tpm", authv1.Authenticator_Status_TPM)
-
-	for _, tc := range []struct {
-		name      string
-		authn     *authv1.Authenticator
-		mainAuthn *authv1.Authenticator
-		isStepUp  bool
-	}{
-		{"no main Authenticator", totp, nil, false},
-		{"main Authenticator", totp, totp, false},
-		{"TOTP with a main TPM", totp, tpm, true},
-		{"FIDO with a main TPM", fido, tpm, true},
-		{"main TPM", tpm, tpm, false},
-		{"TPM with another main Authenticator", tpm, totp, false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			assert.Equal(t, tc.isStepUp, isStepUp(tc.authn, tc.mainAuthn))
-		})
-	}
-}
-
-func TestGetAuthenticator(t *testing.T) {
+func TestGetAuthenticatorRef(t *testing.T) {
 	totp := newTestAuthenticator("totp", authv1.Authenticator_Status_TOTP)
 	other := newTestAuthenticator("other", authv1.Authenticator_Status_TOTP)
 	tpm := newTestAuthenticator("tpm", authv1.Authenticator_Status_TPM)
 
+	newAvailable := func(mainAuthn *authv1.Authenticator, authns ...*authv1.Authenticator) *authv1.GetAvailableAuthenticatorResponse {
+		return &authv1.GetAvailableAuthenticatorResponse{
+			MainAuthenticator:       mainAuthn,
+			AvailableAuthenticators: authns,
+		}
+	}
+
 	for _, tc := range []struct {
 		name      string
 		arg       string
-		available []*authv1.Authenticator
-		mainAuthn *authv1.Authenticator
+		available *authv1.GetAvailableAuthenticatorResponse
 		expected  string
 		err       string
 	}{
-		{name: "by name", arg: "other", available: []*authv1.Authenticator{totp}, expected: "other"},
-		{name: "only one", available: []*authv1.Authenticator{totp}, mainAuthn: tpm, expected: "totp"},
-		{name: "main", mainAuthn: tpm, expected: "tpm"},
-		{name: "none", err: "No available Authenticator"},
-		{name: "many", available: []*authv1.Authenticator{totp, other}, err: "more than one available Authenticator"},
+		{name: "by name", arg: "other", expected: "other"},
+		{name: "only one", available: newAvailable(nil, totp), expected: "totp"},
+		{name: "main TPM", available: newAvailable(tpm, tpm), expected: "tpm"},
+		{name: "TOTP with a main TPM", available: newAvailable(tpm, tpm, totp), expected: "totp"},
+		{name: "TOTP with a TPM", available: newAvailable(nil, tpm, totp), expected: "totp"},
+		{name: "none", available: newAvailable(nil), err: "No available Authenticator"},
+		{name: "other TPM", available: newAvailable(nil, tpm), err: "No available Authenticator"},
+		{name: "many", available: newAvailable(tpm, tpm, totp, other), err: "more than one available Authenticator"},
+		{name: "unimplemented", err: "Unimplemented"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Setenv("DEBIAN_FRONTEND", "noninteractive")
-			c := newTestClient(t, &testAuthServer{stepUpAuthenticators: tc.available, authenticator: other})
-			authn, err := getAuthenticator(t.Context(), c, tc.arg, tc.mainAuthn)
+			ref, err := getAuthenticatorRef(t.Context(), newTestClient(t, &testAuthServer{available: tc.available}), tc.arg)
 			if tc.err != "" {
 				assert.ErrorContains(t, err, tc.err)
 				return
 			}
 			require.NoError(t, err)
-			assert.Equal(t, tc.expected, authn.Metadata.Name)
+			assert.Equal(t, tc.expected, ref.Name)
 		})
-	}
-}
-
-func TestDoAuthenticateBegin(t *testing.T) {
-	for _, isStepUp := range []bool{false, true} {
-		for _, code := range []codes.Code{codes.AlreadyExists, codes.PermissionDenied} {
-			srv := &testAuthServer{
-				authenticator: newTestAuthenticator("totp", authv1.Authenticator_Status_TOTP),
-				beginErr:      code,
-			}
-			tkn, err := doAuthenticate(t.Context(), newTestClient(t, srv), &metav1.ObjectReference{Name: "totp"}, isStepUp)
-			assert.Nil(t, tkn)
-			assert.Equal(t, code == codes.AlreadyExists, err == nil, "%+v", err)
-			require.Len(t, srv.begins, 1)
-			assert.Equal(t, isStepUp, srv.begins[0].IsStepUp)
-			assert.Equal(t, "totp", srv.begins[0].AuthenticatorRef.Uid)
-		}
 	}
 }
 

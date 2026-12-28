@@ -174,6 +174,15 @@ func (s *server) redirectToLogin(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, murl.String(), http.StatusSeeOther)
 }
 
+func (s *server) redirectToLoginWithoutStepUp(w http.ResponseWriter, r *http.Request) {
+	murl, _ := url.Parse(fmt.Sprintf("%s/login", s.rootURL))
+	q := r.URL.Query()
+	q.Del("octelium_step_up")
+	q.Del("octelium_step_up_user_verification")
+	murl.RawQuery = q.Encode()
+	http.Redirect(w, r, murl.String(), http.StatusSeeOther)
+}
+
 func (s *server) redirectToAuthenticatorAuthenticate(w http.ResponseWriter, r *http.Request) {
 	murl, _ := url.Parse(fmt.Sprintf("%s/authenticators/authenticate", s.rootURL))
 	murl.RawQuery = r.URL.RawQuery

@@ -830,8 +830,10 @@ func (s *server) handleAuthSuccess(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	isStepUp := r.URL.Query().Get("octelium_step_up") != ""
+
 	if ucorev1.ToSession(sess).ShouldRefresh() {
-		s.redirectToLogin(w, r)
+		s.redirectToLoginWithoutStepUp(w, r)
 		return
 	}
 
@@ -845,7 +847,8 @@ func (s *server) handleAuthSuccess(w http.ResponseWriter, r *http.Request) {
 	redirectURL := r.URL.Query().Get("redirect")
 	zap.L().Debug("handleAuthSuccess req", zap.String("redirectURL", redirectURL))
 
-	if sess.Status.Authentication != nil &&
+	if !isStepUp &&
+		sess.Status.Authentication != nil &&
 		sess.Status.Authentication.Info != nil &&
 		sess.Status.Authentication.Info.GetAuthenticator() != nil {
 		zap.L().Debug("Starting loadAuthenticatorCallbackState")
@@ -1049,7 +1052,14 @@ func (s *server) handleAuthenticatorAuthenticate(w http.ResponseWriter, r *http.
 		return
 	}
 
-	if !ucorev1.ToSession(sess).ShouldRefresh() && r.URL.Query().Get("octelium_step_up") == "" {
+	isStepUp := r.URL.Query().Get("octelium_step_up") != ""
+
+	if isStepUp && !ucorev1.ToSession(sess).HasValidAccessToken() {
+		s.redirectToLoginWithoutStepUp(w, r)
+		return
+	}
+
+	if !ucorev1.ToSession(sess).ShouldRefresh() && !isStepUp {
 		s.redirectToDefaultService(w, r)
 		return
 	}

@@ -245,9 +245,9 @@ func (s *server) setCurrAuthenticationGRPC(ctx context.Context, sess *corev1.Ses
 		grpcutils.GetHeaderValueMust(ctx, vutils.GetDownstreamIPHeaderCanonical()))
 }
 
-func (s *server) addStepUpAuthenticationGRPC(ctx context.Context,
+func (s *server) addLastAuthenticationGRPC(ctx context.Context,
 	sess *corev1.Session, cc *corev1.ClusterConfig, authInfo *corev1.Session_Status_Authentication_Info) {
-	sessionc.AddStepUpAuthentication(&sessionc.SetCurrAuthenticationOpts{
+	sessionc.AddLastAuthentication(&sessionc.SetCurrAuthenticationOpts{
 		Session:       sess,
 		ClusterConfig: cc,
 		AuthInfo:      authInfo,

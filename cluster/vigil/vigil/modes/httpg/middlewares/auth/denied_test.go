@@ -21,6 +21,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/octelium/octelium/apis/main/corev1"
@@ -735,6 +736,7 @@ func TestAuthenticatorMessages(t *testing.T) {
 		name            string
 		reason          *corev1.AccessLog_Entry_Common_Reason
 		unauthenticated bool
+		isBrowser       bool
 		message         string
 	}{
 		{name: "Authentication", reason: &corev1.AccessLog_Entry_Common_Reason{
@@ -743,7 +745,10 @@ func TestAuthenticatorMessages(t *testing.T) {
 		{name: "Registration", reason: &corev1.AccessLog_Entry_Common_Reason{
 			Type: corev1.AccessLog_Entry_Common_Reason_AUTHENTICATOR_REGISTRATION_REQUIRED,
 		}, message: "Octelium: Authenticator registration is required"},
-		{name: "StepUp", reason: newStepUpReason(corev1.Authenticator_Status_TOTP), message: authentication},
+		{name: "StepUp", reason: newStepUpReason(corev1.Authenticator_Status_TOTP),
+			message: authentication + ". Run `octelium auth authenticator`"},
+		{name: "StepUpBrowser", reason: newStepUpReason(corev1.Authenticator_Status_TOTP), isBrowser: true,
+			message: authentication},
 		{name: "StepUpUnsupported", reason: newStepUpUnsupportedReason(),
 			message: "Octelium: Authenticator authentication is required but this Session does not support it"},
 		{name: "Unauthenticated", reason: newStepUpReason(corev1.Authenticator_Status_TOTP), unauthenticated: true},
@@ -762,6 +767,9 @@ func TestAuthenticatorMessages(t *testing.T) {
 					Service:         &corev1.Service{Spec: &corev1.Service_Spec{Mode: mode}},
 					IsAuthenticated: !tc.unauthenticated,
 					DecisionReason:  tc.reason,
+					DownstreamInfo: &corev1.RequestContext{
+						Session: &corev1.Session{Status: &corev1.Session_Status{IsBrowser: tc.isBrowser}},
+					},
 				})
 
 				message := rw.Header().Get("Grpc-Message") + rw.Body.String()
@@ -769,6 +777,7 @@ func TestAuthenticatorMessages(t *testing.T) {
 					assert.NotContains(t, message, "Authenticator", "%s", mode)
 				} else {
 					assert.Contains(t, message, tc.message, "%s", mode)
+					assert.Equal(t, strings.Contains(tc.message, "Run"), strings.Contains(message, "Run"), "%s", mode)
 				}
 			}
 		})

@@ -566,17 +566,19 @@ func TestDeviceAuthenticatorProof(t *testing.T) {
 	})
 
 	t.Run("OtherAuthenticatorIsNoProof", func(t *testing.T) {
-		totpAuthn := createTstDeviceAuthenticator(t, srv, usrT, corev1.Authenticator_Status_TOTP, nil, nil)
-
 		c := newTstDeviceSession(t, srv, usrT, nil)
 		c.registerDevice(t, info)
+		totpAuthn, secret := newTstTOTP(t, c)
 
-		_, err := srv.doAuthenticateAuthenticatorBegin(c.ctx(), &authv1.AuthenticateAuthenticatorBeginRequest{
-			AuthenticatorRef: umetav1.GetObjectReference(totpAuthn),
-		})
+		before := c.session(t)
+		assert.Nil(t, authenticateTstTOTP(t, c, totpAuthn, secret))
+		assertWithheld(t, c)
+		checkTstNotRenewed(t, c, before, totpAuthn)
+		assert.Nil(t, c.session(t).Status.DeviceProof)
+
+		_, err := srv.doAuthenticateWithRefreshToken(c.ctx(), &authv1.AuthenticateWithRefreshTokenRequest{})
 		assert.NotNil(t, err)
 		assert.True(t, grpcerr.IsPermissionDenied(err), "%+v", err)
-		assertWithheld(t, c)
 	})
 
 	t.Run("ProofAttachesDevice", func(t *testing.T) {

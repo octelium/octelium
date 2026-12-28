@@ -239,9 +239,7 @@ func (s *server) reauthRateLimitExceeded(sess *corev1.Session) bool {
 	now := time.Now()
 
 	for _, auth := range sess.Status.LastAuthentications {
-		if auth == nil || auth.SetAt == nil || !auth.SetAt.IsValid() ||
-			auth.Info.GetAuthenticator().GetMode() ==
-				corev1.Session_Status_Authentication_Info_Authenticator_STEP_UP {
+		if auth == nil || auth.SetAt == nil || !auth.SetAt.IsValid() {
 			continue
 		}
 

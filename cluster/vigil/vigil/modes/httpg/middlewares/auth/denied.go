@@ -260,6 +260,11 @@ func getUnauthorizedMessage(reqCtx *middlewares.RequestContext, message string) 
 		return message
 	}
 
+	if reqCtx.DecisionReason.GetType() == corev1.AccessLog_Entry_Common_Reason_STEP_UP_REQUIRED &&
+		reqCtx.DownstreamInfo.GetSession().GetStatus().GetIsBrowser() {
+		return "Octelium: Authenticator authentication is required"
+	}
+
 	if ret := vigilutils.GetAuthenticatorMessage(reqCtx.DecisionReason); ret != "" {
 		return ret
 	}

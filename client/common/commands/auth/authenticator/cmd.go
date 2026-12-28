@@ -67,53 +67,48 @@ func doCmd(cmd *cobra.Command, args []string) error {
 	}
 	defer c.Close()
 
-	resp, err := c.C().GetAvailableAuthenticator(ctx, &authv1.GetAvailableAuthenticatorRequest{})
-	if err != nil && !grpcerr.IsUnimplemented(err) {
-		return err
-	}
-	mainAuthn := resp.GetMainAuthenticator()
-
-	authn, err := getAuthenticator(ctx, c.C(), i.FirstArg(), mainAuthn)
+	authnRef, err := getAuthenticatorRef(ctx, c.C(), i.FirstArg())
 	if err != nil {
 		return err
 	}
 
-	if !isStepUp(authn, mainAuthn) {
-		return DoAuthenticate(ctx, i.Domain, c, umetav1.GetObjectReference(authn))
-	}
-
-	_, err = doAuthenticate(ctx, c.C(), umetav1.GetObjectReference(authn), true)
-	return err
+	return DoAuthenticate(ctx, i.Domain, c, authnRef)
 }
 
-func isStepUp(authn, mainAuthn *authv1.Authenticator) bool {
-	return mainAuthn != nil && mainAuthn.Metadata.Uid != authn.Metadata.Uid &&
-		authn.Status.Type != authv1.Authenticator_Status_TPM
-}
-
-func getAuthenticator(ctx context.Context, c authv1.MainServiceClient,
-	name string, mainAuthn *authv1.Authenticator) (*authv1.Authenticator, error) {
+func getAuthenticatorRef(ctx context.Context,
+	c authv1.MainServiceClient, name string) (*metav1.ObjectReference, error) {
 	if name != "" {
-		return c.GetAuthenticator(ctx, &metav1.GetOptions{Name: name})
+		return &metav1.ObjectReference{
+			Name: name,
+		}, nil
 	}
 
-	resp, err := c.GetAvailableAuthenticator(ctx, &authv1.GetAvailableAuthenticatorRequest{
-		IsStepUp: true,
-	})
+	resp, err := c.GetAvailableAuthenticator(ctx, &authv1.GetAvailableAuthenticatorRequest{})
 	if err != nil {
 		return nil, err
 	}
 
-	switch len(resp.AvailableAuthenticators) {
+	var authns []*authv1.Authenticator
+	for _, authn := range resp.AvailableAuthenticators {
+		if authn.Status.Type != authv1.Authenticator_Status_TPM {
+			authns = append(authns, authn)
+		}
+	}
+
+	switch len(authns) {
 	case 0:
-		if mainAuthn != nil {
-			return mainAuthn, nil
+		if resp.MainAuthenticator != nil {
+			return umetav1.GetObjectReference(resp.MainAuthenticator), nil
 		}
 		return nil, errors.Errorf("No available Authenticator. Register a TOTP Authenticator first")
 	case 1:
-		return resp.AvailableAuthenticators[0], nil
+		return umetav1.GetObjectReference(authns[0]), nil
 	default:
-		return selectAuthenticator(resp.AvailableAuthenticators)
+		authn, err := selectAuthenticator(authns)
+		if err != nil {
+			return nil, err
+		}
+		return umetav1.GetObjectReference(authn), nil
 	}
 }
 
@@ -149,49 +144,47 @@ func getAuthenticatorLabel(authn *authv1.Authenticator) string {
 }
 
 func DoAuthenticate(ctx context.Context, domain string, c *authc.Client, authnRef *metav1.ObjectReference) error {
-	sessToken, err := doAuthenticate(ctx, c.C(), authnRef, false)
-	if err != nil || sessToken == nil {
-		return err
-	}
 
-	return cliutils.GetDBFromCtx(ctx).SetSessionToken(domain, sessToken)
-}
-
-func doAuthenticate(ctx context.Context, c authv1.MainServiceClient,
-	authnRef *metav1.ObjectReference, isStepUp bool) (*authv1.SessionToken, error) {
-
-	authn, err := c.GetAuthenticator(ctx, &metav1.GetOptions{
+	authn, err := c.C().GetAuthenticator(ctx, &metav1.GetOptions{
 		Name: authnRef.Name,
 		Uid:  authnRef.Uid,
 	})
 	if err != nil {
-		return nil, err
+		return err
 	}
 
 	if !authn.Status.IsRegistered {
-		return nil, errors.Errorf("The Authenticator is not registered")
+		return errors.Errorf("The Authenticator is not registered")
 	}
 
 	authenticatorRef := umetav1.GetObjectReference(authn)
 
-	beginResp, err := c.AuthenticateAuthenticatorBegin(ctx, &authv1.AuthenticateAuthenticatorBeginRequest{
+	beginResp, err := c.C().AuthenticateAuthenticatorBegin(ctx, &authv1.AuthenticateAuthenticatorBeginRequest{
 		AuthenticatorRef: authenticatorRef,
-		IsStepUp:         isStepUp,
 	})
 	if err != nil {
 		if grpcerr.AlreadyExists(err) {
-			return nil, nil
+			return nil
 		}
-		return nil, err
+		return err
 	}
 
 	resp, err := authcommon.Authenticate(ctx, beginResp.ChallengeRequest)
 	if err != nil {
-		return nil, err
+		return err
 	}
 
-	return c.AuthenticateWithAuthenticator(ctx, &authv1.AuthenticateWithAuthenticatorRequest{
+	sessToken, err := c.C().AuthenticateWithAuthenticator(ctx, &authv1.AuthenticateWithAuthenticatorRequest{
 		AuthenticatorRef:  authenticatorRef,
 		ChallengeResponse: resp,
 	})
+	if err != nil {
+		return err
+	}
+
+	if err := cliutils.GetDBFromCtx(ctx).SetSessionToken(domain, sessToken); err != nil {
+		return err
+	}
+
+	return nil
 }

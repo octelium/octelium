@@ -434,6 +434,12 @@ func SetCurrAuthentication(o *SetCurrAuthenticationOpts) {
 	resp.AccessTokenDuration = sess.Status.InitialAuthentication.AccessTokenDuration
 	resp.RefreshTokenDuration = sess.Status.InitialAuthentication.RefreshTokenDuration
 
+	switch resp.GetInfo().GetType() {
+	case corev1.Session_Status_Authentication_Info_AUTHENTICATOR,
+		corev1.Session_Status_Authentication_Info_REFRESH_TOKEN:
+		resp.Info.Aal = sess.Status.Authentication.GetInfo().GetAal()
+	}
+
 	if sess.Status.Authentication != nil {
 		prependToLastAuthentications(sess,
 			pbutils.Clone(sess.Status.Authentication).(*corev1.Session_Status_Authentication))
@@ -443,9 +449,12 @@ func SetCurrAuthentication(o *SetCurrAuthenticationOpts) {
 	sess.Status.TotalAuthentications = sess.Status.TotalAuthentications + 1
 }
 
-func AddStepUpAuthentication(o *SetCurrAuthenticationOpts) {
-	prependToLastAuthentications(o.Session, newAuthentication(o))
-	o.Session.Status.TotalAuthentications = o.Session.Status.TotalAuthentications + 1
+func AddLastAuthentication(o *SetCurrAuthenticationOpts) {
+	sess := o.Session
+
+	prependToLastAuthentications(sess, newAuthentication(o))
+	sess.Status.Authentication.TokenID = vutils.UUIDv4()
+	sess.Status.TotalAuthentications = sess.Status.TotalAuthentications + 1
 }
 
 func newAuthentication(o *SetCurrAuthenticationOpts) *corev1.Session_Status_Authentication {

@@ -106,7 +106,6 @@ const TOTP = (props: {
       await c.authenticateAuthenticatorBegin(
         Auth.AuthenticateAuthenticatorBeginRequest.create({
           authenticatorRef: getResourceRef(authn),
-          isStepUp: !!getStepUpTypes(query),
         }),
       );
 
@@ -183,8 +182,6 @@ const Fido = (props: {
       const { response } = await c.authenticateAuthenticatorBegin(
         Auth.AuthenticateAuthenticatorBeginRequest.create({
           authenticatorRef: getResourceRef(authn),
-          isStepUp: !!getStepUpTypes(query),
-          requireUserVerification: isStepUpUserVerification(query),
         }),
       );
 
@@ -195,6 +192,9 @@ const Fido = (props: {
       const publicKey = PublicKeyCredential.parseRequestOptionsFromJSON(
         JSON.parse(response.challengeRequest.type.fido.request),
       );
+      if (isStepUpUserVerification(query)) {
+        publicKey.userVerification = "required";
+      }
       const credential = (await navigator.credentials.get({
         publicKey,
       })) as PublicKeyCredential;
@@ -577,19 +577,17 @@ const getDevAuthenticators = () => {
 };
 
 export const WithAuthenticators = (props: {
-  isStepUp?: boolean;
   children: (data: Auth.GetAvailableAuthenticatorResponse) => React.ReactNode;
 }) => {
-  const { isStepUp = false } = props;
   const c = getClientAuth();
 
   const { isError, isLoading, data, refetch } = useQuery({
-    queryKey: ["getAvailableAuthenticator", isStepUp],
+    queryKey: ["getAvailableAuthenticator"],
     queryFn: async () => {
       if (isDev()) {
         return getDevAuthenticators();
       }
-      const { response } = await c.getAvailableAuthenticator({ isStepUp });
+      const { response } = await c.getAvailableAuthenticator({});
       return response;
     },
   });
@@ -772,7 +770,7 @@ const Page = () => {
   return (
     <>
       <title>Authenticate with an Authenticator - Octelium</title>
-      <WithAuthenticators isStepUp={!!getStepUpTypes(query)}>
+      <WithAuthenticators>
         {(data) => {
           const resp = filterStepUpAuthenticators(data, query);
 

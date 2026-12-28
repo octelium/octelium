@@ -71,10 +71,6 @@ func getAttemptIdentityProvider(idp *corev1.IdentityProvider) *corev1.Session_St
 
 func getSessionAuthenticatorMode(sess *corev1.Session,
 	authn *corev1.Authenticator) corev1.Session_Status_Authentication_Info_Authenticator_Mode {
-	if authn.Status.AuthenticationAttempt.GetIsStepUp() {
-		return corev1.Session_Status_Authentication_Info_Authenticator_STEP_UP
-	}
-
 	switch sess.Status.AuthenticatorAction {
 	case corev1.Session_Status_AUTHENTICATION_REQUIRED,
 		corev1.Session_Status_AUTHENTICATION_RECOMMENDED:

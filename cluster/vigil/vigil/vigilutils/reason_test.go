@@ -17,6 +17,7 @@
 package vigilutils
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/octelium/octelium/apis/main/corev1"
@@ -42,6 +43,8 @@ func TestGetAuthenticatorMessage(t *testing.T) {
 			corev1.AccessLog_Entry_Common_Reason_STEP_UP_UNSUPPORTED:
 			assert.Contains(t, message, "Octelium: Authenticator", reason.Type.String())
 			assert.Equal(t, message, GetUnauthorizedMessage(reason))
+			assert.Equal(t, reason.Type == corev1.AccessLog_Entry_Common_Reason_STEP_UP_REQUIRED,
+				strings.Contains(message, "octelium auth authenticator"))
 		default:
 			assert.Empty(t, message, reason.Type.String())
 			assert.Equal(t, unauthorized, GetUnauthorizedMessage(reason))

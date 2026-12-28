@@ -22,9 +22,10 @@ func GetAuthenticatorMessage(reason *corev1.AccessLog_Entry_Common_Reason) strin
 	switch reason.GetType() {
 	case corev1.AccessLog_Entry_Common_Reason_AUTHENTICATOR_REGISTRATION_REQUIRED:
 		return "Octelium: Authenticator registration is required"
-	case corev1.AccessLog_Entry_Common_Reason_AUTHENTICATOR_AUTHENTICATION_REQUIRED,
-		corev1.AccessLog_Entry_Common_Reason_STEP_UP_REQUIRED:
+	case corev1.AccessLog_Entry_Common_Reason_AUTHENTICATOR_AUTHENTICATION_REQUIRED:
 		return "Octelium: Authenticator authentication is required"
+	case corev1.AccessLog_Entry_Common_Reason_STEP_UP_REQUIRED:
+		return "Octelium: Authenticator authentication is required. Run `octelium auth authenticator`"
 	case corev1.AccessLog_Entry_Common_Reason_STEP_UP_UNSUPPORTED:
 		return "Octelium: Authenticator authentication is required but this Session does not support it"
 	default:

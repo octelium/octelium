@@ -249,6 +249,49 @@ const beginRequest = async (page: Page) => {
   );
 };
 
+const respond = (page: Page, method: string, message: Uint8Array) => {
+  const frame = (flag: number, data: Uint8Array) => {
+    const header = Buffer.alloc(5);
+    header.writeUInt8(flag);
+    header.writeUInt32BE(data.length, 1);
+    return Buffer.concat([header, data]);
+  };
+  return page.route(`**/octelium.api.main.auth.v1.MainService/${method}`, (route) =>
+    route.fulfill({
+      status: 200,
+      contentType: "application/grpc-web+proto",
+      body: Buffer.concat([frame(0, message), frame(0x80, Buffer.from("grpc-status: 0\r\n"))]),
+    }),
+  );
+};
+
+const userVerification = async (page: Page, path: string) => {
+  await failRequests(page);
+  await respond(
+    page,
+    "AuthenticateAuthenticatorBegin",
+    Auth.AuthenticateAuthenticatorBeginResponse.toBinary(
+      Auth.AuthenticateAuthenticatorBeginResponse.create({
+        challengeRequest: {
+          type: {
+            oneofKind: "fido",
+            fido: { request: JSON.stringify({ challenge: "AAAA", userVerification: "preferred" }) },
+          },
+        },
+      }),
+    ),
+  );
+  await page.addInitScript(() => {
+    navigator.credentials.get = async (options) => {
+      document.title = `verification ${options?.publicKey?.userVerification}`;
+      return null;
+    };
+  });
+  await load(page, path, { main: "fido-1" });
+  await expect(page).toHaveTitle(/^verification /);
+  return (await page.title()).split(" ")[1];
+};
+
 test("lists the Authenticators accepted by the step-up", async ({ page }) => {
   await load(page, stepUpURL("authenticate", { octelium_step_up: "FIDO,TOTP" }));
   await expect(heading(page, "Verify your identity")).toBeVisible();
@@ -261,11 +304,8 @@ test("lists the Authenticators accepted by the step-up", async ({ page }) => {
 test("starts the only Authenticator accepted by the step-up", async ({ page }) => {
   await failRequests(page);
   const request = beginRequest(page);
-  await load(page, stepUpURL("authenticate", {
-    octelium_step_up: "FIDO,TPM",
-    octelium_step_up_user_verification: "true",
-  }));
-  expect(await request).toMatchObject({ isStepUp: true, requireUserVerification: true });
+  await load(page, stepUpURL("authenticate", { octelium_step_up: "FIDO,TPM" }));
+  expect((await request).authenticatorRef?.name).toBe("fido-1");
   await expect(page.locator("header")).toContainText("My FIDO Key");
   await expect(page.getByText("Google Authenticator", { exact: true })).toHaveCount(0);
 });
@@ -276,14 +316,18 @@ test("steps up with another Authenticator than the main one", async ({ page }) =
   await load(page, stepUpURL("authenticate", { octelium_step_up: "TOTP" }), { main: "fido-1" });
   await expect(page.locator("header")).toContainText("Google Authenticator");
   await page.keyboard.type("123456");
-  expect(await request).toMatchObject({ isStepUp: true, requireUserVerification: false });
+  expect((await request).authenticatorRef?.name).toBe("totp-1");
 });
 
-test("does not step up without a step-up query", async ({ page }) => {
-  await failRequests(page);
-  const request = beginRequest(page);
-  await load(page, "/authenticators/authenticate", { main: "fido-1" });
-  expect(await request).toMatchObject({ isStepUp: false, requireUserVerification: false });
+test("requires the user verification only when the step-up needs it", async ({ page, context }) => {
+  expect(await userVerification(page, stepUpURL("authenticate", {
+    octelium_step_up: "FIDO",
+    octelium_step_up_user_verification: "true",
+  }))).toBe("required");
+  expect(await userVerification(await context.newPage(), stepUpURL("authenticate", {
+    octelium_step_up: "FIDO",
+  }))).toBe("preferred");
+  expect(await userVerification(await context.newPage(), "/authenticators/authenticate")).toBe("preferred");
 });
 
 test("returns to the step-up after registering an accepted Authenticator", async ({ page }) => {

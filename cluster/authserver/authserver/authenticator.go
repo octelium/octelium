@@ -31,6 +31,7 @@ import (
 	"github.com/octelium/octelium/cluster/common/apivalidation"
 	"github.com/octelium/octelium/cluster/common/grpcutils"
 	"github.com/octelium/octelium/cluster/common/urscsrv"
+	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	"github.com/octelium/octelium/pkg/grpcerr"
 	"github.com/octelium/octelium/pkg/utils/utilrand"
@@ -382,7 +383,7 @@ func (s *server) doGetAuthenticator(ctx context.Context, req *metav1.GetOptions)
 }
 
 func (s *server) doGetAvailableAuthenticator(ctx context.Context,
-	req *authv1.GetAvailableAuthenticatorRequest) (*authv1.GetAvailableAuthenticatorResponse, error) {
+	_ *authv1.GetAvailableAuthenticatorRequest) (*authv1.GetAvailableAuthenticatorResponse, error) {
 	sess, err := s.getSessionFromGRPCCtx(ctx)
 	if err != nil {
 		return nil, err
@@ -393,12 +394,7 @@ func (s *server) doGetAvailableAuthenticator(ctx context.Context,
 		return nil, err
 	}
 
-	resp, err := func() (*getAvailableAuthenticatorsResp, error) {
-		if req.GetIsStepUp() {
-			return s.getStepUpAuthenticators(ctx, sess, usr)
-		}
-		return s.getAvailableAuthenticators(ctx, sess, usr)
-	}()
+	resp, err := s.getAvailableAuthenticators(ctx, sess, usr)
 	if err != nil {
 		return nil, s.errInternalErr(err)
 	}
@@ -488,39 +484,6 @@ type getAvailableAuthenticatorsResp struct {
 	AvailableAuthenticators []*corev1.Authenticator
 }
 
-func (s *server) getStepUpAuthenticators(ctx context.Context,
-	sess *corev1.Session, usr *corev1.User) (*getAvailableAuthenticatorsResp, error) {
-	itmList, err := s.octeliumC.CoreC().ListAuthenticator(ctx, &rmetav1.ListOptions{
-		Filters: []*rmetav1.ListOptions_Filter{
-			urscsrv.FilterStatusUserUID(usr.Metadata.Uid),
-			urscsrv.FilterFieldBooleanTrue("status.isRegistered"),
-		},
-	})
-	if err != nil {
-		return nil, err
-	}
-
-	ret := &getAvailableAuthenticatorsResp{}
-	for _, itm := range itmList.Items {
-		if canStepUpWithAuthenticator(sess, usr, itm) {
-			ret.AvailableAuthenticators = append(ret.AvailableAuthenticators, itm)
-		}
-	}
-
-	return ret, nil
-}
-
-func canStepUpWithAuthenticator(sess *corev1.Session, usr *corev1.User, authn *corev1.Authenticator) bool {
-	if usr.Spec.Type != corev1.User_Spec_HUMAN || !isActiveUserAuthenticator(authn) ||
-		sess.Status.InitialAuthentication.GetInfo().GetType() == corev1.Session_Status_Authentication_Info_INTERNAL {
-		return false
-	}
-
-	return sess.Status.IsBrowser ||
-		(sess.Status.Type == corev1.Session_Status_CLIENT &&
-			authn.Status.Type == corev1.Authenticator_Status_TOTP)
-}
-
 func (s *server) getAvailableAuthenticators(ctx context.Context,
 	sess *corev1.Session, usr *corev1.User) (*getAvailableAuthenticatorsResp, error) {
 
@@ -528,40 +491,6 @@ func (s *server) getAvailableAuthenticators(ctx context.Context,
 
 	if sess == nil || usr == nil {
 		return nil, s.errInvalidArg("Session and User must be provided")
-	}
-
-	if sess.Status.RequiredAuthenticatorRef != nil {
-		authn, err := s.octeliumC.CoreC().GetAuthenticator(ctx,
-			apivalidation.ObjectReferenceToRGetOptions(sess.Status.RequiredAuthenticatorRef))
-		if err != nil {
-			return nil, err
-		}
-
-		ret.MainAuthenticator = authn
-		ret.AvailableAuthenticators = []*corev1.Authenticator{
-			authn,
-		}
-
-		return ret, nil
-	}
-
-	if sess.Status.InitialAuthentication != nil &&
-		sess.Status.InitialAuthentication.Info != nil &&
-		sess.Status.InitialAuthentication.Info.GetAuthenticator() != nil &&
-		sess.Status.InitialAuthentication.Info.GetAuthenticator().Type == corev1.Authenticator_Status_FIDO {
-		authn, err := s.octeliumC.CoreC().GetAuthenticator(ctx,
-			apivalidation.ObjectReferenceToRGetOptions(
-				sess.Status.InitialAuthentication.Info.GetAuthenticator().AuthenticatorRef))
-		if err != nil {
-			return nil, err
-		}
-
-		ret.MainAuthenticator = authn
-		ret.AvailableAuthenticators = []*corev1.Authenticator{
-			authn,
-		}
-
-		return ret, nil
 	}
 
 	itmList, err := s.octeliumC.CoreC().ListAuthenticator(ctx, &rmetav1.ListOptions{
@@ -574,26 +503,29 @@ func (s *server) getAvailableAuthenticators(ctx context.Context,
 		return nil, s.errInternalErr(err)
 	}
 
-	if sess.Status.Type == corev1.Session_Status_CLIENT && sess.Status.DeviceRef != nil {
-		if idx := slices.IndexFunc(itmList.Items, func(itm *corev1.Authenticator) bool {
-			return itm.Status.IsRegistered &&
-				itm.Status.Type == corev1.Authenticator_Status_TPM &&
-				itm.Status.DeviceRef != nil &&
-				itm.Status.DeviceRef.Uid == sess.Status.DeviceRef.Uid
-		}); idx >= 0 {
-			authn := itmList.Items[idx]
+	mainAuthn, err := s.getMainAuthenticator(ctx, sess, itmList.Items)
+	if err != nil {
+		return nil, err
+	}
 
-			ret.MainAuthenticator = authn
-			ret.AvailableAuthenticators = []*corev1.Authenticator{
-				authn,
-			}
+	if mainAuthn != nil {
+		ret.MainAuthenticator = mainAuthn
+		ret.AvailableAuthenticators = []*corev1.Authenticator{
+			mainAuthn,
+		}
 
+		if !ucorev1.ToSession(sess).HasValidAccessToken() {
 			return ret, nil
 		}
 	}
 
 	for _, itm := range itmList.Items {
 		if !itm.Status.IsRegistered {
+			continue
+		}
+
+		if mainAuthn != nil &&
+			(itm.Metadata.Uid == mainAuthn.Metadata.Uid || !isActiveUserAuthenticator(itm)) {
 			continue
 		}
 
@@ -619,4 +551,32 @@ func (s *server) getAvailableAuthenticators(ctx context.Context,
 	}
 
 	return ret, nil
+}
+
+func (s *server) getMainAuthenticator(ctx context.Context,
+	sess *corev1.Session, authns []*corev1.Authenticator) (*corev1.Authenticator, error) {
+
+	if sess.Status.RequiredAuthenticatorRef != nil {
+		return s.octeliumC.CoreC().GetAuthenticator(ctx,
+			apivalidation.ObjectReferenceToRGetOptions(sess.Status.RequiredAuthenticatorRef))
+	}
+
+	if authn := sess.Status.InitialAuthentication.GetInfo().GetAuthenticator(); authn != nil &&
+		authn.Type == corev1.Authenticator_Status_FIDO {
+		return s.octeliumC.CoreC().GetAuthenticator(ctx,
+			apivalidation.ObjectReferenceToRGetOptions(authn.AuthenticatorRef))
+	}
+
+	if sess.Status.Type == corev1.Session_Status_CLIENT && sess.Status.DeviceRef != nil {
+		if idx := slices.IndexFunc(authns, func(itm *corev1.Authenticator) bool {
+			return itm.Status.IsRegistered &&
+				itm.Status.Type == corev1.Authenticator_Status_TPM &&
+				itm.Status.DeviceRef != nil &&
+				itm.Status.DeviceRef.Uid == sess.Status.DeviceRef.Uid
+		}); idx >= 0 {
+			return authns[idx], nil
+		}
+	}
+
+	return nil, nil
 }

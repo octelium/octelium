@@ -337,30 +337,15 @@ func (s *server) doAuthenticateAuthenticatorBegin(ctx context.Context,
 		return nil, s.errPermissionDenied("Authenticator is not ACTIVE")
 	}
 
-	if req.RequireUserVerification && authn.Status.Type != corev1.Authenticator_Status_FIDO {
-		return nil, s.errInvalidArg("Only FIDO Authenticators can verify the User")
+	res, err := s.getAvailableAuthenticators(ctx, sess, usr)
+	if err != nil {
+		return nil, err
 	}
 
-	switch {
-	case req.IsStepUp:
-		if !canStepUpWithAuthenticator(sess, usr, authn) {
-			return nil, s.errPermissionDenied("Authenticator cannot be used for a step-up by this Session")
-		}
-	case sess.Status.RequiredAuthenticatorRef != nil:
-		if sess.Status.RequiredAuthenticatorRef.Uid != authn.Metadata.Uid {
-			return nil, s.errPermissionDenied("This is not the required Session Authenticator")
-		}
-	default:
-		res, err := s.getAvailableAuthenticators(ctx, sess, usr)
-		if err != nil {
-			return nil, err
-		}
-
-		if idx := slices.IndexFunc(res.AvailableAuthenticators, func(itm *corev1.Authenticator) bool {
-			return itm.Metadata.Uid == authn.Metadata.Uid
-		}); idx < 0 {
-			return nil, s.errPermissionDenied("Authenticator is not available for this Session")
-		}
+	if idx := slices.IndexFunc(res.AvailableAuthenticators, func(itm *corev1.Authenticator) bool {
+		return itm.Metadata.Uid == authn.Metadata.Uid
+	}); idx < 0 {
+		return nil, s.errPermissionDenied("Authenticator is not available for this Session")
 	}
 
 	if err := s.checkAuthenticatorRateLimit(ctx, authn); err != nil {
@@ -404,7 +389,6 @@ func (s *server) doAuthenticateAuthenticatorBegin(ctx context.Context,
 		SessionRef:       umetav1.GetObjectReference(sess),
 		EncryptedDataMap: make(map[string]*corev1.Authenticator_Status_EncryptedData),
 		DataMap:          make(map[string][]byte),
-		IsStepUp:         req.IsStepUp,
 	}
 
 	ret, err := fac.Begin(ctx, &authenticators.BeginReq{

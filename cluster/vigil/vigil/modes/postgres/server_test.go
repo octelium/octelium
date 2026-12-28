@@ -2201,7 +2201,8 @@ func TestSendDeniedMessage(t *testing.T) {
 		typ     corev1.AccessLog_Entry_Common_Reason_Type
 		message string
 	}{
-		{corev1.AccessLog_Entry_Common_Reason_STEP_UP_REQUIRED, "Octelium: Authenticator authentication is required"},
+		{corev1.AccessLog_Entry_Common_Reason_STEP_UP_REQUIRED,
+			"Octelium: Authenticator authentication is required. Run `octelium auth authenticator`"},
 		{corev1.AccessLog_Entry_Common_Reason_POLICY_MATCH, ""},
 	} {
 		t.Run(tc.typ.String(), func(t *testing.T) {
