@@ -110,7 +110,9 @@ func (c *Connector) HandleCallback(r *http.Request, _ *utils.GetLoginResponse) (
 		return nil, errors.Errorf("%s", q.Get("error_description"))
 	}
 
-	token, err := oauth2Config.Exchange(ctx, q.Get("code"))
+	token, err := utils.DoRequest(ctx, c.c, func() (*oauth2.Token, error) {
+		return oauth2Config.Exchange(ctx, q.Get("code"))
+	})
 	if err != nil {
 		return nil, errors.Errorf("Could not get token: %v", err)
 	}
@@ -127,7 +129,10 @@ func (c *Connector) HandleCallback(r *http.Request, _ *utils.GetLoginResponse) (
 		return nil, errors.Errorf("Could not create GitHub client: %v", err)
 	}
 
-	user, _, err := githubClient.Users.Get(ctx, "")
+	user, err := utils.DoRequest(ctx, c.c, func() (*github.User, error) {
+		user, _, err := githubClient.Users.Get(ctx, "")
+		return user, err
+	})
 	if err != nil {
 		return nil, errors.Errorf("Could not get user: %v", err)
 	}

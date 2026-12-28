@@ -44,6 +44,8 @@ import (
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/admin"
 	"github.com/octelium/octelium/cluster/authserver/authserver/providers/utils"
 	"github.com/octelium/octelium/cluster/common/celengine"
+	"github.com/octelium/octelium/cluster/common/metrics"
+	"github.com/octelium/octelium/cluster/common/metrics/metricstest"
 	"github.com/octelium/octelium/cluster/common/tests"
 	utils_cert "github.com/octelium/octelium/pkg/utils/cert"
 	utils_types "github.com/octelium/octelium/pkg/utils/types"
@@ -840,4 +842,51 @@ func TestCheckResponse(t *testing.T) {
 	assert.NotNil(t, checkResponse(getReq(maxResponseComments+1)))
 	assert.NotNil(t, checkResponse(newTestCallbackReq("%%%")))
 	assert.Nil(t, checkResponse(httptest.NewRequest(http.MethodGet, "https://example.com/callback", nil)))
+}
+
+func TestProviderRequestMetrics(t *testing.T) {
+	ctx := context.Background()
+	reader := metricstest.New(t)
+	metadata := newTestIDPMetadata(t)
+
+	metadataSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/metadata" {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.Write([]byte(metadata))
+	}))
+	t.Cleanup(metadataSrv.Close)
+
+	getCount := func(outcome string) int {
+		return reader.GetCount(metrics.AuthnProviderRequestDuration.Definition,
+			metrics.AttrAuthnProviderType.String("SAML"), metrics.AttrOutcome.String(outcome))
+	}
+
+	newConnector := func(idp *corev1.IdentityProvider) error {
+		_, err := NewConnector(ctx, &utils.ProviderOpts{
+			ClusterConfig: &corev1.ClusterConfig{
+				Status: &corev1.ClusterConfig_Status{Domain: "example.com"},
+			},
+			Provider: idp,
+		})
+		return err
+	}
+
+	assert.Nil(t, newConnector(newSAMLIDP(metadata, "", "")))
+	assert.Empty(t, reader.ListPoints(metrics.AuthnProviderRequestDuration.Definition))
+
+	idp := newSAMLIDP("", "", "")
+	idp.Spec.GetSaml().MetadataType = &corev1.IdentityProvider_Spec_SAML_MetadataURL{
+		MetadataURL: metadataSrv.URL + "/metadata",
+	}
+	assert.Nil(t, newConnector(idp))
+	assert.Equal(t, 1, getCount(metrics.OutcomeSuccess))
+
+	idp.Spec.GetSaml().MetadataType = &corev1.IdentityProvider_Spec_SAML_MetadataURL{
+		MetadataURL: metadataSrv.URL + "/unavailable",
+	}
+	assert.NotNil(t, newConnector(idp))
+	assert.Equal(t, 1, getCount(metrics.OutcomeFailure))
+	assert.Equal(t, 2, reader.GetCount(metrics.AuthnProviderRequestDuration.Definition))
 }

@@ -28,6 +28,9 @@ import (
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/cluster/authserver/authserver/providers/utils"
+	"github.com/octelium/octelium/cluster/common/authevents"
+	"github.com/octelium/octelium/cluster/common/metrics"
+	"github.com/octelium/octelium/cluster/common/metrics/metricstest"
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/octelium/octelium/pkg/utils/utilrand"
 	"github.com/stretchr/testify/assert"
@@ -505,6 +508,88 @@ func TestHandleCallbackCancellation(t *testing.T) {
 			}
 			require.ErrorContains(t, err, context.Canceled.Error())
 			assert.Nil(t, ret)
+		})
+	}
+}
+
+func TestProviderRequestMetrics(t *testing.T) {
+	for _, tt := range []struct {
+		name      string
+		tokenBody string
+		failPath  string
+		success   int
+		outcome   string
+		reason    authevents.Reason
+	}{
+		{name: "Success", success: 2, outcome: metrics.OutcomeSuccess},
+		{
+			name:      "InvalidCode",
+			tokenBody: `{"error":"bad_verification_code"}`,
+			outcome:   metrics.OutcomeRejected,
+			reason:    authevents.ReasonInvalidCredential,
+		},
+		{
+			name:      "InvalidClient",
+			tokenBody: `{"error":"incorrect_client_credentials"}`,
+			outcome:   metrics.OutcomeFailure,
+			reason:    authevents.ReasonIdentityProviderError,
+		},
+		{
+			name:     "TokenUnavailable",
+			failPath: "/login/oauth/access_token",
+			outcome:  metrics.OutcomeFailure,
+			reason:   authevents.ReasonIdentityProviderError,
+		},
+		{
+			name:     "UserUnavailable",
+			failPath: "/user",
+			success:  1,
+			outcome:  metrics.OutcomeFailure,
+			reason:   authevents.ReasonIdentityProviderError,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			reader := metricstest.New(t)
+
+			c, r := newGithubCallbackTest(t, githubTestTransport(func(r *http.Request) (*http.Response, error) {
+				if r.URL.Path == tt.failPath {
+					return githubTestResponse(r, http.StatusServiceUnavailable, `{}`), nil
+				}
+				switch r.URL.Path {
+				case "/login/oauth/access_token":
+					if tt.tokenBody != "" {
+						return githubTestResponse(r, http.StatusOK, tt.tokenBody), nil
+					}
+					return githubTestResponse(r, http.StatusOK, `{"access_token":"github-token","token_type":"bearer"}`), nil
+				case "/user":
+					return githubTestResponse(r, http.StatusOK, `{"login":"octocat"}`), nil
+				default:
+					return githubTestResponse(r, http.StatusOK, `[]`), nil
+				}
+			}))
+
+			ctx, attempt := authevents.NewAttempt(r.Context(),
+				corev1.Session_Status_Authentication_Info_IDENTITY_PROVIDER, nil)
+			_, err := c.HandleCallback(r.WithContext(ctx), nil)
+			attempt.SetReason(authevents.ReasonInvalidCredential)
+			var publisher *authevents.Publisher
+			publisher.Finish(ctx, attempt, err)
+
+			assert.Equal(t, tt.success, reader.GetCount(metrics.AuthnProviderRequestDuration.Definition,
+				metrics.AttrAuthnProviderType.String("GITHUB"), metrics.AttrOutcome.String(metrics.OutcomeSuccess)))
+
+			if tt.outcome == metrics.OutcomeSuccess {
+				assert.Nil(t, err)
+				assert.Equal(t, tt.success, reader.GetCount(metrics.AuthnProviderRequestDuration.Definition))
+				return
+			}
+
+			assert.NotNil(t, err)
+			assert.Equal(t, tt.success+1, reader.GetCount(metrics.AuthnProviderRequestDuration.Definition))
+			assert.Equal(t, 1, reader.GetCount(metrics.AuthnProviderRequestDuration.Definition,
+				metrics.AttrOutcome.String(tt.outcome)))
+			assert.Equal(t, float64(1), reader.GetValue(metrics.AuthnAttempts.Definition,
+				metrics.AttrOutcome.String(tt.outcome), metrics.AttrReason.String(string(tt.reason))))
 		})
 	}
 }

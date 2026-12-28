@@ -65,12 +65,14 @@ func NewConnector(ctx context.Context, opts *utils.ProviderOpts) (*Connector, er
 			if err != nil {
 				return nil, err
 			}
-			return samlsp.FetchMetadata(ctx, &http.Client{
-				Timeout: 10 * time.Second,
-				Transport: &http.Transport{
-					TLSHandshakeTimeout: 5 * time.Second,
-				},
-			}, *idpMetadataURL)
+			return utils.DoRequest(ctx, opts.Provider, func() (*saml.EntityDescriptor, error) {
+				return samlsp.FetchMetadata(ctx, &http.Client{
+					Timeout: 10 * time.Second,
+					Transport: &http.Transport{
+						TLSHandshakeTimeout: 5 * time.Second,
+					},
+				}, *idpMetadataURL)
+			})
 		default:
 			return nil, errors.Errorf("Either metadata or metadataURL must be supplied")
 		}

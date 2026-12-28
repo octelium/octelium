@@ -76,6 +76,7 @@ func (s *server) getCredentialFromToken(ctx context.Context, authTokenStr string
 			attempt.SetReason(authevents.ReasonRevokedCredential)
 			return nil, s.errUnauthenticated("The Credential no longer exists")
 		}
+		attempt.SetReason(authevents.ReasonInternalError)
 		return nil, s.errInternalErr(err)
 	}
 

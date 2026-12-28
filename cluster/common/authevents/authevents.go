@@ -44,6 +44,7 @@ const (
 	ReasonLimitExceeded         Reason = "LIMIT_EXCEEDED"
 	ReasonIdentityProviderError Reason = "IDENTITY_PROVIDER_ERROR"
 	ReasonInternalError         Reason = "INTERNAL_ERROR"
+	ReasonInvalidRequest        Reason = "INVALID_REQUEST"
 )
 
 const (

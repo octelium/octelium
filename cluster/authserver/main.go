@@ -57,5 +57,7 @@ func main() {
 		rootCmd.AddCommand(grpcCmd)
 		rootCmd.AddCommand(httpCmd)
 		return rootCmd.Execute()
-	}, nil)
+	}, &components.RunComponentOpts{
+		CancelOnSIGTERM: true,
+	})
 }

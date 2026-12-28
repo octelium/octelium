@@ -34,6 +34,7 @@ import (
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/common/apivalidation"
 	"github.com/octelium/octelium/cluster/common/grpcutils"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/urscsrv"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
@@ -104,7 +105,7 @@ func getDeviceMacAddresses(info *authv1.RegisterDeviceRequest_Info) ([]string, e
 	return ret, nil
 }
 
-func (s *server) doRegisterDevice(ctx context.Context, req *authv1.RegisterDeviceRequest) (*authv1.RegisterDeviceResponse, error) {
+func (s *server) doRegisterDevice(ctx context.Context, req *authv1.RegisterDeviceRequest) (_ *authv1.RegisterDeviceResponse, retErr error) {
 
 	if err := s.validateRegisterDeviceRequest(req); err != nil {
 		return nil, s.errInvalidArgErr(err)
@@ -114,6 +115,10 @@ func (s *server) doRegisterDevice(ctx context.Context, req *authv1.RegisterDevic
 	if err != nil {
 		return nil, err
 	}
+
+	defer func() {
+		addRegistrationErr(ctx, metrics.AuthnRegistrationTypeDevice, retErr)
+	}()
 
 	cc, err := s.octeliumC.CoreV1Utils().GetClusterConfig(ctx)
 	if err != nil {
@@ -130,7 +135,9 @@ func (s *server) doRegisterDevice(ctx context.Context, req *authv1.RegisterDevic
 		return nil, err
 	}
 
-	if dev == nil {
+	isNew := dev == nil
+
+	if isNew {
 		devReq, err := s.doBuildDevice(ctx, cc, req.Info, usr)
 		if err != nil {
 			return nil, err
@@ -144,6 +151,10 @@ func (s *server) doRegisterDevice(ctx context.Context, req *authv1.RegisterDevic
 
 	if err := s.attachSessionDevice(ctx, sess, usr, dev); err != nil {
 		return nil, err
+	}
+
+	if isNew {
+		addRegistration(ctx, metrics.AuthnRegistrationTypeDevice, nil)
 	}
 
 	return &authv1.RegisterDeviceResponse{}, nil
@@ -210,7 +221,7 @@ func (s *server) getDeviceRegistrationSession(ctx context.Context) (*corev1.Sess
 	return sess, nil
 }
 
-func (s *server) doRegisterDeviceBegin(ctx context.Context, req *authv1.RegisterDeviceBeginRequest) (*authv1.RegisterDeviceBeginResponse, error) {
+func (s *server) doRegisterDeviceBegin(ctx context.Context, req *authv1.RegisterDeviceBeginRequest) (_ *authv1.RegisterDeviceBeginResponse, retErr error) {
 
 	if err := s.validateRegisterDeviceBeginRequest(req); err != nil {
 		return nil, s.errInvalidArgErr(err)
@@ -220,6 +231,10 @@ func (s *server) doRegisterDeviceBegin(ctx context.Context, req *authv1.Register
 	if err != nil {
 		return nil, err
 	}
+
+	defer func() {
+		addRegistrationErr(ctx, metrics.AuthnRegistrationTypeDevice, retErr)
+	}()
 
 	cc, err := s.octeliumC.CoreV1Utils().GetClusterConfig(ctx)
 	if err != nil {
@@ -272,7 +287,7 @@ func (s *server) doRegisterDeviceBegin(ctx context.Context, req *authv1.Register
 	return ret, nil
 }
 
-func (s *server) doRegisterDeviceFinish(ctx context.Context, reqi *authv1.RegisterDeviceFinishRequest) (*authv1.RegisterDeviceFinishResponse, error) {
+func (s *server) doRegisterDeviceFinish(ctx context.Context, reqi *authv1.RegisterDeviceFinishRequest) (_ *authv1.RegisterDeviceFinishResponse, retErr error) {
 
 	if err := s.validateRegisterDeviceFinishRequest(reqi); err != nil {
 		return nil, err
@@ -286,6 +301,10 @@ func (s *server) doRegisterDeviceFinish(ctx context.Context, reqi *authv1.Regist
 	if err := s.checkSessionValid(sess); err != nil {
 		return nil, err
 	}
+
+	defer func() {
+		addRegistrationErr(ctx, metrics.AuthnRegistrationTypeDevice, retErr)
+	}()
 
 	req, err := s.loadDeviceRegistrationBeginReq(ctx, sess, reqi)
 	if err != nil {
@@ -338,6 +357,8 @@ func (s *server) doRegisterDeviceFinish(ctx context.Context, reqi *authv1.Regist
 	if err != nil {
 		return nil, err
 	}
+
+	addRegistration(ctx, metrics.AuthnRegistrationTypeDevice, nil)
 
 	return &authv1.RegisterDeviceFinishResponse{}, nil
 }

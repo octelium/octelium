@@ -50,18 +50,20 @@ func (s *server) doAuthenticateWithPasskey(ctx context.Context,
 		return nil, err
 	}
 
+	attempt := authevents.GetAttempt(ctx)
+
 	cc := s.ccCtl.Get()
 	if cc.Spec.Authenticator == nil || !cc.Spec.Authenticator.EnablePasskeyLogin {
+		attempt.SetReason(authevents.ReasonNotAllowed)
 		return nil, s.errPermissionDenied("Passkey login is not enabled")
 	}
 
 	usr, authn, finishResp, query, err := s.doAuthenticationWithPasskey(ctx, req.Response)
 	if err != nil {
 		zap.L().Debug("Could not doAuthenticationWithPasskey", zap.Error(err))
+		attempt.SetReason(authevents.ReasonInvalidRequest)
 		return nil, grpcutils.Unauthorized("Invalid authentication")
 	}
-
-	attempt := authevents.GetAttempt(ctx)
 
 	cred := finishResp.Cred
 
@@ -209,15 +211,16 @@ func (s *server) doAuthenticationWithPasskey(ctx context.Context,
 		return retErr(err)
 	}
 
+	attempt := authevents.GetAttempt(ctx)
+
 	state, err := s.loadPasskeyState(ctx, parsedResponse.Response.CollectedClientData.Challenge)
 	if err != nil {
+		attempt.SetReason(getLoginStateReason(err))
 		return retErr(err)
 	}
 
 	var authn *corev1.Authenticator
 	var usr *corev1.User
-
-	attempt := authevents.GetAttempt(ctx)
 
 	getWebauthnUser := func(rawID, userHandle []byte) (user webauthn.User, err error) {
 		authn, err = s.authnCache.GetAuthenticatorByCredID(rawID)
@@ -255,6 +258,8 @@ func (s *server) doAuthenticationWithPasskey(ctx context.Context,
 		if err != nil {
 			if grpcerr.IsNotFound(err) {
 				attempt.SetReason(authevents.ReasonUserNotFound)
+			} else {
+				attempt.SetReason(authevents.ReasonInternalError)
 			}
 			return nil, err
 		}

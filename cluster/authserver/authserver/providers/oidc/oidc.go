@@ -177,11 +177,13 @@ func (c *Connector) HandleCallback(r *http.Request,
 		return nil, errors.Errorf("No authorization code found")
 	}
 
-	token, err := oauth2Config.Exchange(
-		ctx,
-		code,
-		oauth2.VerifierOption(login.Verifier),
-	)
+	token, err := utils.DoRequest(ctx, c.c, func() (*oauth2.Token, error) {
+		return oauth2Config.Exchange(
+			ctx,
+			code,
+			oauth2.VerifierOption(login.Verifier),
+		)
+	})
 	if err != nil {
 		return nil, errors.Errorf("Could not get token: %v", err)
 	}
@@ -199,7 +201,7 @@ func (c *Connector) HandleCallback(r *http.Request,
 		return nil, errors.Errorf("Could not find id_token in token response")
 	}
 
-	idToken, err := verifier.Verify(ctx, rawIDToken)
+	idToken, err := utils.VerifyIDToken(ctx, c.c, verifier, rawIDToken)
 	if err != nil {
 		return nil, errors.Errorf("Could not verify the ID Token: %v", err)
 	}
@@ -217,7 +219,9 @@ func (c *Connector) HandleCallback(r *http.Request,
 	if conf.UseUserInfoEndpoint {
 		zap.L().Debug("Getting userInfo endpoint")
 
-		userInfo, err := provider.UserInfo(ctx, oauth2.StaticTokenSource(token))
+		userInfo, err := utils.DoRequest(ctx, c.c, func() (*oidc.UserInfo, error) {
+			return provider.UserInfo(ctx, oauth2.StaticTokenSource(token))
+		})
 		if err != nil {
 			return nil, errors.Errorf("Could not get userInfo endpoint: %v", err)
 		}
@@ -310,6 +314,12 @@ func (c *Connector) AuthenticateAssertion(ctx context.Context,
 }
 
 func (c *Connector) newProvider(ctx context.Context) (*oidc.Provider, error) {
+	return utils.DoRequest(ctx, c.c, func() (*oidc.Provider, error) {
+		return c.doNewProvider(ctx)
+	})
+}
+
+func (c *Connector) doNewProvider(ctx context.Context) (*oidc.Provider, error) {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 

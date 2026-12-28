@@ -97,11 +97,16 @@ type server struct {
 
 	authEvents *authevents.Publisher
 
+	failingProviders atomic.Int64
+
 	grpcSrv *grpc.Server
 	httpSrv *http.Server
 }
 
-const shutdownTimeout = 15 * time.Second
+const (
+	shutdownTimeout           = 10 * time.Second
+	authEventsShutdownTimeout = 5 * time.Second
+)
 
 func (s *server) onClusterConfigUpdate(ctx context.Context, new, old *corev1.ClusterConfig) error {
 	s.setTemplateGlobals(ctx, new)
@@ -165,6 +170,8 @@ func initServer(ctx context.Context,
 	if err := ret.setIdentityProviders(ctx); err != nil {
 		return nil, err
 	}
+
+	ret.observeFailingProviders()
 
 	watcherC := watchers.NewCoreV1(ret.octeliumC)
 
@@ -390,10 +397,15 @@ func (s *server) setIdentityProviders(ctx context.Context) error {
 		return nil
 	}
 
+	var failing int64
+
 	for _, idp := range identityProviders.Items {
 		if err := doAddWeb(idp); err != nil {
 			zap.L().Warn("Could not add web IdentityProvider",
 				zap.Any("idp", idp), zap.Error(err))
+			if !idp.Spec.IsDisabled {
+				failing++
+			}
 		}
 	}
 
@@ -401,8 +413,13 @@ func (s *server) setIdentityProviders(ctx context.Context) error {
 		if err := doAddOIDCIdentityToken(idp); err != nil {
 			zap.L().Warn("Could not add OIDCIdentityToken IdentityProvider",
 				zap.Any("idp", idp), zap.Error(err))
+			if !idp.Spec.IsDisabled {
+				failing++
+			}
 		}
 	}
+
+	s.failingProviders.Store(failing)
 
 	zap.L().Debug("Successfully set the Identity Provider list")
 
@@ -436,7 +453,7 @@ func (s *server) run(ctx context.Context, grpcMode bool) error {
 
 	s.identityAssertionCtl.Run(ctx)
 
-	s.authEvents.Run(ctx)
+	s.authEvents.Run(context.WithoutCancel(ctx))
 
 	if err := watchers.NewCoreV1(s.octeliumC).Authenticator(ctx, nil,
 		func(ctx context.Context, item *corev1.Authenticator) error {
@@ -519,7 +536,7 @@ func (s *server) run(ctx context.Context, grpcMode bool) error {
 		})
 
 		s.httpSrv = &http.Server{
-			Handler:      mux,
+			Handler:      countPanics(mux),
 			Addr:         vutils.ManagedServiceAddr,
 			WriteTimeout: 15 * time.Second,
 			ReadTimeout:  15 * time.Second,
@@ -598,6 +615,11 @@ func (s *server) shutdown() {
 			s.grpcSrv.Stop()
 		}
 	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), authEventsShutdownTimeout)
+	defer cancel()
+
+	s.authEvents.Shutdown(ctx)
 
 	zap.L().Debug("AuthServer shutdown completed")
 }
@@ -702,6 +724,7 @@ func (s *server) checkMaxSessionsPerUser(ctx context.Context, usr *corev1.User, 
 
 	sessList, err := s.octeliumC.CoreC().ListSession(ctx, urscsrv.FilterByUser(usr))
 	if err != nil {
+		authevents.GetAttempt(ctx).SetReason(authevents.ReasonInternalError)
 		return s.errInternalErr(err)
 	}
 	if sessList.GetListResponseMeta().GetTotalCount() >= maxSess {

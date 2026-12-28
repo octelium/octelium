@@ -19,6 +19,7 @@ package authevents
 import (
 	"context"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -27,6 +28,7 @@ import (
 	"github.com/octelium/octelium/apis/rsc/rpubsubv1"
 	"github.com/octelium/octelium/cluster/common/cache"
 	"github.com/octelium/octelium/cluster/common/geoipctl"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/pkg/grpcerr"
 	"go.uber.org/zap"
@@ -63,6 +65,10 @@ type Publisher struct {
 
 	ch chan *Failure
 
+	stopCh   chan struct{}
+	stopOnce sync.Once
+	wg       sync.WaitGroup
+
 	verifiedLimiter   *rate.Limiter
 	unverifiedLimiter *rate.Limiter
 	keys              *cache.Cache[string, int]
@@ -75,6 +81,7 @@ func NewPublisher(o *PublisherOpts) *Publisher {
 		octeliumC:         o.OcteliumC,
 		geoipCtl:          o.GeoIPCtl,
 		ch:                make(chan *Failure, publisherQueueSize),
+		stopCh:            make(chan struct{}),
 		verifiedLimiter:   rate.NewLimiter(verifiedRate, verifiedBurst),
 		unverifiedLimiter: rate.NewLimiter(unverifiedRate, unverifiedBurst),
 		keys: cache.New(&cache.Opts[string, int]{
@@ -85,10 +92,25 @@ func NewPublisher(o *PublisherOpts) *Publisher {
 }
 
 func (p *Publisher) Run(ctx context.Context) {
-	go p.run(ctx)
+	p.wg.Go(func() {
+		p.run(ctx)
+	})
 }
 
-func (p *Publisher) Finish(a *Attempt, err error) bool {
+func (p *Publisher) Shutdown(ctx context.Context) {
+	p.stopOnce.Do(func() {
+		close(p.stopCh)
+	})
+	p.wg.Wait()
+
+	for len(p.ch) > 0 {
+		p.publish(ctx, p.getBatch(<-p.ch))
+	}
+}
+
+func (p *Publisher) Finish(ctx context.Context, a *Attempt, err error) bool {
+	a.addResult(ctx, err)
+
 	if p == nil {
 		return false
 	}
@@ -102,13 +124,22 @@ func (p *Publisher) Finish(a *Attempt, err error) bool {
 }
 
 func (p *Publisher) emit(failure *Failure, isVerified bool) bool {
-	if time.Now().UnixNano() < p.pausedUntil.Load() {
+	if reason := p.enqueue(failure, isVerified); reason != "" {
+		addEventDrops(reason, 1)
 		return false
+	}
+
+	return true
+}
+
+func (p *Publisher) enqueue(failure *Failure, isVerified bool) string {
+	if time.Now().UnixNano() < p.pausedUntil.Load() {
+		return metrics.AuthnEventDropReasonNoSubscriber
 	}
 
 	key := getFailureKey(failure, isVerified)
 	if count, found := p.keys.Get(key); found && count >= keyLimit {
-		return false
+		return metrics.AuthnEventDropReasonRateLimited
 	}
 
 	limiter := p.unverifiedLimiter
@@ -117,7 +148,7 @@ func (p *Publisher) emit(failure *Failure, isVerified bool) bool {
 	}
 
 	if !limiter.Allow() {
-		return false
+		return metrics.AuthnEventDropReasonRateLimited
 	}
 
 	p.keys.Upsert(key, func(count int, _ bool) int {
@@ -126,10 +157,14 @@ func (p *Publisher) emit(failure *Failure, isVerified bool) bool {
 
 	select {
 	case p.ch <- failure:
-		return true
+		return ""
 	default:
-		return false
+		return metrics.AuthnEventDropReasonQueueFull
 	}
+}
+
+func addEventDrops(reason string, count int) {
+	metrics.AuthnEventDrops.Add(context.Background(), int64(count), metrics.AttrReason.String(reason))
 }
 
 func getFailureKey(failure *Failure, isVerified bool) string {
@@ -163,24 +198,35 @@ func (p *Publisher) pause(d time.Duration) {
 func (p *Publisher) run(ctx context.Context) {
 	for {
 		select {
+		case <-p.stopCh:
+			return
+		default:
+		}
+
+		select {
 		case <-ctx.Done():
 			return
+		case <-p.stopCh:
+			return
 		case failure := <-p.ch:
-			failures := []*Failure{failure}
-
-		drain:
-			for len(failures) < publisherMaxBatch {
-				select {
-				case failure := <-p.ch:
-					failures = append(failures, failure)
-				default:
-					break drain
-				}
-			}
-
-			p.publish(ctx, failures)
+			p.publish(ctx, p.getBatch(failure))
 		}
 	}
+}
+
+func (p *Publisher) getBatch(failure *Failure) []*Failure {
+	ret := []*Failure{failure}
+
+	for len(ret) < publisherMaxBatch {
+		select {
+		case failure := <-p.ch:
+			ret = append(ret, failure)
+		default:
+			return ret
+		}
+	}
+
+	return ret
 }
 
 func (p *Publisher) publish(ctx context.Context, failures []*Failure) {
@@ -194,6 +240,7 @@ func (p *Publisher) publish(ctx context.Context, failures []*Failure) {
 		msg, err := failure.ToMessage()
 		if err != nil {
 			zap.L().Debug("Could not convert the authentication failure to a message", zap.Error(err))
+			addEventDrops(metrics.AuthnEventDropReasonPublishFailed, 1)
 			continue
 		}
 
@@ -221,12 +268,16 @@ func (p *Publisher) publish(ctx context.Context, failures []*Failure) {
 	if err != nil {
 		zap.L().Debug("Could not publish the authentication failures", zap.Error(err))
 		if grpcerr.IsUnimplemented(err) {
+			addEventDrops(metrics.AuthnEventDropReasonNoSubscriber, len(msgs))
 			p.pause(pauseUnimplemented)
+			return
 		}
+		addEventDrops(metrics.AuthnEventDropReasonPublishFailed, len(msgs))
 		return
 	}
 
 	if len(res.Ids) == 0 {
+		addEventDrops(metrics.AuthnEventDropReasonNoSubscriber, len(msgs))
 		p.pause(pauseNoSubscriber)
 	}
 }

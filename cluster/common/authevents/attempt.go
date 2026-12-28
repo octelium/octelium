@@ -24,10 +24,12 @@ import (
 	"github.com/asaskevich/govalidator"
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
 	"github.com/octelium/octelium/pkg/common/pbutils"
 	"github.com/pkg/errors"
+	"go.opentelemetry.io/otel/attribute"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 )
@@ -54,6 +56,7 @@ type Attempt struct {
 
 	isEligible  bool
 	isVerified  bool
+	isRejected  bool
 	isCommitted bool
 }
 
@@ -144,6 +147,16 @@ func (a *Attempt) SetReason(reason Reason) {
 	if a.reason == "" {
 		a.reason = reason
 	}
+}
+
+func (a *Attempt) SetRejected() {
+	if a == nil {
+		return
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	a.isRejected = true
 }
 
 func (a *Attempt) SetSessionRef(ref *metav1.ObjectReference) {
@@ -243,7 +256,7 @@ func (a *Attempt) getFailure(err error) (*Failure, bool) {
 		return nil, false
 	}
 
-	if errors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled {
+	if isCanceled(err) {
 		return nil, false
 	}
 
@@ -254,20 +267,117 @@ func (a *Attempt) getFailure(err error) (*Failure, bool) {
 		return nil, false
 	}
 
-	reason := a.reason
-	if reason == "" {
-		switch status.Code(err) {
-		case codes.Internal, codes.Unknown, codes.Unavailable, codes.DeadlineExceeded:
-			reason = ReasonInternalError
-		}
-	}
-
 	return &Failure{
-		Reason:     reason,
+		Reason:     a.getReason(err),
 		CreatedAt:  a.createdAt,
 		SessionRef: a.sessionRef,
 		UserRef:    a.userRef,
 		DeviceRef:  a.deviceRef,
 		Info:       pbutils.Clone(a.info).(*corev1.Session_Status_Authentication_Info),
 	}, a.isVerified
+}
+
+func (a *Attempt) getReason(err error) Reason {
+	if a.isCommitted {
+		return ReasonInternalError
+	}
+
+	if a.reason != "" {
+		return a.reason
+	}
+
+	switch status.Code(err) {
+	case codes.Internal, codes.Unknown, codes.Unavailable, codes.DeadlineExceeded:
+		return ReasonInternalError
+	default:
+		return ""
+	}
+}
+
+func (a *Attempt) addResult(ctx context.Context, err error) {
+	if a == nil {
+		return
+	}
+
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	attrs := []attribute.KeyValue{
+		metrics.AttrAuthnType.String(a.info.Type.String()),
+	}
+
+	if method := a.getMethod(); method != "" {
+		attrs = append(attrs, metrics.AttrAuthnMethod.String(method))
+	}
+
+	outcome, reason := a.getResult(ctx, err)
+	attrs = append(attrs, metrics.AttrOutcome.String(outcome))
+	if reason != "" {
+		attrs = append(attrs, metrics.AttrReason.String(string(reason)))
+	}
+
+	metrics.AuthnAttempts.Add(ctx, 1, attrs...)
+}
+
+func (a *Attempt) getMethod() string {
+	if typ := a.info.GetCredential().GetType(); typ != corev1.Credential_Spec_TYPE_UNKNOWN {
+		return typ.String()
+	}
+
+	if typ := a.info.GetIdentityProvider().GetType(); typ != corev1.IdentityProvider_Status_TYPE_UNKNOWN {
+		return typ.String()
+	}
+
+	authn := a.info.GetAuthenticator()
+	if authn.GetMode() == corev1.Session_Status_Authentication_Info_Authenticator_PASSKEY {
+		return authn.GetMode().String()
+	}
+
+	if typ := authn.GetType(); typ != corev1.Authenticator_Status_TYPE_UNKNOWN {
+		return typ.String()
+	}
+
+	return ""
+}
+
+func (a *Attempt) getResult(ctx context.Context, err error) (string, Reason) {
+	if err == nil {
+		return metrics.OutcomeSuccess, ""
+	}
+
+	reason := a.getReason(err)
+
+	switch reason {
+	case ReasonInternalError, ReasonIdentityProviderError:
+		switch {
+		case a.isRejected:
+			return metrics.OutcomeRejected, reason
+		case isCanceled(err), errors.Is(ctx.Err(), context.Canceled):
+			return metrics.OutcomeCancelled, ""
+		default:
+			return metrics.OutcomeFailure, reason
+		}
+	case "":
+		if isCanceled(err) {
+			return metrics.OutcomeCancelled, ""
+		}
+		return metrics.OutcomeRejected, getRejectionReason(err)
+	default:
+		return metrics.OutcomeRejected, reason
+	}
+}
+
+func getRejectionReason(err error) Reason {
+	switch status.Code(err) {
+	case codes.InvalidArgument:
+		return ReasonInvalidRequest
+	case codes.Unauthenticated:
+		return ReasonInvalidCredential
+	default:
+		return ""
+	}
+}
+
+func isCanceled(err error) bool {
+	return errors.Is(err, context.Canceled) || status.Code(err) == codes.Canceled
 }

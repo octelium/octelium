@@ -25,6 +25,8 @@ import (
 	"github.com/octelium/octelium/cluster/common/grpcutils"
 	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
+	"github.com/octelium/octelium/pkg/grpcerr"
+	"google.golang.org/grpc/status"
 )
 
 func (s *server) getAuthAttemptOpts(userAgent, clientAddr string) *authevents.AttemptOpts {
@@ -56,8 +58,8 @@ func (s *server) newAuthAttemptHTTP(r *http.Request,
 	return r.WithContext(ctx), attempt
 }
 
-func (s *server) finishAuthAttempt(attempt *authevents.Attempt, err error) {
-	s.authEvents.Finish(attempt, err)
+func (s *server) finishAuthAttempt(ctx context.Context, attempt *authevents.Attempt, err error) {
+	s.authEvents.Finish(ctx, attempt, err)
 }
 
 func getAttemptIdentityProvider(idp *corev1.IdentityProvider) *corev1.Session_Status_Authentication_Info_IdentityProvider {
@@ -75,6 +77,14 @@ func getSessionAuthenticatorMode(sess *corev1.Session) corev1.Session_Status_Aut
 	default:
 		return corev1.Session_Status_Authentication_Info_Authenticator_DEFAULT
 	}
+}
+
+func getLoginStateReason(err error) authevents.Reason {
+	if _, ok := status.FromError(err); !ok || grpcerr.IsNotFound(err) || grpcerr.IsInvalidArg(err) {
+		return authevents.ReasonInvalidRequest
+	}
+
+	return authevents.ReasonInternalError
 }
 
 func getUserStateReason(usr *corev1.User) authevents.Reason {

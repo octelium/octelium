@@ -124,7 +124,7 @@ func (s *server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		loginState, err := s.doGenerateLoginState(ctx, provider, r.URL.Query().Encode(), w, r)
+		loginState, err := s.generateLoginState(provider, r.URL.Query().Encode(), w, r)
 		if err != nil {
 			w.WriteHeader(http.StatusBadRequest)
 			return

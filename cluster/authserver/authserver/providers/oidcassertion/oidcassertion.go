@@ -115,7 +115,9 @@ func (c *Connector) AuthenticateAssertion(ctx context.Context, req *authv1.Authe
 
 	switch spec.Type.(type) {
 	case *corev1.IdentityProvider_Spec_OIDCIdentityToken_IssuerURL:
-		provider, err := oidc.NewProvider(ctx, spec.GetIssuerURL())
+		provider, err := utils.DoRequest(ctx, c.c, func() (*oidc.Provider, error) {
+			return oidc.NewProvider(ctx, spec.GetIssuerURL())
+		})
 		if err != nil {
 			return nil, nil, err
 		}
@@ -148,7 +150,7 @@ func (c *Connector) AuthenticateAssertion(ctx context.Context, req *authv1.Authe
 	}
 
 	zap.L().Debug("Starting verifying OIDC assertion", zap.String("name", c.Name()))
-	idTkn, err := verifier.Verify(ctx, idToken)
+	idTkn, err := c.verifyIDToken(ctx, verifier, idToken)
 	if err != nil {
 		return nil, nil, errors.Errorf("Could not verify idToken: %+v", err)
 	}
@@ -212,4 +214,13 @@ func (c *Connector) AuthenticateAssertion(ctx context.Context, req *authv1.Authe
 			AssertionMap: claims,
 		}),
 	}, nil
+}
+
+func (c *Connector) verifyIDToken(ctx context.Context,
+	verifier *oidc.IDTokenVerifier, idToken string) (*oidc.IDToken, error) {
+	if c.c.Spec.GetOidcIdentityToken().GetJwksContent() != "" {
+		return verifier.Verify(ctx, idToken)
+	}
+
+	return utils.VerifyIDToken(ctx, c.c, verifier, idToken)
 }

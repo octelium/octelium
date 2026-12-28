@@ -41,7 +41,7 @@ const maxAuthenticatorPerUser = 32
 const maxAuthenticatorChangeAge = 15 * time.Minute
 
 func (s *server) doCreateAuthenticator(ctx context.Context,
-	req *authv1.CreateAuthenticatorRequest) (*authv1.Authenticator, error) {
+	req *authv1.CreateAuthenticatorRequest) (_ *authv1.Authenticator, retErr error) {
 	sess, err := s.getSessionFromGRPCCtx(ctx)
 	if err != nil {
 		return nil, err
@@ -85,6 +85,10 @@ func (s *server) doCreateAuthenticator(ctx context.Context,
 	default:
 		return nil, s.errInvalidArg("Unknown type")
 	}
+
+	defer func() {
+		addRegistrationErr(ctx, req.Type.String(), retErr)
+	}()
 
 	if err := s.checkAuthenticatorRegistration(ctx, sess, corev1.Authenticator_Status_Type(req.Type)); err != nil {
 		return nil, err

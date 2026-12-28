@@ -72,6 +72,11 @@ const (
 	AttrDeviceState    = attribute.Key("octelium.device.state")
 	AttrSigningKeyType = attribute.Key("octelium.signing_key.type")
 
+	AttrAuthnType             = attribute.Key("octelium.authn.type")
+	AttrAuthnMethod           = attribute.Key("octelium.authn.method")
+	AttrAuthnProviderType     = attribute.Key("octelium.authn.provider.type")
+	AttrAuthnRegistrationType = attribute.Key("octelium.authn.registration.type")
+
 	AttrCPUMode                = semconv.CPUModeKey
 	AttrGoMemoryType           = semconv.GoMemoryTypeKey
 	AttrErrorType              = semconv.ErrorTypeKey

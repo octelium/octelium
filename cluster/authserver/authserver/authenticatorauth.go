@@ -501,7 +501,7 @@ func (s *server) validatePreChallenge(req *authv1.RegisterAuthenticatorBeginRequ
 }
 
 func (s *server) doRegisterAuthenticatorBegin(ctx context.Context,
-	req *authv1.RegisterAuthenticatorBeginRequest) (*authv1.RegisterAuthenticatorBeginResponse, error) {
+	req *authv1.RegisterAuthenticatorBeginRequest) (_ *authv1.RegisterAuthenticatorBeginResponse, retErr error) {
 
 	sess, err := s.getSessionFromGRPCCtx(ctx)
 	if err != nil {
@@ -535,6 +535,10 @@ func (s *server) doRegisterAuthenticatorBegin(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
+
+	defer func(typ string) {
+		addRegistrationErr(ctx, typ, retErr)
+	}(authn.Status.Type.String())
 
 	var fac authenticators.Factor
 
@@ -678,7 +682,7 @@ func (s *server) checkAuthenticatorRateLimit(ctx context.Context, authn *corev1.
 }
 
 func (s *server) doRegisterAuthenticatorFinish(ctx context.Context,
-	req *authv1.RegisterAuthenticatorFinishRequest) (*authv1.RegisterAuthenticatorFinishResponse, error) {
+	req *authv1.RegisterAuthenticatorFinishRequest) (_ *authv1.RegisterAuthenticatorFinishResponse, retErr error) {
 	var err error
 
 	if req.ChallengeResponse == nil {
@@ -712,6 +716,10 @@ func (s *server) doRegisterAuthenticatorFinish(ctx context.Context,
 	if err != nil {
 		return nil, err
 	}
+
+	defer func(typ string) {
+		addRegistrationErr(ctx, typ, retErr)
+	}(authn.Status.Type.String())
 
 	nullifyCurrAndUpdate := func() error {
 		authn.Status.AuthenticationAttempt = nil
@@ -837,6 +845,8 @@ func (s *server) doRegisterAuthenticatorFinish(ctx context.Context,
 			return nil, s.errInternalErr(err)
 		}
 	}
+
+	addRegistration(ctx, authn.Status.Type.String(), nil)
 
 	return &authv1.RegisterAuthenticatorFinishResponse{}, nil
 }

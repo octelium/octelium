@@ -21,6 +21,8 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -31,6 +33,9 @@ import (
 	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/admin"
 	"github.com/octelium/octelium/cluster/authserver/authserver/providers/utils"
+	"github.com/octelium/octelium/cluster/common/authevents"
+	"github.com/octelium/octelium/cluster/common/metrics"
+	"github.com/octelium/octelium/cluster/common/metrics/metricstest"
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/octelium/octelium/cluster/common/tests/tstuser"
 	"github.com/octelium/octelium/pkg/utils/utilrand"
@@ -535,5 +540,114 @@ func TestAuthenticateAssertionInvalidTokens(t *testing.T) {
 		assert.Nil(t, usr)
 		assert.Nil(t, info)
 		assert.NotNil(t, err)
+	}
+}
+
+func TestProviderRequestMetrics(t *testing.T) {
+	priv, err := rsa.GenerateKey(rand.Reader, 2048)
+	assert.Nil(t, err)
+	jwks, err := json.Marshal(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: &priv.PublicKey, Algorithm: string(jose.RS256)}}})
+	assert.Nil(t, err)
+
+	idpSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/jwks":
+			w.Write(jwks)
+		default:
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+	}))
+	t.Cleanup(idpSrv.Close)
+
+	claims := &jwt.RegisteredClaims{
+		Issuer:    idpSrv.URL,
+		Subject:   "workload",
+		Audience:  jwt.ClaimStrings{"https://evil.example.com"},
+		ExpiresAt: jwt.NewNumericDate(time.Now().Add(time.Hour)),
+	}
+	token, err := jwt.NewWithClaims(jwt.SigningMethodRS256, claims).SignedString(priv)
+	assert.Nil(t, err)
+
+	for _, tt := range []struct {
+		name    string
+		spec    *corev1.IdentityProvider_Spec_OIDCIdentityToken
+		request string
+		outcome string
+		reason  authevents.Reason
+	}{
+		{
+			name: "JWKSContent",
+			spec: &corev1.IdentityProvider_Spec_OIDCIdentityToken{
+				Type: &corev1.IdentityProvider_Spec_OIDCIdentityToken_JwksContent{JwksContent: string(jwks)},
+			},
+			outcome: metrics.OutcomeRejected,
+			reason:  authevents.ReasonInvalidCredential,
+		},
+		{
+			name: "JWKSURL",
+			spec: &corev1.IdentityProvider_Spec_OIDCIdentityToken{
+				Type: &corev1.IdentityProvider_Spec_OIDCIdentityToken_JwksURL{JwksURL: idpSrv.URL + "/jwks"},
+			},
+			request: metrics.OutcomeSuccess,
+			outcome: metrics.OutcomeRejected,
+			reason:  authevents.ReasonInvalidCredential,
+		},
+		{
+			name: "UnavailableJWKSURL",
+			spec: &corev1.IdentityProvider_Spec_OIDCIdentityToken{
+				Type: &corev1.IdentityProvider_Spec_OIDCIdentityToken_JwksURL{JwksURL: idpSrv.URL + "/unavailable"},
+			},
+			request: metrics.OutcomeFailure,
+			outcome: metrics.OutcomeFailure,
+			reason:  authevents.ReasonIdentityProviderError,
+		},
+		{
+			name: "UnavailableIssuer",
+			spec: &corev1.IdentityProvider_Spec_OIDCIdentityToken{
+				Type: &corev1.IdentityProvider_Spec_OIDCIdentityToken_IssuerURL{IssuerURL: idpSrv.URL},
+			},
+			request: metrics.OutcomeFailure,
+			outcome: metrics.OutcomeFailure,
+			reason:  authevents.ReasonIdentityProviderError,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			reader := metricstest.New(t)
+
+			tt.spec.Issuer = idpSrv.URL
+			c, err := NewConnector(t.Context(), &utils.ProviderOpts{
+				ClusterConfig: &corev1.ClusterConfig{Status: &corev1.ClusterConfig_Status{Domain: "example.com"}},
+				Provider: &corev1.IdentityProvider{
+					Metadata: &metav1.Metadata{Name: "oidc", Uid: "provider-uid"},
+					Status:   &corev1.IdentityProvider_Status{Type: corev1.IdentityProvider_Status_OIDC_IDENTITY_TOKEN},
+					Spec: &corev1.IdentityProvider_Spec{
+						Type: &corev1.IdentityProvider_Spec_OidcIdentityToken{
+							OidcIdentityToken: tt.spec,
+						},
+					},
+				},
+			})
+			assert.Nil(t, err)
+
+			ctx, attempt := authevents.NewAttempt(t.Context(),
+				corev1.Session_Status_Authentication_Info_IDENTITY_PROVIDER, nil)
+			_, _, err = c.AuthenticateAssertion(ctx, &authv1.AuthenticateWithAssertionRequest{Assertion: token})
+			assert.NotNil(t, err)
+			attempt.SetReason(authevents.ReasonInvalidCredential)
+			var publisher *authevents.Publisher
+			publisher.Finish(ctx, attempt, err)
+
+			if tt.request == "" {
+				assert.Empty(t, reader.ListPoints(metrics.AuthnProviderRequestDuration.Definition))
+			} else {
+				assert.Equal(t, 1, reader.GetCount(metrics.AuthnProviderRequestDuration.Definition))
+				assert.Equal(t, 1, reader.GetCount(metrics.AuthnProviderRequestDuration.Definition,
+					metrics.AttrAuthnProviderType.String("OIDC_IDENTITY_TOKEN"),
+					metrics.AttrOutcome.String(tt.request)))
+			}
+			assert.Equal(t, float64(1), reader.GetValue(metrics.AuthnAttempts.Definition,
+				metrics.AttrOutcome.String(tt.outcome), metrics.AttrReason.String(string(tt.reason))))
+		})
 	}
 }

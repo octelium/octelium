@@ -189,8 +189,6 @@ func (s *server) savePendingClientAuthFromQuery(ctx context.Context,
 
 func (s *server) handleAuth(w http.ResponseWriter, r *http.Request) {
 
-	ctx := r.Context()
-
 	if err := s.checkXOcteliumOrigin(r); err != nil {
 		w.WriteHeader(http.StatusBadRequest)
 		return
@@ -229,7 +227,7 @@ func (s *server) handleAuth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	loginState, err := s.doGenerateLoginState(ctx, provider, req.Query, w, r)
+	loginState, err := s.generateLoginState(provider, req.Query, w, r)
 	if err != nil {
 		if grpcerr.IsInternal(err) {
 			w.WriteHeader(http.StatusInternalServerError)
@@ -266,7 +264,7 @@ func (s *server) handleAuthCallback(w http.ResponseWriter, r *http.Request) {
 	doRedirect := func(err error) {
 		zap.L().Debug("Auth callback error", zap.Error(err))
 
-		s.finishAuthAttempt(attempt, err)
+		s.finishAuthAttempt(r.Context(), attempt, err)
 		http.Redirect(w, r, s.rootURL, http.StatusSeeOther)
 	}
 
@@ -277,6 +275,7 @@ func (s *server) handleAuthCallback(w http.ResponseWriter, r *http.Request) {
 	userState, err := s.getLoginStateFromCallback(r)
 	if err != nil {
 		zap.L().Debug("Could not get login state", zap.Error(err))
+		attempt.SetReason(getLoginStateReason(err))
 		doRedirect(err)
 		return
 	}
@@ -341,6 +340,8 @@ func (s *server) handleAuthCallback(w http.ResponseWriter, r *http.Request) {
 		doRedirect(err)
 		return
 	}
+
+	s.finishAuthAttempt(ctx, attempt, nil)
 }
 
 func (s *server) setAuthCallbackResponse(r *http.Request, w http.ResponseWriter,
@@ -683,6 +684,21 @@ func (s *server) getLogoutCookies() []*http.Cookie {
 			SameSite: http.SameSiteNoneMode,
 		},
 	}
+}
+
+func (s *server) generateLoginState(provider utils.Provider, query string,
+	w http.ResponseWriter, r *http.Request) (*loginState, error) {
+
+	r, attempt := s.newAuthAttemptHTTP(r, corev1.Session_Status_Authentication_Info_IDENTITY_PROVIDER)
+	attempt.SetIdentityProvider(getAttemptIdentityProvider(provider.Provider()))
+
+	ret, err := s.doGenerateLoginState(r.Context(), provider, query, w, r)
+	if err != nil {
+		s.finishAuthAttempt(r.Context(), attempt, err)
+		return nil, err
+	}
+
+	return ret, nil
 }
 
 func (s *server) doGenerateLoginState(ctx context.Context,

@@ -29,6 +29,7 @@ import (
 	"github.com/octelium/octelium/cluster/common/browserorigin"
 	"github.com/octelium/octelium/cluster/common/cache"
 	"github.com/octelium/octelium/cluster/common/grpcutils"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/urscsrv"
 	"github.com/octelium/octelium/pkg/grpcerr"
 	"go.uber.org/zap"
@@ -49,6 +50,7 @@ func (s *server) unaryServerInterceptor(ctx context.Context, req any,
 				zap.String("method", info.FullMethod),
 				zap.Any("panic", r),
 				zap.ByteString("stack", debug.Stack()))
+			metrics.PanicRecoveries.Add(context.Background(), 1)
 			resp = nil
 			err = s.errInternal("Panic in the gRPC handler: %v", r)
 		}
@@ -128,7 +130,7 @@ func (s *authMainSvc) AuthenticateWithAuthenticationToken(ctx context.Context,
 	req *authv1.AuthenticateWithAuthenticationTokenRequest) (*authv1.SessionToken, error) {
 	ctx, attempt := s.s.newAuthAttemptGRPC(ctx, corev1.Session_Status_Authentication_Info_CREDENTIAL)
 	ret, err := s.s.doAuthenticateWithAuthenticationToken(ctx, req)
-	s.s.finishAuthAttempt(attempt, err)
+	s.s.finishAuthAttempt(ctx, attempt, err)
 	return ret, err
 }
 
@@ -136,7 +138,7 @@ func (s *authMainSvc) AuthenticateWithAssertion(ctx context.Context,
 	req *authv1.AuthenticateWithAssertionRequest) (*authv1.SessionToken, error) {
 	ctx, attempt := s.s.newAuthAttemptGRPC(ctx, corev1.Session_Status_Authentication_Info_IDENTITY_PROVIDER)
 	ret, err := s.s.doAuthenticateWithAssertion(ctx, req)
-	s.s.finishAuthAttempt(attempt, err)
+	s.s.finishAuthAttempt(ctx, attempt, err)
 	return ret, err
 }
 
@@ -144,7 +146,7 @@ func (s *authMainSvc) AuthenticateWithRefreshToken(ctx context.Context,
 	req *authv1.AuthenticateWithRefreshTokenRequest) (*authv1.SessionToken, error) {
 	ctx, attempt := s.s.newAuthAttemptGRPC(ctx, corev1.Session_Status_Authentication_Info_REFRESH_TOKEN)
 	ret, err := s.s.doAuthenticateWithRefreshToken(ctx, req)
-	s.s.finishAuthAttempt(attempt, err)
+	s.s.finishAuthAttempt(ctx, attempt, err)
 	return ret, err
 }
 
@@ -172,7 +174,7 @@ func (s *authMainSvc) AuthenticateWithAuthenticator(ctx context.Context,
 
 	ctx, attempt := s.s.newAuthAttemptGRPC(ctx, corev1.Session_Status_Authentication_Info_AUTHENTICATOR)
 	ret, err := s.s.doAuthenticateWithAuthenticator(ctx, req)
-	s.s.finishAuthAttempt(attempt, err)
+	s.s.finishAuthAttempt(ctx, attempt, err)
 	return ret, err
 }
 
@@ -241,7 +243,7 @@ func (s *authMainSvc) AuthenticateWithPasskey(ctx context.Context,
 
 	ctx, attempt := s.s.newAuthAttemptGRPC(ctx, corev1.Session_Status_Authentication_Info_AUTHENTICATOR)
 	ret, err := s.s.doAuthenticateWithPasskey(ctx, req)
-	s.s.finishAuthAttempt(attempt, err)
+	s.s.finishAuthAttempt(ctx, attempt, err)
 	return ret, err
 }
 

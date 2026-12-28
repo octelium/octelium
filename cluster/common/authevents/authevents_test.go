@@ -77,7 +77,7 @@ func (c *fakePubSub) getReqs() []*rpubsubv1.PublishRequest {
 
 type fakeOcteliumC struct {
 	octeliumc.ClientInterface
-	pubSubC *fakePubSub
+	pubSubC rpubsubv1.MainServiceClient
 }
 
 func (c *fakeOcteliumC) PubSubC() rpubsubv1.MainServiceClient {
@@ -389,20 +389,20 @@ func TestPublisher(t *testing.T) {
 		})
 
 		var nilPublisher *Publisher
-		assert.False(t, nilPublisher.Finish(nil, grpcutils.Internal("")))
+		assert.False(t, nilPublisher.Finish(ctx, nil, grpcutils.Internal("")))
 
 		_, attempt := NewAttempt(ctx, corev1.Session_Status_Authentication_Info_REFRESH_TOKEN, nil)
-		assert.False(t, p.Finish(attempt, grpcutils.Internal("")))
+		assert.False(t, p.Finish(ctx, attempt, grpcutils.Internal("")))
 
 		_, attempt = newVerifiedAttempt(ctx)
 		attempt.SetReason(ReasonRevokedCredential)
 		for range keyLimit {
-			assert.True(t, p.Finish(attempt, grpcutils.Unauthenticated("")))
+			assert.True(t, p.Finish(ctx, attempt, grpcutils.Unauthenticated("")))
 		}
-		assert.False(t, p.Finish(attempt, grpcutils.Unauthenticated("")))
+		assert.False(t, p.Finish(ctx, attempt, grpcutils.Unauthenticated("")))
 
 		_, attempt = newVerifiedAttempt(ctx)
-		assert.True(t, p.Finish(attempt, grpcutils.Unauthenticated("")))
+		assert.True(t, p.Finish(ctx, attempt, grpcutils.Unauthenticated("")))
 
 		p.Run(ctx)
 
@@ -437,7 +437,7 @@ func TestPublisher(t *testing.T) {
 		admitted := 0
 		for range verifiedBurst * 2 {
 			_, attempt := newVerifiedAttempt(ctx)
-			if p.Finish(attempt, grpcutils.Unauthenticated("")) {
+			if p.Finish(ctx, attempt, grpcutils.Unauthenticated("")) {
 				admitted++
 			}
 		}
@@ -450,7 +450,7 @@ func TestPublisher(t *testing.T) {
 			attempt.SetIdentityProvider(&corev1.Session_Status_Authentication_Info_IdentityProvider{
 				IdentityProviderRef: newObjRef("IdentityProvider"),
 			})
-			if p.Finish(attempt, grpcutils.Unauthenticated("")) {
+			if p.Finish(ctx, attempt, grpcutils.Unauthenticated("")) {
 				admitted++
 			}
 		}
@@ -469,14 +469,14 @@ func TestPublisher(t *testing.T) {
 		p.Run(ctx)
 
 		_, attempt := newVerifiedAttempt(ctx)
-		assert.True(t, p.Finish(attempt, grpcutils.Unauthenticated("")))
+		assert.True(t, p.Finish(ctx, attempt, grpcutils.Unauthenticated("")))
 
 		assert.Eventually(t, func() bool {
 			return len(pubSubC.getReqs()) == 1 && time.Now().UnixNano() < p.pausedUntil.Load()
 		}, 10*time.Second, 50*time.Millisecond)
 
 		_, attempt = newVerifiedAttempt(ctx)
-		assert.False(t, p.Finish(attempt, grpcutils.Unauthenticated("")))
+		assert.False(t, p.Finish(ctx, attempt, grpcutils.Unauthenticated("")))
 	}
 
 	{
@@ -491,7 +491,7 @@ func TestPublisher(t *testing.T) {
 		p.Run(ctx)
 
 		_, attempt := newVerifiedAttempt(ctx)
-		assert.True(t, p.Finish(attempt, grpcutils.Unauthenticated("")))
+		assert.True(t, p.Finish(ctx, attempt, grpcutils.Unauthenticated("")))
 
 		assert.Eventually(t, func() bool {
 			return len(pubSubC.getReqs()) == 1 &&
@@ -511,14 +511,14 @@ func TestPublisher(t *testing.T) {
 		p.Run(ctx)
 
 		_, attempt := newVerifiedAttempt(ctx)
-		assert.True(t, p.Finish(attempt, grpcutils.Unauthenticated("")))
+		assert.True(t, p.Finish(ctx, attempt, grpcutils.Unauthenticated("")))
 
 		assert.Eventually(t, func() bool {
 			return len(pubSubC.getReqs()) == 1
 		}, 10*time.Second, 50*time.Millisecond)
 
 		_, attempt = newVerifiedAttempt(ctx)
-		assert.True(t, p.Finish(attempt, grpcutils.Unauthenticated("")))
+		assert.True(t, p.Finish(ctx, attempt, grpcutils.Unauthenticated("")))
 	}
 
 	{
@@ -533,7 +533,7 @@ func TestPublisher(t *testing.T) {
 		admitted := 0
 		for range publisherQueueSize + 10 {
 			_, attempt := newVerifiedAttempt(ctx)
-			if p.Finish(attempt, grpcutils.Unauthenticated("")) {
+			if p.Finish(ctx, attempt, grpcutils.Unauthenticated("")) {
 				admitted++
 			}
 		}
@@ -554,21 +554,21 @@ func TestPublisherKeyWindow(t *testing.T) {
 		_, attempt := newVerifiedAttempt(ctx)
 		attempt.SetReason(ReasonRevokedCredential)
 		for range keyLimit {
-			assert.True(t, p.Finish(attempt, grpcutils.Unauthenticated("")))
+			assert.True(t, p.Finish(ctx, attempt, grpcutils.Unauthenticated("")))
 		}
-		assert.False(t, p.Finish(attempt, grpcutils.Unauthenticated("")))
+		assert.False(t, p.Finish(ctx, attempt, grpcutils.Unauthenticated("")))
 
 		_, otherAttempt := newVerifiedAttempt(ctx)
-		assert.True(t, p.Finish(otherAttempt, grpcutils.Unauthenticated("")))
+		assert.True(t, p.Finish(ctx, otherAttempt, grpcutils.Unauthenticated("")))
 
 		time.Sleep(keyWindow / 2)
-		assert.False(t, p.Finish(attempt, grpcutils.Unauthenticated("")))
+		assert.False(t, p.Finish(ctx, attempt, grpcutils.Unauthenticated("")))
 
 		time.Sleep(keyWindow / 2)
 		for range keyLimit {
-			assert.True(t, p.Finish(attempt, grpcutils.Unauthenticated("")))
+			assert.True(t, p.Finish(ctx, attempt, grpcutils.Unauthenticated("")))
 		}
-		assert.False(t, p.Finish(attempt, grpcutils.Unauthenticated("")))
+		assert.False(t, p.Finish(ctx, attempt, grpcutils.Unauthenticated("")))
 
 		time.Sleep(keyCleanupWindow)
 		synctest.Wait()

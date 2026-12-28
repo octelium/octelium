@@ -257,6 +257,8 @@ func (s *server) handleOAuth2TokenClientCredentials(w http.ResponseWriter, r *ht
 		return
 	}
 
+	s.finishAuthAttempt(ctx, attempt, nil)
+
 	w.Write(respBytes)
 }
 
@@ -309,10 +311,12 @@ func (s *server) setOAuth2TokenHeaders(w http.ResponseWriter) {
 func (s *server) returnOAuth2Err(w http.ResponseWriter,
 	r *http.Request, errCode string, statusCode int) {
 
+	ctx := r.Context()
+
 	if statusCode == http.StatusInternalServerError {
-		s.finishAuthAttempt(authevents.GetAttempt(r.Context()), grpcutils.Internal("%s", errCode))
+		s.finishAuthAttempt(ctx, authevents.GetAttempt(ctx), grpcutils.Internal("%s", errCode))
 	} else {
-		s.finishAuthAttempt(authevents.GetAttempt(r.Context()), grpcutils.Unauthenticated("%s", errCode))
+		s.finishAuthAttempt(ctx, authevents.GetAttempt(ctx), grpcutils.Unauthenticated("%s", errCode))
 	}
 
 	resp := &oauth2ErrorResponse{
@@ -467,6 +471,8 @@ func (s *server) handleOAuth2TokenClientCredentialsOIDC(w http.ResponseWriter, r
 		s.returnOAuth2Err(w, r, "server_error", 500)
 		return
 	}
+
+	s.finishAuthAttempt(ctx, attempt, nil)
 
 	w.Write(respBytes)
 }

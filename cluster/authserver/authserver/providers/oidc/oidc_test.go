@@ -23,6 +23,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -32,9 +33,13 @@ import (
 	"github.com/octelium/octelium/apis/main/metav1"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/admin"
 	"github.com/octelium/octelium/cluster/authserver/authserver/providers/utils"
+	"github.com/octelium/octelium/cluster/common/authevents"
 	"github.com/octelium/octelium/cluster/common/celengine"
+	"github.com/octelium/octelium/cluster/common/metrics"
+	"github.com/octelium/octelium/cluster/common/metrics/metricstest"
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/octelium/octelium/pkg/utils/utilrand"
+	"github.com/pkg/errors"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/oauth2"
@@ -545,4 +550,86 @@ func TestHandleCallbackUserInfoPreservesAuthenticationClaims(t *testing.T) {
 	assert.Equal(t, "updated@example.com", info.GetIdentityProvider().Email)
 	assert.Equal(t, "https://example.com/avatar.png", info.GetIdentityProvider().PicURL)
 	assert.Equal(t, corev1.Session_Status_Authentication_Info_AAL2, info.Aal)
+}
+
+type oidcTestTransport func(r *http.Request) (*http.Response, error)
+
+func (f oidcTestTransport) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestProviderRequestMetrics(t *testing.T) {
+	provider, oidcSrv := newCallbackTestConnector(t)
+	provider.c.Spec.GetOidc().UseUserInfoEndpoint = true
+	provider.c.Status = &corev1.IdentityProvider_Status{Type: corev1.IdentityProvider_Status_OIDC}
+
+	doTest := func(t *testing.T, path string, code string) (*metricstest.Reader, error) {
+		reader := metricstest.New(t)
+		r, login := newCallbackTestRequest(t, provider, oidcSrv, mockoidc.DefaultUser())
+		assert.Equal(t, 1, reader.GetCount(metrics.AuthnProviderRequestDuration.Definition,
+			metrics.AttrOutcome.String(metrics.OutcomeSuccess)))
+
+		if code != "" {
+			q := r.URL.Query()
+			q.Set("code", code)
+			r.URL.RawQuery = q.Encode()
+		}
+
+		ctx, attempt := authevents.NewAttempt(r.Context(),
+			corev1.Session_Status_Authentication_Info_IDENTITY_PROVIDER, nil)
+		ctx = context.WithValue(ctx, oauth2.HTTPClient, &http.Client{
+			Transport: oidcTestTransport(func(r *http.Request) (*http.Response, error) {
+				if path != "" && strings.HasSuffix(r.URL.Path, path) {
+					return nil, errors.New("connection refused")
+				}
+				return http.DefaultTransport.RoundTrip(r)
+			}),
+		})
+
+		_, err := provider.HandleCallback(r.WithContext(ctx), login)
+
+		attempt.SetReason(authevents.ReasonInvalidCredential)
+		var publisher *authevents.Publisher
+		publisher.Finish(ctx, attempt, err)
+
+		return reader, err
+	}
+
+	t.Run("success", func(t *testing.T) {
+		reader, err := doTest(t, "", "")
+		assert.Nil(t, err)
+		assert.Equal(t, 5, reader.GetCount(metrics.AuthnProviderRequestDuration.Definition,
+			metrics.AttrAuthnProviderType.String("OIDC"), metrics.AttrOutcome.String(metrics.OutcomeSuccess)))
+		assert.Equal(t, 5, reader.GetCount(metrics.AuthnProviderRequestDuration.Definition))
+		assert.Equal(t, float64(1), reader.GetValue(metrics.AuthnAttempts.Definition,
+			metrics.AttrOutcome.String(metrics.OutcomeSuccess)))
+	})
+
+	for i, path := range []string{
+		"/.well-known/openid-configuration", "/token", "/.well-known/jwks.json", "/userinfo",
+	} {
+		t.Run(path, func(t *testing.T) {
+			reader, err := doTest(t, path, "")
+			assert.NotNil(t, err)
+			assert.Equal(t, 1, reader.GetCount(metrics.AuthnProviderRequestDuration.Definition,
+				metrics.AttrOutcome.String(metrics.OutcomeFailure)))
+			assert.Equal(t, i+1, reader.GetCount(metrics.AuthnProviderRequestDuration.Definition,
+				metrics.AttrOutcome.String(metrics.OutcomeSuccess)))
+			assert.Equal(t, float64(1), reader.GetValue(metrics.AuthnAttempts.Definition,
+				metrics.AttrOutcome.String(metrics.OutcomeFailure),
+				metrics.AttrReason.String(string(authevents.ReasonIdentityProviderError))))
+		})
+	}
+
+	t.Run("invalid code", func(t *testing.T) {
+		reader, err := doTest(t, "", "invalid")
+		assert.NotNil(t, err)
+		assert.Equal(t, 1, reader.GetCount(metrics.AuthnProviderRequestDuration.Definition,
+			metrics.AttrOutcome.String(metrics.OutcomeRejected)))
+		assert.Equal(t, 0, reader.GetCount(metrics.AuthnProviderRequestDuration.Definition,
+			metrics.AttrOutcome.String(metrics.OutcomeFailure)))
+		assert.Equal(t, float64(1), reader.GetValue(metrics.AuthnAttempts.Definition,
+			metrics.AttrOutcome.String(metrics.OutcomeRejected),
+			metrics.AttrReason.String(string(authevents.ReasonInvalidCredential))))
+	})
 }

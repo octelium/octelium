@@ -94,7 +94,7 @@ func (s *server) getLoginStateFromCallback(r *http.Request) (*loginState, error)
 	case http.MethodGet:
 		q := r.URL.Query()
 		if errMsg := q.Get("error"); errMsg != "" {
-			s.setLoginStateProviderError(r)
+			s.setLoginStateProviderError(r, errMsg)
 			return nil, errors.Errorf("%s", q.Get("error_description"))
 		}
 
@@ -126,7 +126,7 @@ func (s *server) getLoginStateFromCallback(r *http.Request) (*loginState, error)
 	return s.getLoginStateFromStateID(r.Context(), stateID)
 }
 
-func (s *server) setLoginStateProviderError(r *http.Request) {
+func (s *server) setLoginStateProviderError(r *http.Request, errCode string) {
 	attempt := authevents.GetAttempt(r.Context())
 	if attempt == nil {
 		return
@@ -156,8 +156,21 @@ func (s *server) setLoginStateProviderError(r *http.Request) {
 
 	attempt.SetEligible()
 	attempt.SetReason(authevents.ReasonIdentityProviderError)
+	if isIdentityProviderRejection(errCode) {
+		attempt.SetRejected()
+	}
 	if provider, err := s.getWebProviderFromUID(state.UID); err == nil {
 		attempt.SetIdentityProvider(getAttemptIdentityProvider(provider.Provider()))
+	}
+}
+
+func isIdentityProviderRejection(errCode string) bool {
+	switch errCode {
+	case "access_denied", "login_required", "consent_required",
+		"interaction_required", "account_selection_required":
+		return true
+	default:
+		return false
 	}
 }
 
