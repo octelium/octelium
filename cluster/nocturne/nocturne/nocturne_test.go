@@ -25,11 +25,11 @@ import (
 	"github.com/octelium/octelium/apis/cluster/cclusterv1"
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/apis/main/metav1"
+	"github.com/octelium/octelium/apis/rsc/rcorev1"
 	"github.com/octelium/octelium/apis/rsc/rmetav1"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/admin"
 	"github.com/octelium/octelium/cluster/apiserver/apiserver/user"
-	"github.com/octelium/octelium/cluster/common/postgresutils"
-	"github.com/octelium/octelium/cluster/common/redisutils"
+	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/tests"
 	"github.com/octelium/octelium/cluster/common/tests/tstuser"
 	"github.com/octelium/octelium/cluster/common/upstream"
@@ -44,6 +44,7 @@ import (
 	"github.com/octelium/octelium/pkg/utils/utilrand"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 	k8scorev1 "k8s.io/api/core/v1"
 	k8smetav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -239,20 +240,57 @@ func TestRunSessionControllerDefaultRegionOnly(t *testing.T) {
 	assert.Contains(t, active, westIdx)
 }
 
+type testSessionWatchClient struct {
+	octeliumc.ClientInterface
+	rcorev1.ResourceServiceClient
+	watchCh  chan context.CancelFunc
+	resumeCh chan struct{}
+}
+
+func (c *testSessionWatchClient) CoreC() rcorev1.ResourceServiceClient {
+	return c
+}
+
+func (c *testSessionWatchClient) WatchSession(ctx context.Context, opts *rmetav1.WatchOptions,
+	callOpts ...grpc.CallOption) (grpc.ServerStreamingClient[rmetav1.WatchEvent], error) {
+	ctx, cancel := context.WithCancel(ctx)
+	select {
+	case c.watchCh <- cancel:
+	case <-ctx.Done():
+		cancel()
+		return nil, ctx.Err()
+	}
+	select {
+	case <-c.resumeCh:
+		return c.ResourceServiceClient.WatchSession(ctx, opts, callOpts...)
+	case <-ctx.Done():
+		cancel()
+		return nil, ctx.Err()
+	}
+}
+
 type testMissedDeleteSessionController struct {
 	*sesscontroller.Controller
+	uid       string
+	liveUID   string
 	addedCh   chan string
 	updatedCh chan string
 	deletedCh chan string
 }
 
 func (c *testMissedDeleteSessionController) OnAdd(ctx context.Context, sess *corev1.Session) error {
+	if sess.Metadata.Uid != c.uid && sess.Metadata.Uid != c.liveUID {
+		return nil
+	}
 	err := c.Controller.OnAdd(ctx, sess)
 	c.addedCh <- sess.Metadata.Uid
 	return err
 }
 
 func (c *testMissedDeleteSessionController) OnUpdate(ctx context.Context, new, old *corev1.Session) error {
+	if new.Metadata.Uid != c.liveUID {
+		return nil
+	}
 	err := c.Controller.OnUpdate(ctx, new, old)
 	if new.Metadata.DisplayName == "updated" {
 		c.updatedCh <- new.Metadata.Uid
@@ -261,6 +299,9 @@ func (c *testMissedDeleteSessionController) OnUpdate(ctx context.Context, new, o
 }
 
 func (c *testMissedDeleteSessionController) OnDelete(ctx context.Context, sess *corev1.Session) error {
+	if sess.Metadata.Uid != c.uid && sess.Metadata.Uid != c.liveUID {
+		return nil
+	}
 	err := c.Controller.OnDelete(ctx, sess)
 	c.deletedCh <- sess.Metadata.Uid
 	return err
@@ -303,57 +344,79 @@ func TestRunSessionControllerMissedDelete(t *testing.T) {
 		return usr, indexes[0].Index
 	}
 
+	usr, idx := connect()
+	liveUsr, liveIdx := connect()
+	client := &testSessionWatchClient{
+		ClientInterface:       fakeC.OcteliumC,
+		ResourceServiceClient: fakeC.OcteliumC.CoreC(),
+		watchCh:               make(chan context.CancelFunc),
+		resumeCh:              make(chan struct{}),
+	}
 	ctl := &testMissedDeleteSessionController{
 		Controller: sesscontroller.NewController(fakeC.OcteliumC),
-		addedCh:    make(chan string, 100),
-		updatedCh:  make(chan string, 100),
-		deletedCh:  make(chan string, 100),
+		uid:        usr.Session.Metadata.Uid,
+		liveUID:    liveUsr.Session.Metadata.Uid,
+		addedCh:    make(chan string, 2),
+		updatedCh:  make(chan string, 1),
+		deletedCh:  make(chan string, 2),
 	}
 
-	waitFor := func(ch chan string, uid string) {
+	waitForWatch := func() context.CancelFunc {
 		t.Helper()
-		timeoutCh := time.After(60 * time.Second)
-		for {
-			select {
-			case got := <-ch:
-				if got == uid {
-					return
-				}
-			case <-timeoutCh:
-				require.FailNow(t, "the Session event was not processed")
-			}
+		select {
+		case cancel := <-client.watchCh:
+			return cancel
+		case <-time.After(10 * time.Second):
+			t.Fatal("the Session watch did not start")
+			return nil
 		}
 	}
 
-	usr, idx := connect()
-	liveUsr, liveIdx := connect()
-	require.NoError(t, runSessionController(ctx, fakeC.OcteliumC, ctl))
-	waitFor(ctl.addedCh, usr.Session.Metadata.Uid)
+	waitForEvent := func(ch chan string, event string) string {
+		t.Helper()
+		select {
+		case uid := <-ch:
+			return uid
+		case <-time.After(10 * time.Second):
+			t.Fatalf("the Session %s event was not processed", event)
+			return ""
+		}
+	}
 
-	db, err := postgresutils.NewDB()
+	require.NoError(t, runSessionController(ctx, client, ctl))
+	disconnect := waitForWatch()
+	client.resumeCh <- struct{}{}
+	require.ElementsMatch(t, []string{ctl.uid, ctl.liveUID}, []string{
+		waitForEvent(ctl.addedCh, "add"),
+		waitForEvent(ctl.addedCh, "add"),
+	})
+
+	disconnect()
+	stop := waitForWatch()
+	defer stop()
+	_, err = client.DeleteSession(ctx, &rmetav1.DeleteOptions{Uid: ctl.uid})
 	require.NoError(t, err)
-	defer db.Close()
-
-	_, err = db.ExecContext(ctx, `DELETE FROM octelium_resources WHERE uid = $1`, usr.Session.Metadata.Uid)
+	liveUsr.Session.Metadata.DisplayName = "updated"
+	_, err = client.UpdateSession(ctx, liveUsr.Session)
 	require.NoError(t, err)
-	_, err = db.ExecContext(ctx, `UPDATE octelium_resources SET resource =
-		jsonb_set(jsonb_set(resource,
-		'{metadata,displayName}', '"updated"'),
-		'{metadata,resourceVersion}', to_jsonb($1::text))
-		WHERE uid = $2`, vutils.UUIDv7(), liveUsr.Session.Metadata.Uid)
+	close(client.resumeCh)
+
+	require.Equal(t, ctl.liveUID, waitForEvent(ctl.updatedCh, "update"))
+	select {
+	case uid := <-ctl.deletedCh:
+		t.Fatalf("unexpected Session delete after reconnect: %s", uid)
+	case <-time.After(time.Second):
+	}
+	active := getActiveIndexes()
+	assert.Contains(t, active, idx)
+	assert.Contains(t, active, liveIdx)
+
+	_, err = client.DeleteSession(ctx, &rmetav1.DeleteOptions{Uid: ctl.liveUID})
 	require.NoError(t, err)
-	require.NoError(t, redisutils.NewClient().Del(ctx, "octelium:rsc:stream:core:v1:Session").Err())
-
-	waitFor(ctl.updatedCh, liveUsr.Session.Metadata.Uid)
-	time.Sleep(1 * time.Second)
-
-	assert.Empty(t, ctl.deletedCh)
-	assert.Contains(t, getActiveIndexes(), idx)
-
-	_, err = fakeC.OcteliumC.CoreC().DeleteSession(ctx, &rmetav1.DeleteOptions{Uid: liveUsr.Session.Metadata.Uid})
-	require.NoError(t, err)
-	waitFor(ctl.deletedCh, liveUsr.Session.Metadata.Uid)
-	assert.NotContains(t, getActiveIndexes(), liveIdx)
+	require.Equal(t, ctl.liveUID, waitForEvent(ctl.deletedCh, "delete"))
+	active = getActiveIndexes()
+	assert.Contains(t, active, idx)
+	assert.NotContains(t, active, liveIdx)
 }
 
 type testController[T umetav1.ResourceObjectI] struct {
