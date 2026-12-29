@@ -18,6 +18,7 @@ package harness
 
 import (
 	"context"
+	"io"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -139,6 +140,22 @@ func (c *VClient) initRequest() *userv1.ConnectRequest {
 	}
 }
 
+func (c *VClient) initStream(stream userv1.MainService_ConnectClient) (*userv1.ConnectResponse, error) {
+	if err := stream.Send(c.initRequest()); err != nil && !errors.Is(err, io.EOF) {
+		return nil, err
+	}
+
+	for {
+		msg, err := stream.Recv()
+		if err != nil {
+			return nil, err
+		}
+		if msg.GetState() != nil {
+			return msg, nil
+		}
+	}
+}
+
 func (c *VClient) Connect(ctx context.Context) error {
 	c.connectMu.Lock()
 	defer c.connectMu.Unlock()
@@ -195,24 +212,15 @@ func (c *VClient) doConnect(ctx context.Context) error {
 		return fail(err)
 	}
 
-	if err := stream.Send(c.initRequest()); err != nil {
+	msg, err := c.initStream(stream)
+	if err != nil {
 		return fail(err)
 	}
 
-	var state *userv1.ConnectionState
+	state := msg.GetState()
 	var initAt time.Time
-	for state == nil {
-		msg, err := stream.Recv()
-		if err != nil {
-			return fail(err)
-		}
-
-		if msg.GetState() != nil {
-			state = msg.GetState()
-			if msg.CreatedAt.IsValid() {
-				initAt = msg.CreatedAt.AsTime()
-			}
-		}
+	if msg.CreatedAt.IsValid() {
+		initAt = msg.CreatedAt.AsTime()
 	}
 
 	if !initTimer.Stop() || !stopInit() {

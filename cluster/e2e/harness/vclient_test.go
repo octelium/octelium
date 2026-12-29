@@ -421,6 +421,33 @@ func TestVClientInterruptedInit(t *testing.T) {
 	assert.Contains(t, err.Error(), "interrupted")
 }
 
+func TestVClientRejectedBeforeInit(t *testing.T) {
+	api := newFakeAPI(t)
+	pool := newTestPool(t, api, 1)
+	c := NewVClient(testSession("rejected"), pool, VClientOpts{})
+
+	conn, err := pool.Acquire()
+	require.NoError(t, err)
+	defer conn.Release()
+
+	for _, code := range []codes.Code{codes.Unavailable, codes.NotFound} {
+		t.Run(code.String(), func(t *testing.T) {
+			api.srv.failCode.Store(uint32(code))
+			api.srv.failNext.Store(1)
+
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			stream, err := userv1.NewMainServiceClient(conn.CC()).Connect(c.authCtx(ctx))
+			require.NoError(t, err)
+			_, err = stream.Header()
+			require.NoError(t, err)
+
+			_, err = c.initStream(stream)
+			assert.Equal(t, code, status.Code(err))
+		})
+	}
+}
+
 func TestVClientSuperviseReconnects(t *testing.T) {
 	api := newFakeAPI(t)
 	pool := newTestPool(t, api, 1)
