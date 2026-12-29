@@ -327,25 +327,13 @@ func testIngressTLSBoundaries(t *testing.T, h *harness.H) {
 
 func testIngressUpstreamTLS(t *testing.T, h *harness.H) {
 	h.Require(t, capHostPortIngress)
-	v := newVigilCtx(t, h)
-	v.svc.Spec.IsAnonymous = true
-	v.svc.Spec.IsTLS = true
-	v.svc = h.UpdateService(t, v.svc)
-	url := h.ServiceURL(v.svc)
-	h.Eventually(t, "the TLS Service to be served through the Ingress", redeployBudget,
-		func(ctx context.Context) error {
-			ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
-			defer cancel()
-			got, err := h.StatusOf(ctx, h.HTTPNoRetry(), url)
-			if err != nil {
-				return err
-			}
-			if got != http.StatusOK {
-				return errUnexpectedStatus(got, http.StatusOK)
-			}
-			return nil
-		})
-	stats := getIngressEnvoySSLStats(t, h, fmt.Sprintf("svc-%s", k8sutils.GetSvcHostname(v.svc)))
+	l := &lifecycleCtx{h: h, svc: newVigilCtx(t, h).svc}
+	l.svc.Spec.IsAnonymous = true
+	setTLS(t, l, true)
+
+	l.waitServing(t, "through the Ingress over TLS", h.HTTPNoRetry(), h.ServiceURL(l.svc))
+
+	stats := getIngressEnvoySSLStats(t, h, fmt.Sprintf("svc-%s", k8sutils.GetSvcHostname(l.svc)))
 	assert.Positive(t, stats["versions.TLSv1.3"], "Envoy did not use TLS 1.3 to reach Vigil")
 	assert.Positive(t, stats["curves.X25519MLKEM768"], "Envoy did not use X25519MLKEM768 to reach Vigil")
 	assert.Zero(t, stats["versions.TLSv1.2"], "Envoy used TLS 1.2 to reach Vigil")
