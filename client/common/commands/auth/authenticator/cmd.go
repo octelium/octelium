@@ -97,10 +97,7 @@ func getAuthenticatorRef(ctx context.Context,
 
 	switch len(authns) {
 	case 0:
-		if resp.MainAuthenticator != nil {
-			return umetav1.GetObjectReference(resp.MainAuthenticator), nil
-		}
-		return nil, errors.Errorf("No available Authenticator. Register a TOTP Authenticator first")
+		return nil, errors.Errorf("No available TOTP Authenticator. Register one via the web Portal first")
 	case 1:
 		return umetav1.GetObjectReference(authns[0]), nil
 	default:

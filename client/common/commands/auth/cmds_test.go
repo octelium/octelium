@@ -124,10 +124,10 @@ func TestAuthCommandsE2E(t *testing.T) {
 		{"list invalid output", []string{"get", "authn", "--out=xml"}, "Invalid output format"},
 		{"delete", []string{"delete", "authn", "totp-one"}, ""},
 		{"create unknown", []string{"create", "authn", "--type=unknown"}, "Unknown Authenticator type"},
-		{"create totp", []string{"create", "authn", "--type=totp", "--display-name=Phone"}, "Cannot Register TOTP"},
-		{"already registered", []string{"create", "authn", "--type=totp", "--display-name=Phone"}, ""},
-		{"registration denied", []string{"create", "authn", "--type=totp", "--display-name=Phone"}, "registration denied"},
-		{"unknown registration challenge", []string{"create", "authn", "--type=totp", "--display-name=Phone"}, "Unknown authenticator challenge"},
+		{"create totp", []string{"create", "authn", "--type=totp", "--display-name=Phone"}, "Cannot register TOTP"},
+		{"already registered", []string{"create", "authn", "--type=tpm", "--display-name=Phone"}, ""},
+		{"registration denied", []string{"create", "authn", "--type=tpm", "--display-name=Phone"}, "registration denied"},
+		{"unknown registration challenge", []string{"create", "authn", "--type=tpm", "--display-name=Phone"}, "Unknown authenticator challenge"},
 		{"authenticate unknown challenge", []string{"authn", "totp-one"}, "Unknown authenticator challenge"},
 		{"not registered", []string{"authn", "totp-one"}, "Authenticator is not registered"},
 		{"already authenticated", []string{"authn", "totp-one"}, ""},
@@ -153,7 +153,7 @@ func TestAuthCommandsE2E(t *testing.T) {
 				case "CreateAuthenticator":
 					arg := req.(*authv1.CreateAuthenticatorRequest)
 					assert.Equal(t, "Phone", arg.DisplayName)
-					assert.Equal(t, authv1.Authenticator_Status_TOTP, arg.Type)
+					assert.Equal(t, authv1.Authenticator_Status_TPM, arg.Type)
 					return authn, nil
 				case "RegisterAuthenticatorBegin":
 					assert.Equal(t, "uid", req.(*authv1.RegisterAuthenticatorBeginRequest).AuthenticatorRef.Uid)
@@ -200,7 +200,7 @@ func TestAuthCommandsE2E(t *testing.T) {
 func TestAuthCommandServerErrors(t *testing.T) {
 	for _, args := range [][]string{
 		{"get", "authn"}, {"delete", "authn", "totp-one"},
-		{"create", "authn", "--type=totp"}, {"authn", "totp-one"},
+		{"create", "authn", "--type=tpm"}, {"authn", "totp-one"},
 	} {
 		t.Run(strings.Join(args, "/"), func(t *testing.T) {
 			ctx := newAuthCommandContext(t, func(ctx context.Context, req any, info *grpc.UnaryServerInfo, handler grpc.UnaryHandler) (any, error) {

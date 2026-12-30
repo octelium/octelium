@@ -33,7 +33,7 @@ type args struct {
 
 func init() {
 	Cmd.PersistentFlags().StringVar(&cmdArgs.DisplayName, "display-name", "", "Display Name")
-	Cmd.PersistentFlags().StringVar(&cmdArgs.Type, "type", "", `Authenticator Type. It must be set to "totp" or "tpm"`)
+	Cmd.PersistentFlags().StringVar(&cmdArgs.Type, "type", "", `Authenticator Type. It must be set to "tpm"`)
 }
 
 var Cmd = &cobra.Command{
@@ -41,7 +41,7 @@ var Cmd = &cobra.Command{
 	Short: "Create an Authenticator",
 	Example: `
   octelium auth create authn --type tpm
-  octelium auth create authenticator --type totp --display-name Phone Authenticator
+  octelium auth create authenticator --type tpm --display-name "My TPM"
 	  `,
 	Aliases: []string{"authn"},
 	Args:    cobra.NoArgs,
@@ -58,28 +58,23 @@ func doCmd(cmd *cobra.Command, args []string) error {
 		return err
 	}
 
+	switch cmdArgs.Type {
+	case "tpm":
+	case "totp":
+		return errors.Errorf("Cannot register TOTP Authenticators via the CLI. Register them via the web Portal")
+	default:
+		return errors.Errorf("Unknown Authenticator type")
+	}
+
 	c, err := cliutils.NewAuthClient(ctx, i.Domain, nil)
 	if err != nil {
 		return err
 	}
 	defer c.Close()
 
-	typ := func() authv1.Authenticator_Status_Type {
-		switch cmdArgs.Type {
-		case "totp":
-			return authv1.Authenticator_Status_TOTP
-		case "tpm":
-			return authv1.Authenticator_Status_TPM
-		}
-		return authv1.Authenticator_Status_TYPE_UNKNOWN
-	}()
-	if typ == authv1.Authenticator_Status_TYPE_UNKNOWN {
-		return errors.Errorf("Unknown Authenticator type")
-	}
-
 	authn, err := c.C().CreateAuthenticator(ctx, &authv1.CreateAuthenticatorRequest{
 		DisplayName: cmdArgs.DisplayName,
-		Type:        typ,
+		Type:        authv1.Authenticator_Status_TPM,
 	})
 	if err != nil {
 		return err

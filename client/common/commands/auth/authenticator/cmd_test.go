@@ -88,11 +88,12 @@ func TestGetAuthenticatorRef(t *testing.T) {
 	}{
 		{name: "by name", arg: "other", expected: "other"},
 		{name: "only one", available: newAvailable(nil, totp), expected: "totp"},
-		{name: "main TPM", available: newAvailable(tpm, tpm), expected: "tpm"},
+		{name: "TPM by name", arg: "tpm", expected: "tpm"},
+		{name: "main TPM", available: newAvailable(tpm, tpm), err: "No available TOTP Authenticator"},
 		{name: "TOTP with a main TPM", available: newAvailable(tpm, tpm, totp), expected: "totp"},
 		{name: "TOTP with a TPM", available: newAvailable(nil, tpm, totp), expected: "totp"},
-		{name: "none", available: newAvailable(nil), err: "No available Authenticator"},
-		{name: "other TPM", available: newAvailable(nil, tpm), err: "No available Authenticator"},
+		{name: "none", available: newAvailable(nil), err: "No available TOTP Authenticator"},
+		{name: "other TPM", available: newAvailable(nil, tpm), err: "No available TOTP Authenticator"},
 		{name: "many", available: newAvailable(tpm, tpm, totp, other), err: "more than one available Authenticator"},
 		{name: "unimplemented", err: "Unimplemented"},
 	} {
