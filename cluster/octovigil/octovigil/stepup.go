@@ -50,8 +50,9 @@ func newStepUpState(i *corev1.RequestContext) *stepUpState {
 
 func (s *stepUpState) add(arg *corev1.Policy_Spec_Rule_Requirement_StepUp, reason *corev1.AccessLog_Entry_Common_Reason) {
 	stepUp := getEffectiveStepUp(arg)
+	isUnsupported := len(intersectAuthenticatorTypes(stepUp.AuthenticatorTypes, s.usableTypes)) == 0
 
-	if authentication := getStepUpAuthentication(s.sess, stepUp, s.now); authentication != nil {
+	if authentication := getStepUpAuthentication(s.sess, stepUp, s.now); authentication != nil && !isUnsupported {
 		s.satisfied = append(s.satisfied, stepUp)
 		if s.authentication == nil ||
 			authentication.SetAt.AsTime().After(s.authentication.SetAt.AsTime()) {
@@ -60,13 +61,14 @@ func (s *stepUpState) add(arg *corev1.Policy_Spec_Rule_Requirement_StepUp, reaso
 		return
 	}
 
-	s.unmet = append(s.unmet, stepUp)
-
-	isUnsupported := len(intersectAuthenticatorTypes(stepUp.AuthenticatorTypes, s.usableTypes)) == 0
 	if s.reason == nil || (isUnsupported && !s.isUnsupported) {
 		s.reason = reason
 		s.isUnsupported = isUnsupported
+		s.unmet = slices.Insert(s.unmet, 0, stepUp)
+		return
 	}
+
+	s.unmet = append(s.unmet, stepUp)
 }
 
 func (s *stepUpState) getDeniedReason() *corev1.AccessLog_Entry_Common_Reason {

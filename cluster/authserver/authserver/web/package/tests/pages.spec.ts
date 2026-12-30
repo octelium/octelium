@@ -335,6 +335,7 @@ test("returns to the step-up after registering an accepted Authenticator", async
   await expect(heading(page, "No accepted Authenticators yet")).toBeVisible();
   await page.getByRole("link", { name: "Register an Authenticator" }).click();
   await expect(page).toHaveURL(new RegExp("/authenticators/register\\?octelium_step_up=TOTP&redirect="));
+  await expect(button(page, /^FIDO/)).toHaveCount(0);
   await button(page, /^TOTP/).click();
   await expect(heading(page, "Scan the QR code")).toBeVisible();
 
@@ -365,7 +366,8 @@ test("asks for a code from the main TOTP Authenticator", async ({ page }) => {
   await expect(inputs).toHaveCount(6);
   await expect(inputs.first()).toBeFocused();
   await page.keyboard.type("123456");
-  await expect(page.getByRole("alert")).toHaveText("Could not verify the code. Please try again.");
+  await expect(page.getByRole("alert"))
+    .toHaveText("Could not verify the code. Please wait for a new code and try again.");
   await expect(inputs.first()).toHaveValue("");
 });
 
@@ -393,6 +395,15 @@ test("describes both kinds of Authenticators", async ({ page }) => {
   await expect(button(page, /^TOTP/)).toContainText("Google Authenticator");
   await expect(button(page, /^FIDO/)).toContainText("Windows Hello");
   await expect(button(page, /^TOTP/)).toHaveCSS("background-color", "rgb(24, 24, 27)");
+});
+
+test("registers only the Authenticators accepted by the step-up", async ({ page }) => {
+  await load(page, stepUpURL("register", { octelium_step_up: "FIDO" }));
+  await expect(button(page, /^FIDO/)).toBeVisible();
+  await expect(button(page, /^TOTP/)).toHaveCount(0);
+  await load(page, stepUpURL("register", { octelium_step_up: "FIDO,TOTP" }));
+  await expect(button(page, /^FIDO/)).toBeVisible();
+  await expect(button(page, /^TOTP/)).toBeVisible();
 });
 
 test("offers a retry when FIDO registration fails", async ({ page }) => {

@@ -16,6 +16,7 @@ package umetav1
 
 import (
 	"encoding/binary"
+	"math"
 	"net"
 	"time"
 
@@ -66,22 +67,30 @@ func (d *Duration) ToGo() time.Duration {
 
 	switch d.Type.(type) {
 	case *metav1.Duration_Milliseconds:
-		return time.Duration(int64(d.GetMilliseconds()) * int64(time.Millisecond))
+		return getGoDuration(d.GetMilliseconds(), time.Millisecond)
 	case *metav1.Duration_Seconds:
-		return time.Duration(int64(d.GetSeconds()) * int64(time.Second))
+		return getGoDuration(d.GetSeconds(), time.Second)
 	case *metav1.Duration_Minutes:
-		return time.Duration(int64(d.GetMinutes()) * int64(time.Second) * 60)
+		return getGoDuration(d.GetMinutes(), time.Minute)
 	case *metav1.Duration_Hours:
-		return time.Duration(int64(d.GetHours()) * int64(time.Second) * 60 * 60)
+		return getGoDuration(d.GetHours(), time.Hour)
 	case *metav1.Duration_Days:
-		return time.Duration(int64(d.GetDays()) * int64(time.Second) * 60 * 60 * 24)
+		return getGoDuration(d.GetDays(), 24*time.Hour)
 	case *metav1.Duration_Weeks:
-		return time.Duration(int64(d.GetWeeks()) * int64(time.Second) * 60 * 60 * 24 * 7)
+		return getGoDuration(d.GetWeeks(), 7*24*time.Hour)
 	case *metav1.Duration_Months:
-		return time.Duration(int64(d.GetMonths()) * int64(time.Second) * 60 * 60 * 24 * 30)
+		return getGoDuration(d.GetMonths(), 30*24*time.Hour)
 	default:
 		return time.Duration(0)
 	}
+}
+
+func getGoDuration(arg uint32, unit time.Duration) time.Duration {
+	if time.Duration(arg) > math.MaxInt64/unit {
+		return math.MaxInt64
+	}
+
+	return time.Duration(arg) * unit
 }
 
 func (d *Duration) ToSeconds() int64 {

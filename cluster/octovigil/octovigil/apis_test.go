@@ -1950,7 +1950,7 @@ func TestAuthenticateAndAuthorizeRPCIdentity(t *testing.T) {
 			case "MissingGroup":
 				assert.Len(t, legacy.RequestContext.Groups, 2)
 			case "NoNamespace":
-				assert.Nil(t, legacy.RequestContext.Namespace)
+				assert.Equal(t, "namespace", legacy.RequestContext.Namespace.Metadata.Name)
 			case "PostureUsable":
 				assert.NotNil(t, legacy.RequestContext.Device.Status.Posture)
 			}
@@ -2158,26 +2158,10 @@ func TestAuthenticateAndAuthorizeRPCIdentityChanges(t *testing.T) {
 			}
 
 			switch change {
-			case "SameResourceVersion", "Service":
+			case "SameResourceVersion", "Service", "NamespaceEvicted":
 				assert.Equal(t, before, check(before, true))
 			case "SessionExpired":
 				assert.Empty(t, check(before, false))
-			case "NamespaceEvicted":
-				evicted := call(&coctovigilv1.AuthenticateAndAuthorizeRequest{
-					OmitUnchangedIdentity: true,
-					IdentityFingerprint:   before,
-				})
-				if evicted == nil {
-					return
-				}
-				assert.False(t, evicted.IsIdentityOmitted)
-				assert.Nil(t, evicted.RequestContext.Namespace)
-				assert.NotNil(t, evicted.RequestContext.Session)
-				assert.Len(t, evicted.IdentityFingerprint, sha256.Size)
-				assert.NotEqual(t, before, evicted.IdentityFingerprint)
-				assert.Equal(t, getIdentityFingerprint(evicted.RequestContext), evicted.IdentityFingerprint)
-				assert.Equal(t, before, check(evicted.IdentityFingerprint, false))
-				assert.Equal(t, before, check(before, true))
 			default:
 				after := check(before, false)
 				assert.Len(t, after, sha256.Size)
@@ -2584,4 +2568,26 @@ func TestAuthorizationRisk(t *testing.T) {
 	assert.Nil(t, err)
 	assert.Nil(t, resp.Session.Status.Risk)
 	assert.Nil(t, resp.User.Status.Risk)
+
+	{
+		req := &corev1.RequestContext{
+			User:      pbutils.Clone(di.User).(*corev1.User),
+			Session:   pbutils.Clone(di.Session).(*corev1.Session),
+			Groups:    di.Groups,
+			Device:    di.Device,
+			Service:   coreC.service,
+			Namespace: coreC.namespace,
+		}
+		authorize := func(expiresAt time.Time) bool {
+			req.User.Status.Risk.ExpiresAt = timestamppb.New(expiresAt)
+			req.Session.Status.Risk.ExpiresAt = timestamppb.New(expiresAt)
+			resp, err := srv.s.DoAuthorize(t.Context(), req, additional)
+			assert.Nil(t, err)
+			return resp.IsAuthorized
+		}
+		assert.False(t, authorize(time.Now().Add(time.Hour)))
+		assert.True(t, authorize(time.Now().Add(-time.Second)))
+		assert.NotNil(t, req.User.Status.Risk)
+		assert.NotNil(t, req.Session.Status.Risk)
+	}
 }

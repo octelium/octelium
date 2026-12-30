@@ -675,6 +675,38 @@ func TestPolicyTriggerCtlSnapshot(t *testing.T) {
 	assert.Empty(t, ctl.getPolicyTriggers())
 }
 
+func TestPolicyTriggerNamespaceNotCached(t *testing.T) {
+	for _, preCondition := range []*corev1.PolicyTrigger_Status_PreCondition{
+		{Type: &corev1.PolicyTrigger_Status_PreCondition_NamespaceRef{
+			NamespaceRef: &metav1.ObjectReference{Uid: "namespace"},
+		}},
+		{Type: &corev1.PolicyTrigger_Status_PreCondition_Condition{
+			Condition: &corev1.Condition{Type: &corev1.Condition_Match{Match: `ctx.namespace.metadata.name == "namespace"`}},
+		}},
+	} {
+		srv, coreC := newAuthorizationService(t)
+		pt := newPolicyTriggerTst("trigger", preCondition)
+		pt.Status.InlinePolicies = []*corev1.InlinePolicy{{
+			Name: "deny",
+			Spec: &corev1.Policy_Spec{Rules: []*corev1.Policy_Spec_Rule{newTstRule("deny", -4, tstDeny)}},
+		}}
+		assert.Nil(t, srv.s.policyTriggerCtl.SetPolicyTrigger(pt))
+		assert.Nil(t, srv.s.cache.DeleteNamespace(coreC.namespace))
+		di, err := srv.s.GetDownstreamInfo(t.Context(), "100.64.0.2")
+		assert.Nil(t, err)
+
+		for range 2 {
+			resp, err := srv.Authorize(t.Context(), &coctovigilv1.AuthorizeRequest{
+				ServiceUID: coreC.service.Metadata.Uid,
+				SessionUID: di.Session.Metadata.Uid,
+			})
+			assert.Nil(t, err)
+			assert.False(t, resp.IsAuthorized)
+			assert.Equal(t, "deny", resp.Reason.GetDetails().GetPolicyMatch().GetRuleName())
+		}
+	}
+}
+
 func TestPolicyTriggerRules(t *testing.T) {
 	srv, coreC := newAuthorizationService(t)
 	for _, name := range []string{"p1", "p2", "p3"} {

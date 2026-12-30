@@ -19,6 +19,7 @@ package apivalidation
 import (
 	"context"
 	"fmt"
+	"math"
 	"strings"
 	"testing"
 
@@ -331,6 +332,8 @@ func TestValidateDurations(t *testing.T) {
 	for _, arg := range []*metav1.Duration{
 		{}, {Type: &metav1.Duration_Milliseconds{Milliseconds: 999}},
 		{Type: &metav1.Duration_Months{Months: 1201}},
+		{Type: &metav1.Duration_Days{Days: 213504}},
+		{Type: &metav1.Duration_Months{Months: math.MaxUint32}},
 	} {
 		assert.NotNil(t, ValidateDuration(arg))
 	}
@@ -424,6 +427,7 @@ func TestValidateStepUp(t *testing.T) {
 		{MaxAge: &metav1.Duration{}},
 		{MaxAge: getSeconds(59)},
 		{MaxAge: getSeconds(7*24*60*60 + 1)},
+		{MaxAge: &metav1.Duration{Type: &metav1.Duration_Days{Days: 213504}}},
 		{NotBefore: &timestamppb.Timestamp{Nanos: -1}},
 	} {
 		assert.True(t, grpcerr.IsInvalidArg(ValidateStepUp(stepUp)), "%+v", stepUp)

@@ -310,6 +310,12 @@ func TestStepUpDecision(t *testing.T) {
 	client := newTstStepUpCtx(human, &corev1.Session_Status{Type: corev1.Session_Status_CLIENT})
 	clientless := newTstStepUpCtx(human, &corev1.Session_Status{Type: corev1.Session_Status_CLIENTLESS})
 	workload := newTstStepUpCtx(corev1.User_Spec_WORKLOAD, &corev1.Session_Status{Type: corev1.Session_Status_CLIENT})
+	totp := newTstAuthentication(tstTOTP, time.Minute)
+	clientlessTOTP := newTstStepUpCtx(human, &corev1.Session_Status{
+		Type: corev1.Session_Status_CLIENTLESS, Authentication: totp})
+	workloadTOTP := newTstStepUpCtx(corev1.User_Spec_WORKLOAD, &corev1.Session_Status{
+		Type: corev1.Session_Status_CLIENT, InitialAuthentication: totp, Authentication: totp,
+		LastAuthentications: []*corev1.Session_Status_Authentication{totp}})
 
 	getStepUpRule := func(name string, priority int32, types ...corev1.Authenticator_Status_Type) *corev1.Policy_Spec_Rule {
 		return newTstStepUpRule(name, priority, &corev1.Policy_Spec_Rule_Requirement_StepUp{
@@ -358,8 +364,14 @@ func TestStepUpDecision(t *testing.T) {
 		{"client with FIDO", client, []*corev1.Policy_Spec_Rule{allow, stepUp}, tstDeny, "step-up", tstStepUpUnsupported},
 		{"client with one unsupported", client, []*corev1.Policy_Spec_Rule{newTstRule("allow", 1, tstAllow),
 			getStepUpRule("other", 0), getStepUpRule("step-up", 1, tstFIDO)}, tstDeny, "step-up", tstStepUpUnsupported},
+		{"client with TOTP and FIDO", client, []*corev1.Policy_Spec_Rule{newTstRule("allow", 1, tstAllow),
+			getStepUpRule("other", 0, tstTOTP), stepUp}, tstDeny, "step-up", tstStepUpUnsupported},
 		{"clientless", clientless, []*corev1.Policy_Spec_Rule{allow, stepUp}, tstDeny, "step-up", tstStepUpUnsupported},
+		{"clientless with a TOTP authentication", clientlessTOTP, []*corev1.Policy_Spec_Rule{allow, getStepUpRule("step-up", 0)},
+			tstDeny, "step-up", tstStepUpUnsupported},
 		{"WORKLOAD", workload, []*corev1.Policy_Spec_Rule{allow, getStepUpRule("step-up", 0)}, tstDeny, "step-up", tstStepUpUnsupported},
+		{"WORKLOAD with a TOTP authentication", workloadTOTP, []*corev1.Policy_Spec_Rule{allow, getStepUpRule("step-up", 0)},
+			tstDeny, "step-up", tstStepUpUnsupported},
 		{"WORKLOAD with a DENY", workload, []*corev1.Policy_Spec_Rule{allow, stepUp, deny}, tstDeny, "deny", tstPolicyMatch},
 		{"WORKLOAD without an ALLOW", workload, []*corev1.Policy_Spec_Rule{stepUp}, tstDeny, "", 0},
 		{"no Session", &corev1.RequestContext{}, []*corev1.Policy_Spec_Rule{allow, stepUp}, tstDeny, "step-up", tstStepUpUnsupported},
@@ -376,6 +388,9 @@ func TestStepUpDecision(t *testing.T) {
 			assert.Equal(t, tc.ruleName, resp.reason.GetDetails().GetPolicyMatch().GetRuleName())
 			if tc.reasonType != tstPolicyMatch && tc.reasonType != 0 {
 				assert.NotNil(t, resp.reason.Details.StepUp.Requirement)
+				assert.Equal(t, tc.reasonType == tstStepUpUnsupported,
+					len(intersectAuthenticatorTypes(resp.reason.Details.StepUp.Requirement.AuthenticatorTypes,
+						getUsableAuthenticatorTypes(tc.i))) == 0)
 				assert.Nil(t, resp.reason.Details.StepUp.AuthenticatorRef)
 			} else if resp.effect == tstDeny {
 				assert.Nil(t, resp.reason.GetDetails().GetStepUp())
@@ -609,7 +624,9 @@ func TestAuthorizationStepUp(t *testing.T) {
 	assert.Equal(t, tstTOTP, resp.Reason.Details.StepUp.AuthenticatorType)
 	assert.True(t, pbutils.IsEqual(auth.SetAt, resp.Reason.Details.StepUp.AuthenticatedAt))
 
-	resp = authorize(corev1.User_Spec_WORKLOAD, nil)
-	assert.False(t, resp.IsAuthorized)
-	assert.Equal(t, tstStepUpUnsupported, resp.Reason.Type)
+	for _, auth := range []*corev1.Session_Status_Authentication{nil, auth} {
+		resp := authorize(corev1.User_Spec_WORKLOAD, auth)
+		assert.False(t, resp.IsAuthorized)
+		assert.Equal(t, tstStepUpUnsupported, resp.Reason.Type)
+	}
 }

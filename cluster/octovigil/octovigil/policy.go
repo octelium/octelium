@@ -67,6 +67,14 @@ type policyRuleInline struct {
 func (s *Server) getDecision(ctx context.Context, req *getDecisionReq) (*getDecisionResp, error) {
 	ctx = celengine.WithOPAInputCache(ctx)
 
+	if req.i.Namespace == nil {
+		ns, err := s.getNamespaceFromName(ctx, req.i.Service.Status.NamespaceRef.Name)
+		if err != nil {
+			return nil, err
+		}
+		req.i.Namespace = ns
+	}
+
 	reqCtxMap, err := s.getReqCtxMap(req.i)
 	if err != nil {
 		return nil, err
@@ -483,17 +491,13 @@ func (s *Server) getAllRules(ctx context.Context, req *getDecisionReq, reqCtxMap
 		ret = append(ret, rules...)
 	}
 
-	ns, err := s.getNamespaceFromName(ctx, i.Service.Status.NamespaceRef.Name)
-	if err != nil {
-		return nil, err
-	}
-	if ns.Spec.Authorization != nil {
+	if i.Namespace.Spec.Authorization != nil {
 
 		rules, err := s.getResourcePolicyRules(ctx,
 			req.i, reqCtxMap,
-			ns.Spec.Authorization.Policies,
-			ns.Spec.Authorization.InlinePolicies,
-			umetav1.GetObjectReference(ns), &usedPolicies)
+			i.Namespace.Spec.Authorization.Policies,
+			i.Namespace.Spec.Authorization.InlinePolicies,
+			umetav1.GetObjectReference(i.Namespace), &usedPolicies)
 		if err != nil {
 			return nil, err
 		}

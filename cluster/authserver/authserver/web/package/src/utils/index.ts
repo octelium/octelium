@@ -39,6 +39,10 @@ export const getLoginIcon = (): string | undefined => {
   return icon;
 };
 
+export const getStepUpTypes = (
+  query: URLSearchParams | null,
+): string[] | undefined => query?.get("octelium_step_up")?.split(",");
+
 export const getPortalURL = (): string => {
   if (isDev()) {
     return import.meta.env.VITE_PORTAL_URL || window.location.origin;

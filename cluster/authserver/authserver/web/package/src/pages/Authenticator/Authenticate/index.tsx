@@ -1,6 +1,6 @@
 import * as React from "react";
 
-import { isDev, queryClient } from "@/utils";
+import { getStepUpTypes, isDev, queryClient } from "@/utils";
 
 import ActionButton from "@/components/ActionButton";
 import AuthPage from "@/components/AuthPage";
@@ -40,9 +40,6 @@ const buildSuccessURL = (query: URLSearchParams | null) => {
   const qs = query?.toString() ?? "";
   return qs.length > 0 ? `/callback/success?${qs}` : "/callback/success";
 };
-
-const getStepUpTypes = (query: URLSearchParams | null) =>
-  query?.get("octelium_step_up")?.split(",");
 
 const isStepUpUserVerification = (query: URLSearchParams | null) =>
   query?.get("octelium_step_up_user_verification") === "true";
@@ -130,7 +127,8 @@ const TOTP = (props: {
       setOtp("");
       notifications.show({
         color: "red",
-        message: "Could not verify the code. Please try again.",
+        message:
+          "Could not verify the code. Please wait for a new code and try again.",
       });
     },
   });

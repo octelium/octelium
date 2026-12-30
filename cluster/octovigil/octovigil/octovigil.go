@@ -666,8 +666,21 @@ func (s *Server) DoAuthorize(ctx context.Context,
 	if err := validateAuthorization(additional); err != nil {
 		return nil, err
 	}
+	if req == nil {
+		return nil, grpcutils.InvalidArg("Nil request")
+	}
 
-	isAuthorized, reason, err := s.isAuthorized(withEvaluationTest(ctx), req, additional)
+	now := time.Now()
+
+	isAuthorized, reason, err := s.isAuthorized(withEvaluationTest(ctx), &corev1.RequestContext{
+		User:      ucorev1.GetEffectiveUser(req.User, now),
+		Device:    getEffectiveDevice(req.Device, req.Session, now),
+		Service:   req.Service,
+		Session:   ucorev1.GetEffectiveSession(req.Session, now),
+		Groups:    req.Groups,
+		Request:   req.Request,
+		Namespace: req.Namespace,
+	}, additional)
 	if err != nil {
 		return nil, err
 	}

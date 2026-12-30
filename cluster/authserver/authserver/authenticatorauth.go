@@ -60,7 +60,7 @@ func (s *server) doAuthenticateAuthenticator(ctx context.Context,
 		return nil, err
 	}
 
-	mode := getSessionAuthenticatorMode(sess, authn)
+	mode := getSessionAuthenticatorMode(sess)
 	attempt.SetAuthenticator(&corev1.Session_Status_Authentication_Info_Authenticator{
 		AuthenticatorRef: umetav1.GetObjectReference(authn),
 		Type:             authn.Status.Type,

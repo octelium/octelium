@@ -1,6 +1,6 @@
 import * as React from "react";
 
-import { getPortalURL, isDev } from "@/utils";
+import { getPortalURL, getStepUpTypes, isDev } from "@/utils";
 
 import ActionButton from "@/components/ActionButton";
 import AuthPage from "@/components/AuthPage";
@@ -16,8 +16,11 @@ import { QRCodeSVG } from "qrcode.react";
 import { IoIosFingerPrint } from "react-icons/io";
 import { LuArrowLeft, LuRotateCw, LuSmartphone } from "react-icons/lu";
 
+const getAcceptedTypes = () =>
+  getStepUpTypes(new URLSearchParams(window.location.search));
+
 const getSuccessURL = () =>
-  new URLSearchParams(window.location.search).has("octelium_step_up")
+  getAcceptedTypes()
     ? `/authenticators/authenticate${window.location.search}`
     : "/callback/success";
 
@@ -274,6 +277,8 @@ const Page = () => {
     undefined,
   );
 
+  const [acceptedTypes] = React.useState(getAcceptedTypes);
+
   const mutation = useMutation({
     mutationFn: async (props: { type: Auth.Authenticator_Status_Type }) => {
       if (isDev()) {
@@ -346,23 +351,25 @@ const Page = () => {
                 description:
                   "WebAuthn/Passkey/FIDO 2 security keys, Windows Hello, Android and compliant password managers",
               },
-            ].map((x) => (
-              <ActionButton
-                key={x.name}
-                label={x.name}
-                description={x.description}
-                Icon={x.Icon}
-                pending={
-                  mutation.isPending && mutation.variables?.type === x.type
-                }
-                disabled={mutation.isPending}
-                onClick={() => {
-                  mutation.mutate({
-                    type: x.type,
-                  });
-                }}
-              />
-            ))}
+            ]
+              .filter((x) => !acceptedTypes || acceptedTypes.includes(x.name))
+              .map((x) => (
+                <ActionButton
+                  key={x.name}
+                  label={x.name}
+                  description={x.description}
+                  Icon={x.Icon}
+                  pending={
+                    mutation.isPending && mutation.variables?.type === x.type
+                  }
+                  disabled={mutation.isPending}
+                  onClick={() => {
+                    mutation.mutate({
+                      type: x.type,
+                    });
+                  }}
+                />
+              ))}
           </div>
 
           <ReturnToPortal />
