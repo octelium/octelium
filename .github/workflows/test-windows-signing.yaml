@@ -1,0 +1,62 @@
+name: test-windows-signing
+
+permissions: {}
+
+on:
+  workflow_dispatch:
+
+jobs:
+  package-windows:
+    uses: ./.github/workflows/package-windows.yaml
+    permissions:
+      contents: read
+      id-token: write
+    secrets: inherit
+    with:
+      version: v0.0.1
+
+  test:
+    name: Test signed Windows packages (${{ matrix.arch }})
+    needs: package-windows
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: windows-2022
+          - arch: arm64
+            runner: windows-11-arm
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download signed archives
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: release-artifact-windows-${{ matrix.arch }}-${{ github.ref_name }}
+          path: archives
+
+      - name: Download signed packages
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: packages-windows-${{ matrix.arch }}-${{ github.ref_name }}
+          path: packages
+
+      - name: Download unsigned binaries
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: windows-unsigned-${{ matrix.arch }}-${{ github.ref_name }}
+          path: unsigned
+
+      - name: Test signed packages
+        shell: pwsh
+        env:
+          WINDOWS_PUBLISHER_NAME: ${{ vars.WINDOWS_PUBLISHER_NAME }}
+          AZURE_SIGNING_PROFILE_EKU: ${{ vars.AZURE_SIGNING_PROFILE_EKU }}
+        run: .github/scripts/windows/test-signed-packages.ps1 -Arch '${{ matrix.arch }}' -Version '0.0.1'

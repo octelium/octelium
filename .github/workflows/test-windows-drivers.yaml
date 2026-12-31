@@ -13,6 +13,7 @@ on:
       - 'go.work*'
       - '.github/scripts/windows/**'
       - '.github/workflows/test-windows-drivers.yaml'
+      - '.github/workflows/package-windows.yaml'
       - '.github/workflows/release.yaml'
   push:
     branches: [master, main, 'dev*']
@@ -23,6 +24,7 @@ on:
       - 'go.work*'
       - '.github/scripts/windows/**'
       - '.github/workflows/test-windows-drivers.yaml'
+      - '.github/workflows/package-windows.yaml'
       - '.github/workflows/release.yaml'
 
 jobs:

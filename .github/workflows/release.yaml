@@ -21,7 +21,7 @@ jobs:
     strategy:
       matrix:
         arch: [amd64, arm64]
-        os: [linux, darwin, windows]
+        os: [linux, darwin]
     steps:
       - name: Check out code
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -58,7 +58,6 @@ jobs:
         run: make build-cli
 
       - name: Tarball
-        if: matrix.os != 'windows'
         shell: bash
         run: |
           set -euo pipefail
@@ -67,8 +66,7 @@ jobs:
           tar -czvf "octeliumctl-${{ matrix.os }}-${{ matrix.arch }}.tar.gz" octeliumctl
           tar -czvf "octops-${{ matrix.os }}-${{ matrix.arch }}.tar.gz" octops
 
-      - name: Generate checksums (Unix)
-        if: matrix.os != 'windows'
+      - name: Generate checksums
         shell: bash
         run: |
           set -euo pipefail
@@ -76,56 +74,12 @@ jobs:
           sha256sum *.tar.gz > "checksums-${{ matrix.os }}-${{ matrix.arch }}.txt"
 
       - name: Save artifacts
-        if: matrix.os != 'windows'
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: release-artifact-${{ matrix.os }}-${{ matrix.arch }}-${{ github.ref_name }}
           path: |
             bin/*.tar.gz
             bin/checksums-${{ matrix.os }}-${{ matrix.arch }}.txt
-          retention-days: 1
-
-      - name: Prepare Windows drivers
-        if: matrix.os == 'windows'
-        shell: pwsh
-        run: .github/scripts/windows/prepare-drivers.ps1 -Arch '${{ matrix.arch }}'
-
-      - name: Zip for Windows
-        if: matrix.os == 'windows'
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd bin
-          zip "octelium-${{ matrix.os }}-${{ matrix.arch }}.zip" octelium.exe wireguard.dll wintun.dll
-          zip "octeliumctl-${{ matrix.os }}-${{ matrix.arch }}.zip" octeliumctl.exe
-          zip "octops-${{ matrix.os }}-${{ matrix.arch }}.zip" octops.exe
-
-      - name: Generate checksums (Windows)
-        if: matrix.os == 'windows'
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd bin
-          sha256sum *.zip > "checksums-${{ matrix.os }}-${{ matrix.arch }}.txt"
-
-      - name: Save Windows artifacts
-        if: matrix.os == 'windows'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: release-artifact-${{ matrix.os }}-${{ matrix.arch }}-${{ github.ref_name }}
-          path: |
-            bin/*.zip
-            bin/checksums-${{ matrix.os }}-${{ matrix.arch }}.txt
-          retention-days: 1
-
-      - name: Save Windows binaries for MSI
-        if: matrix.os == 'windows'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: windows-binaries-${{ matrix.arch }}-${{ github.ref_name }}
-          path: |
-            bin/*.exe
-            bin/*.dll
           retention-days: 1
 
   package-linux:
@@ -315,95 +269,14 @@ jobs:
           retention-days: 1
 
   package-windows:
-    name: Package Windows
-    runs-on: windows-2022
-    needs: [build, test-windows-drivers]
+    needs: test-windows-drivers
+    uses: ./.github/workflows/package-windows.yaml
     permissions:
       contents: read
-    strategy:
-      matrix:
-        arch: [amd64, arm64]
-    steps:
-      - name: Check out code
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Download binaries
-        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
-        with:
-          name: windows-binaries-${{ matrix.arch }}-${{ github.ref_name }}
-          path: bin
-
-      - name: Verify Windows drivers
-        shell: pwsh
-        run: .github/scripts/windows/prepare-drivers.ps1 -Arch '${{ matrix.arch }}' -VerifyOnly
-
-      - name: Get version
-        id: version
-        shell: bash
-        run: |
-          set -euo pipefail
-          VERSION="${GITHUB_REF#refs/tags/v}"
-          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
-
-      - name: Install WiX Toolset
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          dotnet tool install --global wix --version 5.0.2
-          wix --version
-
-      - name: Create MSI for octelium (with WireGuard)
-        shell: pwsh
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-          ARCH: ${{ matrix.arch }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          .github/scripts/windows/build-msi.ps1 `
-            -PackageName "octelium" `
-            -Version $env:VERSION `
-            -Arch $env:ARCH `
-            -IncludeWireGuard
-
-      - name: Create MSI for octeliumctl
-        shell: pwsh
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-          ARCH: ${{ matrix.arch }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          .github/scripts/windows/build-msi.ps1 `
-            -PackageName "octeliumctl" `
-            -Version $env:VERSION `
-            -Arch $env:ARCH
-
-      - name: Create MSI for octops
-        shell: pwsh
-        env:
-          VERSION: ${{ steps.version.outputs.version }}
-          ARCH: ${{ matrix.arch }}
-        run: |
-          $ErrorActionPreference = 'Stop'
-          .github/scripts/windows/build-msi.ps1 `
-            -PackageName "octops" `
-            -Version $env:VERSION `
-            -Arch $env:ARCH
-
-      - name: List created packages
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = 'Stop'
-          Write-Host "Contents of packaging directory:"
-          Get-ChildItem -Path packaging -Recurse
-
-      - name: Upload MSI artifacts
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
-        with:
-          name: packages-windows-${{ matrix.arch }}-${{ github.ref_name }}
-          path: packaging/*.msi
-          retention-days: 1
+      id-token: write
+    secrets: inherit
+    with:
+      version: ${{ github.ref_name }}
 
   package-macos:
     name: Package macOS

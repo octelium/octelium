@@ -1,0 +1,249 @@
+name: package-windows
+
+permissions: {}
+
+on:
+  workflow_call:
+    inputs:
+      version:
+        required: true
+        type: string
+
+jobs:
+  build:
+    name: Build Windows (${{ matrix.arch }})
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        arch: [amd64, arm64]
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Load workflow environment
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          while IFS= read -r line || [[ -n "$line" ]]; do
+            line="${line%$'\r'}"
+            [[ -z "$line" || "$line" =~ ^[[:space:]]*# ]] && continue
+
+            if [[ ! "$line" =~ ^[A-Za-z_][A-Za-z0-9_]*=.*$ ]]; then
+              echo "::error file=.github/workflows/env::Invalid environment assignment"
+              exit 1
+            fi
+
+            printf '%s\n' "$line" >> "$GITHUB_ENV"
+          done < .github/workflows/env
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: "${{ env.GO_VERSION }}"
+
+      - name: Build
+        env:
+          GOARCH: ${{ matrix.arch }}
+          GOOS: windows
+        run: make build-cli
+
+      - name: Prepare Windows drivers
+        shell: pwsh
+        run: .github/scripts/windows/prepare-drivers.ps1 -Arch '${{ matrix.arch }}'
+
+      - name: Save unsigned Windows binaries
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: windows-unsigned-${{ matrix.arch }}-${{ github.ref_name }}
+          path: |
+            bin/octelium.exe
+            bin/octeliumctl.exe
+            bin/octops.exe
+            bin/wireguard.dll
+            bin/wintun.dll
+          if-no-files-found: error
+          retention-days: 1
+
+  package:
+    name: Sign and package Windows (${{ matrix.arch }})
+    runs-on: windows-2022
+    needs: build
+    environment: windows-signing
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    strategy:
+      matrix:
+        arch: [amd64, arm64]
+    env:
+      WINDOWS_PUBLISHER_NAME: ${{ vars.WINDOWS_PUBLISHER_NAME }}
+      AZURE_SIGNING_PROFILE_EKU: ${{ vars.AZURE_SIGNING_PROFILE_EKU }}
+    steps:
+      - name: Check out code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Download unsigned binaries
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: windows-unsigned-${{ matrix.arch }}-${{ github.ref_name }}
+          path: bin
+
+      - name: Verify Windows drivers
+        shell: pwsh
+        run: .github/scripts/windows/prepare-drivers.ps1 -Arch '${{ matrix.arch }}' -VerifyOnly
+
+      - name: Get version
+        id: version
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          echo "version=${VERSION#v}" >> "$GITHUB_OUTPUT"
+
+      - name: Install WiX Toolset
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          dotnet tool install --global wix --version 5.0.2
+          wix --version
+
+      - name: Azure login
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ secrets.AZURE_CLIENT_ID }}
+          tenant-id: ${{ secrets.AZURE_TENANT_ID }}
+          subscription-id: ${{ secrets.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Sign binaries
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files: |
+            ${{ github.workspace }}\bin\octelium.exe
+            ${{ github.workspace }}\bin\octeliumctl.exe
+            ${{ github.workspace }}\bin\octops.exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          description: Octelium
+          description-url: https://octelium.com
+          exclude-environment-credential: true
+          cache-dependencies: false
+
+      - name: Verify signed binaries
+        shell: pwsh
+        run: .github/scripts/windows/verify-signatures.ps1 -FilePath bin/octelium.exe, bin/octeliumctl.exe, bin/octops.exe
+
+      - name: Zip for Windows
+        shell: pwsh
+        env:
+          ARCH: ${{ matrix.arch }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          Compress-Archive -LiteralPath bin/octelium.exe, bin/wireguard.dll, bin/wintun.dll -DestinationPath "bin/octelium-windows-$env:ARCH.zip"
+          Compress-Archive -LiteralPath bin/octeliumctl.exe -DestinationPath "bin/octeliumctl-windows-$env:ARCH.zip"
+          Compress-Archive -LiteralPath bin/octops.exe -DestinationPath "bin/octops-windows-$env:ARCH.zip"
+
+      - name: Generate checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd bin
+          sha256sum *.zip > "checksums-windows-${{ matrix.arch }}.txt"
+
+      - name: Create MSI for octelium (with WireGuard)
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .github/scripts/windows/build-msi.ps1 `
+            -PackageName "octelium" `
+            -Version $env:VERSION `
+            -Arch $env:ARCH `
+            -IncludeWireGuard
+
+      - name: Create MSI for octeliumctl
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .github/scripts/windows/build-msi.ps1 `
+            -PackageName "octeliumctl" `
+            -Version $env:VERSION `
+            -Arch $env:ARCH
+
+      - name: Create MSI for octops
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .github/scripts/windows/build-msi.ps1 `
+            -PackageName "octops" `
+            -Version $env:VERSION `
+            -Arch $env:ARCH
+
+      - name: Sign MSI packages
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.AZURE_SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.AZURE_SIGNING_ACCOUNT }}
+          certificate-profile-name: ${{ vars.AZURE_SIGNING_PROFILE }}
+          files: |
+            ${{ github.workspace }}\packaging\octelium-${{ steps.version.outputs.version }}-${{ matrix.arch }}.msi
+            ${{ github.workspace }}\packaging\octeliumctl-${{ steps.version.outputs.version }}-${{ matrix.arch }}.msi
+            ${{ github.workspace }}\packaging\octops-${{ steps.version.outputs.version }}-${{ matrix.arch }}.msi
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          description: Octelium
+          description-url: https://octelium.com
+          exclude-environment-credential: true
+          cache-dependencies: false
+
+      - name: Verify signed MSI packages
+        shell: pwsh
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          .github/scripts/windows/verify-signatures.ps1 -FilePath @(
+            "packaging/octelium-$env:VERSION-$env:ARCH.msi"
+            "packaging/octeliumctl-$env:VERSION-$env:ARCH.msi"
+            "packaging/octops-$env:VERSION-$env:ARCH.msi"
+          )
+
+      - name: Save Windows artifacts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-artifact-windows-${{ matrix.arch }}-${{ github.ref_name }}
+          path: |
+            bin/*.zip
+            bin/checksums-windows-${{ matrix.arch }}.txt
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload MSI artifacts
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: packages-windows-${{ matrix.arch }}-${{ github.ref_name }}
+          path: packaging/*.msi
+          if-no-files-found: error
+          retention-days: 1
