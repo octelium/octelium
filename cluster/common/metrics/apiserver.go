@@ -22,6 +22,7 @@ var ClientConnectionActive = NewObservableUpDownCounter[int64](&Opts{
 	Name:        "octelium.client.connection.active",
 	Unit:        "{connection}",
 	Description: "Number of currently connected clients.",
+	Components:  []string{componentAPIServer},
 	Attributes:  []attribute.Key{AttrTunnelType, AttrUserType},
 })
 
@@ -29,13 +30,20 @@ var ClientConnectionSetups = NewCounter(&Opts{
 	Name:        "octelium.client.connection.setups",
 	Unit:        "{setup}",
 	Description: "Number of client connection setups by their result.",
+	Components:  []string{componentAPIServer},
 	Attributes:  []attribute.Key{AttrTunnelType, AttrOutcome, AttrReason},
+	Values: Values{
+		AttrReason: {ClientConnectionSetupReasonInvalidRequest, ClientConnectionSetupReasonReplaced,
+			ClientConnectionSetupReasonQueueTimeout, ClientConnectionSetupReasonSend,
+			ClientConnectionSetupReasonInternal},
+	},
 })
 
 var ClientConnectionSetupDuration = NewHistogram(&Opts{
 	Name:        "octelium.client.connection.setup.duration",
 	Unit:        "s",
 	Description: "Time from the connection request of a client until its initial state is sent.",
+	Components:  []string{componentAPIServer},
 	Attributes:  []attribute.Key{AttrOutcome},
 })
 
@@ -52,7 +60,13 @@ var ClientConnectionClosures = NewCounter(&Opts{
 	Unit: "{connection}",
 	Description: "Number of client connections that ended by reason. " +
 		"The reason is CLIENT when the client disconnected or its network connection was lost.",
+	Components: []string{componentAPIServer},
 	Attributes: []attribute.Key{AttrReason},
+	Values: Values{
+		AttrReason: {ClientConnectionClosureReasonClient, ClientConnectionClosureReasonDisplaced,
+			ClientConnectionClosureReasonDisconnected, ClientConnectionClosureReasonUnresponsive,
+			ClientConnectionClosureReasonSend, ClientConnectionClosureReasonShutdown},
+	},
 })
 
 const (
@@ -68,4 +82,5 @@ var ClientConnectionCleanupFailures = NewCounter(&Opts{
 	Name:        "octelium.client.connection.cleanup.failures",
 	Unit:        "{failure}",
 	Description: "Number of ended client connections whose Session could not be set as disconnected.",
+	Components:  []string{componentAPIServer},
 })

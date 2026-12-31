@@ -78,6 +78,7 @@ var RPCServerCallDuration = NewHistogram(&Opts{
 	Name:        "rpc.server.call.duration",
 	Unit:        "s",
 	Description: "Measures the duration of an incoming Remote Procedure Call (RPC).",
+	Components:  []string{componentAPIServer, "octeliumee/apiserver", "octeliumee/policyportal"},
 	Attributes:  []attribute.Key{AttrRPCSystemName, AttrRPCMethod, AttrRPCStatusCode, AttrErrorType},
 })
 
@@ -85,6 +86,7 @@ var RPCClientCallDuration = NewHistogram(&Opts{
 	Name:        "rpc.client.call.duration",
 	Unit:        "s",
 	Description: "Measures the duration of an outgoing Remote Procedure Call (RPC).",
+	Components:  []string{componentVigil, componentAPIServer, componentRscServer, "octeliumee/apiserver"},
 	Attributes: withServiceAttributes(AttrRPCSystemName, AttrRPCMethod,
 		AttrRPCStatusCode, AttrErrorType),
 })
@@ -93,6 +95,7 @@ var DBClientOperationDuration = NewHistogram(&Opts{
 	Name:        "db.client.operation.duration",
 	Unit:        "s",
 	Description: "Duration of database client operations.",
+	Components:  []string{componentRscServer},
 	Attributes: []attribute.Key{AttrDBSystemName, AttrDBOperationName,
 		AttrDBResponseStatusCode, AttrErrorType},
 	Buckets: BucketsDB,
@@ -110,6 +113,10 @@ var WatchReconnects = NewCounter(&Opts{
 	Unit:        "{reconnect}",
 	Description: "Number of times a resource watch stream was lost or could not be opened.",
 	Attributes:  []attribute.Key{AttrResourceAPIVersion, AttrResourceKind, AttrReason},
+	Values: Values{
+		AttrReason: {WatchReconnectReasonAborted, WatchReconnectReasonUnavailable,
+			WatchReconnectReasonOther},
+	},
 })
 
 var WatchEventFailures = NewCounter(&Opts{
@@ -130,6 +137,11 @@ var LogRecords = NewCounter(&Opts{
 	Unit:        "{record}",
 	Description: "Number of log records sent to the Collector, dropped, or without a confirmed delivery.",
 	Attributes:  []attribute.Key{AttrLogType, AttrOutcome, AttrReason},
+	Values: Values{
+		AttrLogType: {LogTypeAccess, LogTypeComponent},
+		AttrOutcome: {OutcomeSuccess, OutcomeFailure},
+		AttrReason:  {LogRecordReasonQueueFull, LogRecordReasonExport},
+	},
 })
 
 const (

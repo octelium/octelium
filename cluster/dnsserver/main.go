@@ -27,5 +27,7 @@ func init() {
 }
 
 func main() {
-	components.RunComponent(dnsserver.Run, nil)
+	components.RunComponent(dnsserver.Run, &components.RunComponentOpts{
+		CancelOnSIGTERM: true,
+	})
 }

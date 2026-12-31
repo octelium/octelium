@@ -24,6 +24,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/octelium/octelium/cluster/common/components"
 	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/metrics/metricstest"
 	"github.com/stretchr/testify/assert"
@@ -48,6 +49,7 @@ var (
 		Name:        "octelium.test.events",
 		Unit:        "{event}",
 		Description: "Test events.",
+		Components:  []string{"test/test"},
 		Attributes:  []attribute.Key{attrTest},
 	})
 
@@ -55,6 +57,7 @@ var (
 		Name:        "octelium.test.active",
 		Unit:        "{item}",
 		Description: "Test active items.",
+		Components:  []string{"test/test"},
 		Attributes:  []attribute.Key{attrTest},
 	})
 
@@ -62,6 +65,7 @@ var (
 		Name:        "octelium.test.duration",
 		Unit:        "s",
 		Description: "Test duration.",
+		Components:  []string{"test/test"},
 		Attributes:  []attribute.Key{attrTest},
 	})
 
@@ -69,133 +73,32 @@ var (
 		Name:        "octelium.test.lag",
 		Unit:        "s",
 		Description: "Test lag.",
+		Components:  []string{"test/test"},
 	})
 
 	tstObservableCounter = metrics.NewObservableCounter[int64](&metrics.Opts{
 		Name:        "octelium.test.cycles",
 		Unit:        "{cycle}",
 		Description: "Test cycles.",
+		Components:  []string{"test/test"},
 		Attributes:  []attribute.Key{attrTest},
 	})
 )
+
+func init() {
+	metrics.DefineAttributes(&metrics.AttributeDefinition{
+		Key:         attrTest,
+		Description: "The type of the test event.",
+		Examples:    []string{"a", "b"},
+	})
+}
 
 func TestDefinitions(t *testing.T) {
 	metricstest.CheckDefinitions(t)
 }
 
-func TestCatalog(t *testing.T) {
-	const tstServiceAttributes = "octelium.service.name octelium.namespace.name octelium.service.mode"
-
-	want := map[string]string{
-		"db.client.operation.duration":                        "s db.system.name db.operation.name db.response.status_code error.type",
-		"go.goroutine.count":                                  "{goroutine}",
-		"go.memory.gc.cycles":                                 "{gc_cycle}",
-		"go.memory.gc.goal":                                   "By",
-		"go.memory.limit":                                     "By",
-		"go.memory.used":                                      "By go.memory.type",
-		"go.processor.limit":                                  "{thread}",
-		"http.server.request.duration":                        "s " + tstServiceAttributes + " http.request.method http.response.status_code url.scheme error.type",
-		"octelium.access.decisions":                           "{decision} " + tstServiceAttributes + " octelium.service.anonymous octelium.decision octelium.decision.source octelium.reason octelium.access.stage",
-		"octelium.access.io":                                  "By " + tstServiceAttributes + " network.io.direction",
-		"octelium.access.packets":                             "{packet} " + tstServiceAttributes + " network.io.direction",
-		"octelium.access.rejections":                          "{rejection} " + tstServiceAttributes + " octelium.reason",
-		"octelium.access.request.active":                      "{request} " + tstServiceAttributes,
-		"octelium.access.session.active":                      "{session} " + tstServiceAttributes,
-		"octelium.access.session.duration":                    "s " + tstServiceAttributes,
-		"octelium.authentication.attempts":                    "{attempt} octelium.authentication.type octelium.authentication.method octelium.outcome octelium.reason",
-		"octelium.authentication.event.drops":                 "{event} octelium.reason",
-		"octelium.authentication.provider.failing.count":      "{provider}",
-		"octelium.authentication.provider.operation.duration": "s octelium.authentication.provider.type octelium.operation octelium.outcome",
-		"octelium.authentication.registrations":               "{registration} octelium.authentication.registration.type octelium.outcome",
-		"octelium.authorization.decision.duration":            "s octelium.decision octelium.outcome",
-		"octelium.authorization.evaluation.failures":          "{failure} octelium.evaluation.stage octelium.reason",
-		"octelium.authorization.session_validation.failures":  "{failure} octelium.reason",
-		"octelium.certificate.unusable.count":                 "{certificate}",
-		"octelium.certificate.validity.remaining":             "s octelium.certificate.name",
-		"octelium.client.connection.active":                   "{connection} octelium.tunnel.type octelium.user.type",
-		"octelium.client.connection.cleanup.failures":         "{failure}",
-		"octelium.client.connection.closures":                 "{connection} octelium.reason",
-		"octelium.client.connection.setup.duration":           "s octelium.outcome",
-		"octelium.client.connection.setups":                   "{setup} octelium.tunnel.type octelium.outcome octelium.reason",
-		"octelium.db.commands":                                "{command} " + tstServiceAttributes + " octelium.db.command octelium.decision",
-		"octelium.device.count":                               "{device} octelium.device.state",
-		"octelium.dns.queries":                                "{query} " + tstServiceAttributes + " octelium.dns.question.type octelium.dns.response_code octelium.outcome",
-		"octelium.grpc.calls":                                 "{call} " + tstServiceAttributes + " rpc.method rpc.status_code",
-		"octelium.ingress.snapshot.age":                       "s",
-		"octelium.ingress.snapshot.duration":                  "s",
-		"octelium.ingress.snapshot.updates":                   "{update} octelium.outcome",
-		"octelium.ingress.xds.responses":                      "{response} octelium.ingress.xds.type octelium.outcome",
-		"octelium.ingress.xds.stream.active":                  "{stream} octelium.ingress.xds.type",
-		"octelium.kubernetes.requests":                        "{request} " + tstServiceAttributes + " octelium.kubernetes.verb octelium.kubernetes.resource octelium.kubernetes.subresource",
-		"octelium.llm.requests":                               "{request} " + tstServiceAttributes + " octelium.llm.protocol octelium.llm.operation octelium.llm.model octelium.llm.finish_reason",
-		"octelium.llm.time_to_first_token":                    "s " + tstServiceAttributes + " octelium.llm.model",
-		"octelium.llm.usage.cache_read.input_tokens":          "{token} " + tstServiceAttributes + " octelium.llm.model octelium.llm.operation",
-		"octelium.llm.usage.cache_write.input_tokens":         "{token} " + tstServiceAttributes + " octelium.llm.model octelium.llm.operation",
-		"octelium.llm.usage.input_tokens":                     "{token} " + tstServiceAttributes + " octelium.llm.model octelium.llm.operation",
-		"octelium.llm.usage.output_tokens":                    "{token} " + tstServiceAttributes + " octelium.llm.model octelium.llm.operation",
-		"octelium.llm.usage.reasoning.output_tokens":          "{token} " + tstServiceAttributes + " octelium.llm.model octelium.llm.operation",
-		"octelium.mcp.operations":                             "{operation} " + tstServiceAttributes + " octelium.mcp.method octelium.mcp.tool octelium.mcp.error",
-		"octelium.panic.recoveries":                           "{panic}",
-		"octelium.plugin.results":                             "{result} " + tstServiceAttributes + " octelium.plugin.type octelium.plugin.leg octelium.plugin.result",
-		"octelium.reconcile.duration":                         "s octelium.resource.api_version octelium.resource.kind",
-		"octelium.reconcile.failing.count":                    "{item} octelium.resource.api_version octelium.resource.kind",
-		"octelium.reconcile.operations":                       "{operation} octelium.resource.api_version octelium.resource.kind octelium.outcome",
-		"octelium.reconcile.queue.size":                       "{item} octelium.resource.api_version octelium.resource.kind",
-		"octelium.resource.event.publish.failures":            "{event} octelium.resource.api_version octelium.resource.kind",
-		"octelium.resource.event.subscriber.active":           "{subscriber}",
-		"octelium.resource.event.subscriber.closures":         "{subscriber} octelium.resource.api_version octelium.resource.kind octelium.reason",
-		"octelium.resource.operation.duration":                "s octelium.operation",
-		"octelium.resource.operations":                        "{operation} octelium.resource.api_version octelium.resource.kind octelium.operation octelium.outcome",
-		"octelium.secret_manager.enabled":                     "1",
-		"octelium.session.count":                              "{session} octelium.session.type octelium.session.state",
-		"octelium.signing_key.age":                            "s octelium.signing_key.type",
-		"octelium.ssh.channel.requests":                       "{request} " + tstServiceAttributes + " octelium.ssh.request.type octelium.outcome",
-		"octelium.ssh.channels":                               "{channel} " + tstServiceAttributes + " octelium.ssh.channel.type octelium.outcome",
-		"octelium.storage.connection.active":                  "{connection}",
-		"octelium.storage.connection.limit":                   "{connection}",
-		"octelium.storage.connection.timeouts":                "{timeout} octelium.operation",
-		"octelium.storage.connection.wait.duration":           "s octelium.operation",
-		"octelium.sweep.age":                                  "s octelium.sweep.type",
-		"octelium.sweep.items":                                "{item} octelium.sweep.type octelium.outcome",
-		"octelium.telemetry.log.records":                      "{record} octelium.log.type octelium.outcome octelium.reason",
-		"octelium.tunnel.io":                                  "By octelium.tunnel.type network.io.direction",
-		"octelium.tunnel.key.age":                             "s",
-		"octelium.tunnel.operations":                          "{operation} octelium.tunnel.type octelium.operation octelium.outcome",
-		"octelium.tunnel.packet.drops":                        "{packet} octelium.tunnel.type network.io.direction octelium.reason",
-		"octelium.tunnel.packets":                             "{packet} octelium.tunnel.type network.io.direction",
-		"octelium.tunnel.peer.count":                          "{peer} octelium.tunnel.type octelium.tunnel.peer.state",
-		"octelium.tunnel.running":                             "1 octelium.tunnel.type",
-		"octelium.tunnel.setups":                              "{setup} octelium.tunnel.type octelium.outcome octelium.reason",
-		"octelium.upstream.endpoint.unhealthy.count":          "{endpoint} " + tstServiceAttributes,
-		"octelium.upstream.failovers":                         "{failover} " + tstServiceAttributes + " octelium.service.config octelium.reason",
-		"octelium.upstream.health_checks":                     "{check} " + tstServiceAttributes + " octelium.service.config octelium.outcome",
-		"octelium.upstream.operation.duration":                "s " + tstServiceAttributes + " octelium.outcome",
-		"octelium.upstream.operations":                        "{operation} " + tstServiceAttributes + " octelium.outcome octelium.reason",
-		"octelium.user.count":                                 "{user} octelium.user.type",
-		"octelium.watch.event.failures":                       "{event} octelium.resource.api_version octelium.resource.kind",
-		"octelium.watch.lag":                                  "s",
-		"octelium.watch.reconnects":                           "{reconnect} octelium.resource.api_version octelium.resource.kind octelium.reason",
-		"process.cpu.time":                                    "s cpu.mode",
-		"process.memory.usage":                                "By",
-		"process.uptime":                                      "s",
-		"rpc.client.call.duration":                            "s " + tstServiceAttributes + " rpc.system.name rpc.method rpc.status_code error.type",
-		"rpc.server.call.duration":                            "s rpc.system.name rpc.method rpc.status_code error.type",
-	}
-
-	got := map[string]string{}
-	for _, def := range metrics.ListDefinitions() {
-		if strings.HasPrefix(def.Name, "octelium.test.") {
-			continue
-		}
-
-		val := def.Unit
-		for _, key := range def.Attributes {
-			val = val + " " + string(key)
-		}
-		got[def.Name] = val
-	}
-
-	assert.Equal(t, want, got, "the names, units and attributes are used by dashboards and alerts outside this repo")
+func TestExportedDefinitions(t *testing.T) {
+	metricstest.CheckExportedDefinitions(t, components.ComponentNamespaceOctelium, "metrics.json")
 }
 
 func TestInstruments(t *testing.T) {

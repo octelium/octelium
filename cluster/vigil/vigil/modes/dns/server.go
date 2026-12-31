@@ -64,26 +64,11 @@ func qtypeString(qtype uint16) string {
 const rcodeUnset = -1
 
 func rcodeString(rcode int) string {
-	switch rcode {
-	case rcodeUnset:
+	if rcode == rcodeUnset {
 		return metricutils.ValueUnset
-	case dns.RcodeSuccess:
-		return "NOERROR"
-	case dns.RcodeNameError:
-		return "NXDOMAIN"
-	case dns.RcodeRefused:
-		return "REFUSED"
-	case dns.RcodeServerFailure:
-		return "SERVFAIL"
-	case dns.RcodeFormatError:
-		return "FORMERR"
-	case dns.RcodeNotImplemented:
-		return "NOTIMP"
-	case dns.RcodeNotAuth:
-		return "NOTAUTH"
-	default:
-		return "OTHER"
 	}
+
+	return metrics.GetDNSResponseCode(rcode)
 }
 
 type countingResponseWriter struct {

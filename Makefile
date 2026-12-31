@@ -2,7 +2,7 @@
 export GO111MODULE=on
 export PATH := $(PATH):$(shell go env GOPATH)/bin
 
-.PHONY: gen-api build-cli build-octelium clean fmt lint test unit vendor \
+.PHONY: gen-api gen-metrics build-cli build-octelium clean fmt lint test unit vendor \
 	e2e e2e-list e2e-test e2e-teardown publish-octelium-go
 
 REPOSITORY := github.com/octelium/octelium
@@ -177,6 +177,9 @@ cp-pb:
 gen-api: cp-pb gen-go-main gen-go-cluster gen-go-client gen-go-rsc
 	rm -rf ./apis/protobuf
 	go run unsorted/licenser/main.go
+
+gen-metrics:
+	go run ./cluster/common/metrics/metricsgen cluster/common/metrics/metrics.json
 
 gen-api-doc-main:
 	protoc -I . -I $(PROTO_IN_MAIN)/metav1 metav1.proto \

@@ -39,11 +39,15 @@ const (
 	KindHistogram     Kind = "HISTOGRAM"
 )
 
+type Values = map[attribute.Key][]string
+
 type Opts struct {
 	Name        string
 	Unit        string
 	Description string
+	Components  []string
 	Attributes  []attribute.Key
+	Values      Values
 	Buckets     []float64
 }
 
@@ -55,6 +59,7 @@ type Definition struct {
 type registry struct {
 	mu          sync.Mutex
 	definitions []*Definition
+	attributes  map[attribute.Key]*AttributeDefinition
 }
 
 var defaultRegistry registry

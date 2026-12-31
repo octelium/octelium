@@ -23,7 +23,13 @@ var AuthenticationAttempts = NewCounter(&Opts{
 	Unit: "{attempt}",
 	Description: "Number of times a User, a workload or an existing Session tried to authenticate, by the result. " +
 		"This includes attempts with an unusable token, which are not in the authentication logs.",
+	Components: []string{componentAuthServer},
 	Attributes: []attribute.Key{AttrAuthenticationType, AttrAuthenticationMethod, AttrOutcome, AttrReason},
+	Values: Values{
+		AttrReason: {"INVALID_CREDENTIAL", "EXPIRED_CREDENTIAL", "REVOKED_CREDENTIAL", "USER_NOT_FOUND",
+			"USER_DEACTIVATED", "USER_LOCKED", "DENIED_BY_RULE", "NOT_ALLOWED", "LIMIT_EXCEEDED",
+			"IDENTITY_PROVIDER_ERROR", "INTERNAL_ERROR", "INVALID_REQUEST"},
+	},
 })
 
 var AuthenticationEventDrops = NewCounter(&Opts{
@@ -31,7 +37,13 @@ var AuthenticationEventDrops = NewCounter(&Opts{
 	Unit: "{event}",
 	Description: "Number of failed authentications that were not published for the authentication logs, " +
 		"or whose publication was not confirmed.",
+	Components: []string{componentAuthServer},
 	Attributes: []attribute.Key{AttrReason},
+	Values: Values{
+		AttrReason: {AuthenticationEventDropReasonRateLimited, AuthenticationEventDropReasonQueueFull,
+			AuthenticationEventDropReasonNoSubscriber, AuthenticationEventDropReasonInvalid,
+			AuthenticationEventDropReasonUnconfirmed},
+	},
 })
 
 const (
@@ -47,7 +59,13 @@ var AuthenticationProviderOperationDuration = NewHistogram(&Opts{
 	Unit: "s",
 	Description: "Time of an operation with an IdentityProvider that a sign-in or its setup needs. " +
 		"Most of the verifications use cached keys and do not send a request.",
+	Components: []string{componentAuthServer},
 	Attributes: []attribute.Key{AttrAuthenticationProviderType, AttrOperation, AttrOutcome},
+	Values: Values{
+		AttrOperation: {AuthenticationProviderOperationDiscovery,
+			AuthenticationProviderOperationMetadata, AuthenticationProviderOperationCodeExchange,
+			AuthenticationProviderOperationVerification, AuthenticationProviderOperationUserInfo},
+	},
 })
 
 const (
@@ -62,12 +80,14 @@ var AuthenticationProviderFailingCount = NewObservableGauge[int64](&Opts{
 	Name:        "octelium.authentication.provider.failing.count",
 	Unit:        "{provider}",
 	Description: "Number of enabled IdentityProviders that could not be set up, so nobody can sign in with them.",
+	Components:  []string{componentAuthServer},
 })
 
 var AuthenticationRegistrations = NewCounter(&Opts{
 	Name:        "octelium.authentication.registrations",
 	Unit:        "{registration}",
 	Description: "Number of Device and Authenticator registrations by the result.",
+	Components:  []string{componentAuthServer},
 	Attributes:  []attribute.Key{AttrAuthenticationRegistrationType, AttrOutcome},
 })
 

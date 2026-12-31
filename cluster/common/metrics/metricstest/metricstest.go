@@ -18,6 +18,7 @@ package metricstest
 
 import (
 	"context"
+	"os"
 	"regexp"
 	"slices"
 	"strings"
@@ -34,7 +35,9 @@ import (
 )
 
 var (
-	rgxName = regexp.MustCompile(`^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$`)
+	rgxName      = regexp.MustCompile(`^[a-z][a-z0-9_]*(\.[a-z][a-z0-9_]*)+$`)
+	rgxComponent = regexp.MustCompile(`^[a-z]+/[a-z]+$`)
+
 	rgxUnit = regexp.MustCompile(`^(s|By|1|\{[a-z_]+\})$`)
 
 	disallowedNameWords = []string{
@@ -163,6 +166,11 @@ func (r *Reader) checkMetric(m metricdata.Metrics, points []*Point) {
 		for _, attr := range point.Attributes.ToSlice() {
 			assert.True(r.t, slices.Contains(def.Attributes, attr.Key),
 				"The attribute %s of the metric %s is not defined", attr.Key, m.Name)
+
+			if values := def.GetAttributeValues(attr.Key); len(values) > 0 {
+				assert.Contains(r.t, values, attr.Value.Emit(),
+					"The value of the attribute %s of the metric %s is not defined", attr.Key, m.Name)
+			}
 		}
 	}
 }
@@ -244,6 +252,36 @@ func CheckDefinitions(t testing.TB) {
 	}
 }
 
+func CheckExportedDefinitions(t testing.TB, namespace, path string) {
+	t.Helper()
+
+	want, err := metrics.ExportDefinitions(namespace)
+	require.Nil(t, err)
+
+	got, err := os.ReadFile(path)
+	require.Nil(t, err)
+
+	assert.Equal(t, string(want), string(got),
+		"The names, units, attributes and values are used by the docs, dashboards and alerts outside of this repo. "+
+			"Run make gen-metrics if the change is intended")
+}
+
+func checkAttribute(t testing.TB, def *metrics.Definition, key attribute.Key) {
+	t.Helper()
+
+	attr := metrics.GetAttributeDefinition(key)
+	if !assert.NotNil(t, attr, "The attribute %s of the metric %s is not defined", key, def.Name) {
+		return
+	}
+
+	assert.True(t, strings.HasSuffix(attr.Description, "."), "%s", key)
+
+	values := def.GetAttributeValues(key)
+	assert.True(t, len(values) > 0 || len(attr.Examples) > 0,
+		"The attribute %s of the metric %s has neither values nor examples", key, def.Name)
+	assert.Len(t, slices.Compact(slices.Sorted(slices.Values(values))), len(values), "%s of %s", key, def.Name)
+}
+
 func checkDefinition(t testing.TB, def *metrics.Definition) {
 	t.Helper()
 
@@ -261,8 +299,18 @@ func checkDefinition(t testing.TB, def *metrics.Definition) {
 
 	assert.Len(t, slices.Compact(slices.Sorted(slices.Values(def.Attributes))), len(def.Attributes), "%s", def.Name)
 
+	for _, component := range def.Components {
+		assert.Regexp(t, rgxComponent, component, "%s", def.Name)
+	}
+
+	for key, values := range def.Values {
+		assert.Contains(t, def.Attributes, key, "%s", def.Name)
+		assert.NotEmpty(t, values, "%s of %s", key, def.Name)
+	}
+
 	for _, key := range def.Attributes {
 		assert.Regexp(t, rgxName, string(key), "%s", def.Name)
+		checkAttribute(t, def, key)
 
 		if strings.HasPrefix(string(key), "octelium.") && !slices.Contains(allowedAttributes, key) {
 			words := strings.Split(string(key), ".")

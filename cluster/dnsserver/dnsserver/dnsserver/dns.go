@@ -35,6 +35,7 @@ import (
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/cluster/common/apivalidation"
 	"github.com/octelium/octelium/cluster/common/ccctl"
+	"github.com/octelium/octelium/cluster/common/metrics"
 	"github.com/octelium/octelium/cluster/common/octeliumc"
 	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/pkg/apiutils/umetav1"
@@ -150,6 +151,7 @@ func (s *DNSServer) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 		msg := dns.Msg{}
 		msg.SetRcode(r, dns.RcodeRefused)
 		w.WriteMsg(&msg)
+		addQuery("", dns.RcodeRefused)
 		zap.L().Debug("Empty list of questions")
 		return
 	}
@@ -178,6 +180,7 @@ func (s *DNSServer) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 		msg := dns.Msg{}
 		msg.SetRcode(r, dns.RcodeRefused)
 		w.WriteMsg(&msg)
+		addQuery("", dns.RcodeRefused)
 		zap.L().Debug("Invalid domain req", zap.String("domain", domain))
 		return
 	}
@@ -203,8 +206,11 @@ func (s *DNSServer) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 		if !ok {
 			msg.SetRcode(r, dns.RcodeNameError)
 			w.WriteMsg(&msg)
+			addQuery(metrics.ResolverSourceCluster, dns.RcodeNameError)
 			return
 		}
+
+		addQuery(metrics.ResolverSourceCluster, dns.RcodeSuccess)
 
 		msg.Authoritative = true
 		if address == nil {
@@ -345,9 +351,18 @@ func (s *DNSServer) getProxiedAnswer(domain string, typ uint16) (*dns.Msg, error
 	zone := s.getDNSZone(domain)
 
 	if cached := zone.cache.get(domain, typ); cached != nil {
+		addQuery(metrics.ResolverSourceCache, cached.Rcode)
 		return cached, nil
 	}
 
+	startedAt := time.Now()
+	ret, err := zone.exchange(domain, typ)
+	addUpstreamQuery(startedAt, ret, err)
+
+	return ret, err
+}
+
+func (zone *dnsZone) exchange(domain string, typ uint16) (*dns.Msg, error) {
 	start := slices.Index(zone.upstreams, chooseUpstream(zone))
 	deadline := time.Now().Add(4 * time.Second)
 	m := dns.Msg{}
@@ -366,15 +381,16 @@ func (s *DNSServer) getProxiedAnswer(domain string, typ uint16) (*dns.Msg, error
 			r, _, err = c.ExchangeContext(ctx, &m, upstream.getAddr())
 		}
 		cancel()
+		if err == nil && r.Truncated {
+			err = errTruncated
+		}
 		if err != nil {
+			addUpstreamFailure(err)
 			retErr = err
 			continue
 		}
-		if r.Truncated {
-			retErr = errors.Errorf("Truncated DNS upstream response")
-			continue
-		}
 		if r.Rcode == dns.RcodeServerFailure {
+			addUpstreamFailure(errServerFailure)
 			ret = r
 			continue
 		}

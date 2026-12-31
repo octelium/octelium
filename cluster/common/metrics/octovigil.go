@@ -23,14 +23,26 @@ var AuthorizationDecisionDuration = NewHistogram(&Opts{
 	Unit: "s",
 	Description: "Time to authenticate a request, evaluate its policies and select its Service Config, " +
 		"by the resulting decision. Access is denied when the decision fails.",
+	Components: []string{componentOctovigil},
 	Attributes: []attribute.Key{AttrDecision, AttrOutcome},
+	Values: Values{
+		AttrOutcome: {OutcomeSuccess, OutcomeFailure},
+	},
 })
 
 var AuthorizationSessionValidationFailures = NewCounter(&Opts{
 	Name:        "octelium.authorization.session_validation.failures",
 	Unit:        "{failure}",
 	Description: "Number of requests to Services that could not be matched to a valid Session.",
+	Components:  []string{componentOctovigil},
 	Attributes:  []attribute.Key{AttrReason},
+	Values: Values{
+		AttrReason: {SessionValidationFailureReasonAccessTokenMissing,
+			SessionValidationFailureReasonAccessTokenInvalid,
+			SessionValidationFailureReasonAccessTokenExpired,
+			SessionValidationFailureReasonAccessTokenReplaced,
+			SessionValidationFailureReasonSessionNotFound, SessionValidationFailureReasonSessionExpired},
+	},
 })
 
 const (
@@ -47,7 +59,12 @@ var AuthorizationEvaluationFailures = NewCounter(&Opts{
 	Unit: "{failure}",
 	Description: "Number of policy rules, enforcement rules, PolicyTriggers and dynamic Service Configs " +
 		"that could not be evaluated.",
+	Components: []string{componentOctovigil},
 	Attributes: []attribute.Key{AttrEvaluationStage, AttrReason},
+	Values: Values{
+		AttrReason: {EvaluationFailureReasonError, EvaluationFailureReasonBodyOmitted,
+			EvaluationFailureReasonTimeout},
+	},
 })
 
 const (

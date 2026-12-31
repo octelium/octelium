@@ -23,6 +23,7 @@ var TunnelRunning = NewObservableGauge[int64](&Opts{
 	Unit: "1",
 	Description: "Whether the Gateway can serve a tunnel type that is enabled in the Cluster. " +
 		"It is 0 when its device or its listener could not be started or has stopped.",
+	Components: []string{componentGWAgent},
 	Attributes: []attribute.Key{AttrTunnelType},
 })
 
@@ -31,6 +32,7 @@ var TunnelPeerCount = NewObservableGauge[int64](&Opts{
 	Unit: "{peer}",
 	Description: "Number of clients that this Gateway knows. " +
 		"A client is active when its tunnel to this Gateway works.",
+	Components: []string{componentGWAgent},
 	Attributes: []attribute.Key{AttrTunnelType, AttrTunnelPeerState},
 })
 
@@ -44,6 +46,7 @@ var TunnelIO = NewObservableCounter[int64](&Opts{
 	Unit: "By",
 	Description: "Bytes exchanged with the clients through their tunnels. " +
 		"The direction transmit is towards the client.",
+	Components: []string{componentGWAgent},
 	Attributes: []attribute.Key{AttrTunnelType, AttrNetworkIODirection},
 })
 
@@ -52,6 +55,7 @@ var TunnelPackets = NewObservableCounter[int64](&Opts{
 	Unit: "{packet}",
 	Description: "Packets exchanged with the clients through their tunnels. " +
 		"The direction transmit is towards the client.",
+	Components: []string{componentGWAgent},
 	Attributes: []attribute.Key{AttrTunnelType, AttrNetworkIODirection},
 })
 
@@ -61,7 +65,13 @@ var TunnelPacketDrops = NewObservableCounter[int64](&Opts{
 	Description: "Packets from and to the clients that the Gateway refused or could not deliver. " +
 		"The direction transmit is towards the client. The reason is NO_ROUTE when no client has the address " +
 		"or when the client has not connected to this Gateway yet.",
+	Components: []string{componentGWAgent},
 	Attributes: []attribute.Key{AttrTunnelType, AttrNetworkIODirection, AttrReason},
+	Values: Values{
+		AttrReason: {TunnelPacketDropReasonInvalidSource, TunnelPacketDropReasonInvalidDestination,
+			TunnelPacketDropReasonMalformed, TunnelPacketDropReasonNoRoute,
+			TunnelPacketDropReasonQueueFull, TunnelPacketDropReasonTooLarge, TunnelPacketDropReasonSend},
+	},
 })
 
 const (
@@ -78,7 +88,17 @@ var TunnelSetups = NewCounter(&Opts{
 	Name:        "octelium.tunnel.setups",
 	Unit:        "{setup}",
 	Description: "Number of times a client tried to open a tunnel to this Gateway by the result.",
+	Components:  []string{componentGWAgent},
 	Attributes:  []attribute.Key{AttrTunnelType, AttrOutcome, AttrReason},
+	Values: Values{
+		AttrReason: {TunnelSetupReasonInvalidRequest, TunnelSetupReasonTimeout,
+			TunnelSetupReasonAccessTokenInvalid, TunnelSetupReasonAccessTokenExpired,
+			TunnelSetupReasonAccessTokenReplaced, TunnelSetupReasonSessionNotFound,
+			TunnelSetupReasonSessionNotActive, TunnelSetupReasonSessionExpired,
+			TunnelSetupReasonSessionLocked, TunnelSetupReasonSessionNotConnected,
+			TunnelSetupReasonAlreadyConnected, TunnelSetupReasonCertificateMissing,
+			TunnelSetupReasonInternal},
+	},
 })
 
 const (
@@ -102,7 +122,13 @@ var TunnelOperations = NewCounter(&Opts{
 	Unit: "{operation}",
 	Description: "Number of changes to the clients, the key and the firewall rules of a tunnel device " +
 		"by the result. A check of the firewall rules is only counted when it fails.",
+	Components: []string{componentGWAgent},
 	Attributes: []attribute.Key{AttrTunnelType, AttrOperation, AttrOutcome},
+	Values: Values{
+		AttrOperation: {TunnelOperationAdd, TunnelOperationUpdate, TunnelOperationRemove,
+			TunnelOperationRotateKey, TunnelOperationCheckFirewall, TunnelOperationRestoreFirewall},
+		AttrOutcome: {OutcomeSuccess, OutcomeFailure, OutcomeCancelled},
+	},
 })
 
 const (
@@ -119,4 +145,5 @@ var TunnelKeyAge = NewObservableGauge[float64](&Opts{
 	Unit: "s",
 	Description: "Time since the WireGuard key of this Gateway was last changed. " +
 		"It is changed every 12 hours unless the ClusterConfig sets another duration.",
+	Components: []string{componentGWAgent},
 })

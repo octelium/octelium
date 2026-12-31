@@ -1,0 +1,2819 @@
+{
+  "namespace": "octelium",
+  "attributes": [
+    {
+      "name": "cpu.mode",
+      "description": "The mode of the CPU.",
+      "values": [
+        "user",
+        "system"
+      ]
+    },
+    {
+      "name": "db.operation.name",
+      "description": "The name of the operation or command.",
+      "examples": [
+        "SELECT",
+        "INSERT",
+        "publish"
+      ]
+    },
+    {
+      "name": "db.response.status_code",
+      "description": "The error code of the database. It is only set when the database sent one.",
+      "examples": [
+        "40001",
+        "READONLY"
+      ]
+    },
+    {
+      "name": "db.system.name",
+      "description": "The database system.",
+      "values": [
+        "postgresql",
+        "redis"
+      ]
+    },
+    {
+      "name": "error.type",
+      "description": "Why it failed: a status code or the type of the error. It is only set after a failure.",
+      "examples": [
+        "500",
+        "UNAVAILABLE",
+        "timeout"
+      ]
+    },
+    {
+      "name": "go.memory.type",
+      "description": "The type of the memory.",
+      "values": [
+        "stack",
+        "other"
+      ]
+    },
+    {
+      "name": "http.request.method",
+      "description": "The HTTP request method. Unknown methods are reported as _OTHER.",
+      "examples": [
+        "GET",
+        "POST",
+        "_OTHER"
+      ]
+    },
+    {
+      "name": "http.response.status_code",
+      "description": "The HTTP response status code.",
+      "examples": [
+        "200",
+        "403"
+      ]
+    },
+    {
+      "name": "network.io.direction",
+      "description": "The direction.",
+      "values": [
+        "receive",
+        "transmit"
+      ]
+    },
+    {
+      "name": "octelium.access.stage",
+      "description": "What the decision was made for: an HTTP request or a DNS query, a connection, or a command inside of a connection.",
+      "values": [
+        "REQUEST",
+        "CONNECTION",
+        "COMMAND"
+      ]
+    },
+    {
+      "name": "octelium.authentication.method",
+      "description": "The type of the Credential, the IdentityProvider or the Authenticator. It is left out while it is not known.",
+      "values": [
+        "AUTH_TOKEN",
+        "OAUTH2",
+        "ACCESS_TOKEN",
+        "GITHUB",
+        "OIDC",
+        "SAML",
+        "OIDC_IDENTITY_TOKEN",
+        "PASSKEY",
+        "FIDO",
+        "TOTP",
+        "TPM"
+      ]
+    },
+    {
+      "name": "octelium.authentication.provider.type",
+      "description": "The type of the IdentityProvider.",
+      "values": [
+        "GITHUB",
+        "OIDC",
+        "SAML",
+        "OIDC_IDENTITY_TOKEN"
+      ]
+    },
+    {
+      "name": "octelium.authentication.registration.type",
+      "description": "What was registered: a Device or the type of the Authenticator.",
+      "values": [
+        "DEVICE",
+        "FIDO",
+        "TOTP",
+        "TPM"
+      ]
+    },
+    {
+      "name": "octelium.authentication.type",
+      "description": "The way of the authentication.",
+      "values": [
+        "CREDENTIAL",
+        "INTERNAL",
+        "REFRESH_TOKEN",
+        "EXTERNAL",
+        "IDENTITY_PROVIDER",
+        "AUTHENTICATOR"
+      ]
+    },
+    {
+      "name": "octelium.certificate.name",
+      "description": "The name of the Secret of the certificate.",
+      "examples": [
+        "crt-ns-default"
+      ]
+    },
+    {
+      "name": "octelium.db.command",
+      "description": "The type of the command in the protocol of the database.",
+      "examples": [
+        "QUERY",
+        "PARSE",
+        "EXECUTE",
+        "PREPARE_STATEMENT"
+      ]
+    },
+    {
+      "name": "octelium.decision",
+      "description": "Whether access was allowed.",
+      "values": [
+        "ALLOWED",
+        "DENIED"
+      ]
+    },
+    {
+      "name": "octelium.decision.source",
+      "description": "Only set when access was denied by a ResponseAction of the risk engine and not by a Policy.",
+      "values": [
+        "RISK_RESPONSE"
+      ]
+    },
+    {
+      "name": "octelium.device.state",
+      "description": "The state of the Device.",
+      "values": [
+        "ACTIVE",
+        "PENDING",
+        "REJECTED"
+      ]
+    },
+    {
+      "name": "octelium.dns.question.type",
+      "description": "The requested DNS record type.",
+      "values": [
+        "A",
+        "AAAA",
+        "CNAME",
+        "MX",
+        "TXT",
+        "OTHER",
+        "UNSET"
+      ]
+    },
+    {
+      "name": "octelium.dns.response_code",
+      "description": "The DNS response code. It is UNSET when nothing was answered.",
+      "values": [
+        "NOERROR",
+        "FORMERR",
+        "SERVFAIL",
+        "NXDOMAIN",
+        "NOTIMP",
+        "REFUSED",
+        "NOTAUTH",
+        "OTHER",
+        "UNSET"
+      ]
+    },
+    {
+      "name": "octelium.evaluation.stage",
+      "description": "What could not be evaluated.",
+      "values": [
+        "RULE",
+        "ENFORCEMENT_RULE",
+        "POLICY_TRIGGER",
+        "DYNAMIC_CONFIG"
+      ]
+    },
+    {
+      "name": "octelium.ingress.xds.type",
+      "description": "The type of the Envoy resources.",
+      "values": [
+        "Cluster",
+        "Listener",
+        "RouteConfiguration",
+        "Secret"
+      ]
+    },
+    {
+      "name": "octelium.kubernetes.resource",
+      "description": "The built-in Kubernetes resource. All others are reported as OTHER.",
+      "examples": [
+        "pods",
+        "secrets",
+        "OTHER"
+      ]
+    },
+    {
+      "name": "octelium.kubernetes.subresource",
+      "description": "The built-in Kubernetes subresource. All others are reported as OTHER.",
+      "examples": [
+        "exec",
+        "portforward",
+        "OTHER"
+      ]
+    },
+    {
+      "name": "octelium.kubernetes.verb",
+      "description": "The verb of the Kubernetes API request.",
+      "examples": [
+        "get",
+        "list",
+        "delete"
+      ]
+    },
+    {
+      "name": "octelium.llm.finish_reason",
+      "description": "The finish reason as the provider sent it.",
+      "examples": [
+        "stop",
+        "tool_use",
+        "max_tokens",
+        "UNSET"
+      ]
+    },
+    {
+      "name": "octelium.llm.model",
+      "description": "The name of the model. New names are reported as OTHER after a limit, so that clients cannot create any number of series.",
+      "examples": [
+        "gpt-5",
+        "claude-sonnet-5",
+        "OTHER"
+      ]
+    },
+    {
+      "name": "octelium.llm.operation",
+      "description": "The operation of the request.",
+      "values": [
+        "GENERATE",
+        "EMBED",
+        "MODERATE",
+        "COUNT_TOKENS",
+        "LIST_MODELS",
+        "GET_MODEL",
+        "RAW_INFERENCE",
+        "OPERATION_UNSET"
+      ]
+    },
+    {
+      "name": "octelium.llm.protocol",
+      "description": "The API protocol of the request.",
+      "values": [
+        "OPENAI",
+        "ANTHROPIC",
+        "GEMINI",
+        "BEDROCK",
+        "PROTOCOL_UNSET"
+      ]
+    },
+    {
+      "name": "octelium.log.type",
+      "description": "The type of the log."
+    },
+    {
+      "name": "octelium.mcp.error",
+      "description": "Where the operation failed.",
+      "values": [
+        "NONE",
+        "PROTOCOL",
+        "TOOL",
+        "HTTP",
+        "UNKNOWN"
+      ]
+    },
+    {
+      "name": "octelium.mcp.method",
+      "description": "The MCP method. Unknown methods are reported as OTHER.",
+      "examples": [
+        "tools/call",
+        "tools/list",
+        "OTHER"
+      ]
+    },
+    {
+      "name": "octelium.mcp.tool",
+      "description": "The name of the called tool. New names are reported as OTHER after a limit, so that clients cannot create any number of series.",
+      "examples": [
+        "search_issues",
+        "OTHER"
+      ]
+    },
+    {
+      "name": "octelium.namespace.name",
+      "description": "The name of the Namespace of the Service.",
+      "examples": [
+        "production"
+      ]
+    },
+    {
+      "name": "octelium.operation",
+      "description": "The type of the operation."
+    },
+    {
+      "name": "octelium.outcome",
+      "description": "The result. REJECTED means that the request itself was refused, for example because it was invalid or not allowed. FAILURE means that something did not work. CANCELLED means that it ended early, for example because the client left.",
+      "values": [
+        "SUCCESS",
+        "REJECTED",
+        "FAILURE",
+        "CANCELLED"
+      ]
+    },
+    {
+      "name": "octelium.plugin.leg",
+      "description": "Whether the Plugin processed the request or the response.",
+      "values": [
+        "REQUEST",
+        "RESPONSE"
+      ]
+    },
+    {
+      "name": "octelium.plugin.result",
+      "description": "What the Plugin did. ERROR_ALLOWED and ERROR_DENIED mean that the Plugin itself failed, and whether the request was let through.",
+      "values": [
+        "PASSED",
+        "MODIFIED",
+        "RESPONDED",
+        "DENIED",
+        "ERROR_ALLOWED",
+        "ERROR_DENIED"
+      ]
+    },
+    {
+      "name": "octelium.plugin.type",
+      "description": "The type of the Plugin.",
+      "values": [
+        "EXT_PROC",
+        "LUA",
+        "DIRECT",
+        "RATE_LIMIT",
+        "CACHE",
+        "JSON_SCHEMA",
+        "PATH",
+        "GUARDRAIL",
+        "PROMPT",
+        "TOOLS",
+        "MODEL",
+        "REASONING",
+        "TOKEN_RATE_LIMIT",
+        "SEMANTIC_CACHE",
+        "SEMANTIC_ROUTER",
+        "OTHER"
+      ]
+    },
+    {
+      "name": "octelium.reason",
+      "description": "Why it happened. It is left out when there is nothing to explain, for example after a SUCCESS."
+    },
+    {
+      "name": "octelium.resolver.source",
+      "description": "Who answered: the Services of the Cluster, a cached answer of another DNS server, or another DNS server.",
+      "values": [
+        "CLUSTER",
+        "CACHE",
+        "UPSTREAM"
+      ]
+    },
+    {
+      "name": "octelium.resource.api_version",
+      "description": "The API version of the resource.",
+      "examples": [
+        "core/v1"
+      ]
+    },
+    {
+      "name": "octelium.resource.kind",
+      "description": "The kind of the resource.",
+      "examples": [
+        "Service",
+        "Session"
+      ]
+    },
+    {
+      "name": "octelium.service.anonymous",
+      "description": "Whether the Service allows anonymous access.",
+      "values": [
+        "true",
+        "false"
+      ]
+    },
+    {
+      "name": "octelium.service.config",
+      "description": "The name of the Config of the Service.",
+      "examples": [
+        "default",
+        "backup"
+      ]
+    },
+    {
+      "name": "octelium.service.mode",
+      "description": "The mode of the Service.",
+      "values": [
+        "TCP",
+        "UDP",
+        "HTTP",
+        "SSH",
+        "KUBERNETES",
+        "POSTGRES",
+        "MYSQL",
+        "GRPC",
+        "WEB",
+        "DNS",
+        "SOCKS5",
+        "RDP_WEB",
+        "MCP",
+        "LLM",
+        "RDP"
+      ]
+    },
+    {
+      "name": "octelium.service.name",
+      "description": "The name of the Service, including its Namespace.",
+      "examples": [
+        "my-api.production"
+      ]
+    },
+    {
+      "name": "octelium.session.state",
+      "description": "The state of the Session.",
+      "values": [
+        "ACTIVE",
+        "PENDING",
+        "REJECTED"
+      ]
+    },
+    {
+      "name": "octelium.session.type",
+      "description": "The type of the Session.",
+      "values": [
+        "CLIENT",
+        "CLIENTLESS"
+      ]
+    },
+    {
+      "name": "octelium.signing_key.type",
+      "description": "What the key signs.",
+      "values": [
+        "ACCESS_TOKEN",
+        "IDENTITY_ASSERTION"
+      ]
+    },
+    {
+      "name": "octelium.ssh.channel.type",
+      "description": "The type of the SSH channel.",
+      "values": [
+        "session",
+        "direct-tcpip",
+        "OTHER"
+      ]
+    },
+    {
+      "name": "octelium.ssh.request.type",
+      "description": "The type of the request inside of an SSH session.",
+      "values": [
+        "pty-req",
+        "shell",
+        "exec",
+        "window-change",
+        "signal",
+        "env",
+        "subsystem",
+        "OTHER"
+      ]
+    },
+    {
+      "name": "octelium.sweep.type",
+      "description": "What the sweep cleans up.",
+      "values": [
+        "EXPIRED_SESSION",
+        "EXPIRED_CREDENTIAL",
+        "STALE_CONNECTION"
+      ]
+    },
+    {
+      "name": "octelium.tunnel.peer.state",
+      "description": "Whether the tunnel of the client to this Gateway works.",
+      "values": [
+        "ACTIVE",
+        "INACTIVE"
+      ]
+    },
+    {
+      "name": "octelium.tunnel.type",
+      "description": "The tunnel protocol of the client.",
+      "values": [
+        "WIREGUARD",
+        "QUICV0"
+      ]
+    },
+    {
+      "name": "octelium.user.type",
+      "description": "The type of the User.",
+      "values": [
+        "HUMAN",
+        "WORKLOAD"
+      ]
+    },
+    {
+      "name": "rpc.method",
+      "description": "The full name of the gRPC method.",
+      "examples": [
+        "octelium.api.main.core.v1.MainService/ListService"
+      ]
+    },
+    {
+      "name": "rpc.status_code",
+      "description": "The gRPC status code.",
+      "values": [
+        "OK",
+        "CANCELLED",
+        "UNKNOWN",
+        "INVALID_ARGUMENT",
+        "DEADLINE_EXCEEDED",
+        "NOT_FOUND",
+        "ALREADY_EXISTS",
+        "PERMISSION_DENIED",
+        "UNAUTHENTICATED",
+        "RESOURCE_EXHAUSTED",
+        "FAILED_PRECONDITION",
+        "ABORTED",
+        "OUT_OF_RANGE",
+        "UNIMPLEMENTED",
+        "INTERNAL",
+        "UNAVAILABLE",
+        "DATA_LOSS"
+      ]
+    },
+    {
+      "name": "rpc.system.name",
+      "description": "The RPC system.",
+      "values": [
+        "grpc"
+      ]
+    },
+    {
+      "name": "url.scheme",
+      "description": "The scheme of the request.",
+      "values": [
+        "http",
+        "https"
+      ]
+    }
+  ],
+  "metrics": [
+    {
+      "name": "db.client.operation.duration",
+      "type": "HISTOGRAM",
+      "unit": "s",
+      "description": "Duration of database client operations.",
+      "components": [
+        "octelium/rscserver"
+      ],
+      "attributes": [
+        {
+          "name": "db.system.name"
+        },
+        {
+          "name": "db.operation.name"
+        },
+        {
+          "name": "db.response.status_code"
+        },
+        {
+          "name": "error.type"
+        }
+      ],
+      "buckets": [
+        0.001,
+        0.0025,
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1,
+        2.5,
+        5,
+        10
+      ]
+    },
+    {
+      "name": "go.goroutine.count",
+      "type": "UP_DOWN_COUNTER",
+      "unit": "{goroutine}",
+      "description": "Count of live goroutines."
+    },
+    {
+      "name": "go.memory.gc.cycles",
+      "type": "COUNTER",
+      "unit": "{gc_cycle}",
+      "description": "Number of completed GC cycles."
+    },
+    {
+      "name": "go.memory.gc.goal",
+      "type": "UP_DOWN_COUNTER",
+      "unit": "By",
+      "description": "Heap size target for the end of the GC cycle."
+    },
+    {
+      "name": "go.memory.limit",
+      "type": "UP_DOWN_COUNTER",
+      "unit": "By",
+      "description": "Go runtime memory limit configured by the user, if a limit exists."
+    },
+    {
+      "name": "go.memory.used",
+      "type": "UP_DOWN_COUNTER",
+      "unit": "By",
+      "description": "Memory used by the Go runtime.",
+      "attributes": [
+        {
+          "name": "go.memory.type"
+        }
+      ]
+    },
+    {
+      "name": "go.processor.limit",
+      "type": "UP_DOWN_COUNTER",
+      "unit": "{thread}",
+      "description": "The number of OS threads that can execute user-level Go code simultaneously."
+    },
+    {
+      "name": "http.server.request.duration",
+      "type": "HISTOGRAM",
+      "unit": "s",
+      "description": "Duration of HTTP server requests. Long-lived streams are measured until they start. There is no status code when no response was sent.",
+      "components": [
+        "octelium/vigil"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.service.name"
+        },
+        {
+          "name": "octelium.namespace.name"
+        },
+        {
+          "name": "octelium.service.mode"
+        },
+        {
+          "name": "http.request.method"
+        },
+        {
+          "name": "http.response.status_code"
+        },
+        {
+          "name": "url.scheme"
+        },
+        {
+          "name": "error.type"
+        }
+      ],
+      "buckets": [
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.075,
+        0.1,
+        0.25,
+        0.5,
+        0.75,
+        1,
+        2.5,
+        5,
+        7.5,
+        10
+      ]
+    },
+    {
+      "name": "octelium.access.decisions",
+      "type": "COUNTER",
+      "unit": "{decision}",
+      "description": "Number of access decisions for requests, connections and commands. Access is denied when the decision fails.",
+      "components": [
+        "octelium/vigil"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.service.name"
+        },
+        {
+          "name": "octelium.namespace.name"
+        },
+        {
+          "name": "octelium.service.mode"
+        },
+        {
+          "name": "octelium.service.anonymous"
+        },
+        {
+          "name": "octelium.decision"
+        },
+        {
+          "name": "octelium.decision.source"
+        },
+        {
+          "name": "octelium.reason",
+          "values": [
+            "SESSION_NOT_ACTIVE",
+            "DEVICE_NOT_ACTIVE",
+            "USER_DEACTIVATED",
+            "SCOPE_UNAUTHORIZED",
+            "POLICY_MATCH",
+            "NO_POLICY_MATCH",
+            "SESSION_CLIENT_TYPE_INVALID",
+            "SESSION_LOCKED",
+            "USER_LOCKED",
+            "DEVICE_LOCKED",
+            "AUTHENTICATOR_AUTHENTICATION_REQUIRED",
+            "AUTHENTICATOR_REGISTRATION_REQUIRED",
+            "SESSION_EXPIRED",
+            "ACCESS_TOKEN_EXPIRED",
+            "SESSION_IP_ADDRESS_MISMATCH",
+            "STEP_UP_REQUIRED",
+            "STEP_UP_UNSUPPORTED",
+            "UNAUTHENTICATED",
+            "POST_AUTHORIZE",
+            "AUTHORIZATION_UNAVAILABLE",
+            "AUTHORIZATION_ERROR"
+          ]
+        },
+        {
+          "name": "octelium.access.stage"
+        }
+      ]
+    },
+    {
+      "name": "octelium.access.io",
+      "type": "COUNTER",
+      "unit": "By",
+      "description": "Payload bytes exchanged with the clients of a Service. The direction transmit is towards the client.",
+      "components": [
+        "octelium/vigil"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.service.name"
+        },
+        {
+          "name": "octelium.namespace.name"
+        },
+        {
+          "name": "octelium.service.mode"
+        },
+        {
+          "name": "network.io.direction"
+        }
+      ]
+    },
+    {
+      "name": "octelium.access.packets",
+      "type": "COUNTER",
+      "unit": "{packet}",
+      "description": "UDP packets exchanged with the clients of a Service. The direction transmit is towards the client.",
+      "components": [
+        "octelium/vigil"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.service.name"
+        },
+        {
+          "name": "octelium.namespace.name"
+        },
+        {
+          "name": "octelium.service.mode"
+        },
+        {
+          "name": "network.io.direction"
+        }
+      ]
+    },
+    {
+      "name": "octelium.access.rejections",
+      "type": "COUNTER",
+      "unit": "{rejection}",
+      "description": "Number of client connections and requests rejected because of a failed handshake or the memory limits.",
+      "components": [
+        "octelium/vigil"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.service.name"
+        },
+        {
+          "name": "octelium.namespace.name"
+        },
+        {
+          "name": "octelium.service.mode"
+        },
+        {
+          "name": "octelium.reason",
+          "values": [
+            "HANDSHAKE",
+            "BODY_BUDGET"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "octelium.access.request.active",
+      "type": "UP_DOWN_COUNTER",
+      "unit": "{request}",
+      "description": "Number of requests that are currently being served, without long-lived streams.",
+      "components": [
+        "octelium/vigil"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.service.name"
+        },
+        {
+          "name": "octelium.namespace.name"
+        },
+        {
+          "name": "octelium.service.mode"
+        }
+      ]
+    },
+    {
+      "name": "octelium.access.session.active",
+      "type": "UP_DOWN_COUNTER",
+      "unit": "{session}",
+      "description": "Number of currently open connections and long-lived HTTP streams.",
+      "components": [
+        "octelium/vigil"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.service.name"
+        },
+        {
+          "name": "octelium.namespace.name"
+        },
+        {
+          "name": "octelium.service.mode"
+        }
+      ]
+    },
+    {
+      "name": "octelium.access.session.duration",
+      "type": "HISTOGRAM",
+      "unit": "s",
+      "description": "Duration of connections and long-lived HTTP streams.",
+      "components": [
+        "octelium/vigil"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.service.name"
+        },
+        {
+          "name": "octelium.namespace.name"
+        },
+        {
+          "name": "octelium.service.mode"
+        }
+      ],
+      "buckets": [
+        1,
+        10,
+        30,
+        60,
+        300,
+        600,
+        1800,
+        3600,
+        7200,
+        21600,
+        43200,
+        86400
+      ]
+    },
+    {
+      "name": "octelium.authentication.attempts",
+      "type": "COUNTER",
+      "unit": "{attempt}",
+      "description": "Number of times a User, a workload or an existing Session tried to authenticate, by the result. This includes attempts with an unusable token, which are not in the authentication logs.",
+      "components": [
+        "octelium/authserver"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.authentication.type"
+        },
+        {
+          "name": "octelium.authentication.method"
+        },
+        {
+          "name": "octelium.outcome"
+        },
+        {
+          "name": "octelium.reason",
+          "values": [
+            "INVALID_CREDENTIAL",
+            "EXPIRED_CREDENTIAL",
+            "REVOKED_CREDENTIAL",
+            "USER_NOT_FOUND",
+            "USER_DEACTIVATED",
+            "USER_LOCKED",
+            "DENIED_BY_RULE",
+            "NOT_ALLOWED",
+            "LIMIT_EXCEEDED",
+            "IDENTITY_PROVIDER_ERROR",
+            "INTERNAL_ERROR",
+            "INVALID_REQUEST"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "octelium.authentication.event.drops",
+      "type": "COUNTER",
+      "unit": "{event}",
+      "description": "Number of failed authentications that were not published for the authentication logs, or whose publication was not confirmed.",
+      "components": [
+        "octelium/authserver"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.reason",
+          "values": [
+            "RATE_LIMITED",
+            "QUEUE_FULL",
+            "NO_SUBSCRIBER",
+            "INVALID",
+            "UNCONFIRMED"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "octelium.authentication.provider.failing.count",
+      "type": "GAUGE",
+      "unit": "{provider}",
+      "description": "Number of enabled IdentityProviders that could not be set up, so nobody can sign in with them.",
+      "components": [
+        "octelium/authserver"
+      ]
+    },
+    {
+      "name": "octelium.authentication.provider.operation.duration",
+      "type": "HISTOGRAM",
+      "unit": "s",
+      "description": "Time of an operation with an IdentityProvider that a sign-in or its setup needs. Most of the verifications use cached keys and do not send a request.",
+      "components": [
+        "octelium/authserver"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.authentication.provider.type"
+        },
+        {
+          "name": "octelium.operation",
+          "values": [
+            "DISCOVERY",
+            "METADATA",
+            "CODE_EXCHANGE",
+            "VERIFICATION",
+            "USER_INFO"
+          ]
+        },
+        {
+          "name": "octelium.outcome"
+        }
+      ],
+      "buckets": [
+        0.0001,
+        0.00025,
+        0.0005,
+        0.001,
+        0.0025,
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1,
+        2.5,
+        5,
+        10,
+        30,
+        60
+      ]
+    },
+    {
+      "name": "octelium.authentication.registrations",
+      "type": "COUNTER",
+      "unit": "{registration}",
+      "description": "Number of Device and Authenticator registrations by the result.",
+      "components": [
+        "octelium/authserver"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.authentication.registration.type"
+        },
+        {
+          "name": "octelium.outcome"
+        }
+      ]
+    },
+    {
+      "name": "octelium.authorization.decision.duration",
+      "type": "HISTOGRAM",
+      "unit": "s",
+      "description": "Time to authenticate a request, evaluate its policies and select its Service Config, by the resulting decision. Access is denied when the decision fails.",
+      "components": [
+        "octelium/octovigil"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.decision"
+        },
+        {
+          "name": "octelium.outcome",
+          "values": [
+            "SUCCESS",
+            "FAILURE"
+          ]
+        }
+      ],
+      "buckets": [
+        0.0001,
+        0.00025,
+        0.0005,
+        0.001,
+        0.0025,
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1,
+        2.5,
+        5,
+        10,
+        30,
+        60
+      ]
+    },
+    {
+      "name": "octelium.authorization.evaluation.failures",
+      "type": "COUNTER",
+      "unit": "{failure}",
+      "description": "Number of policy rules, enforcement rules, PolicyTriggers and dynamic Service Configs that could not be evaluated.",
+      "components": [
+        "octelium/octovigil"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.evaluation.stage"
+        },
+        {
+          "name": "octelium.reason",
+          "values": [
+            "ERROR",
+            "BODY_OMITTED",
+            "TIMEOUT"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "octelium.authorization.session_validation.failures",
+      "type": "COUNTER",
+      "unit": "{failure}",
+      "description": "Number of requests to Services that could not be matched to a valid Session.",
+      "components": [
+        "octelium/octovigil"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.reason",
+          "values": [
+            "ACCESS_TOKEN_MISSING",
+            "ACCESS_TOKEN_INVALID",
+            "ACCESS_TOKEN_EXPIRED",
+            "ACCESS_TOKEN_REPLACED",
+            "SESSION_NOT_FOUND",
+            "SESSION_EXPIRED"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "octelium.certificate.unusable.count",
+      "type": "GAUGE",
+      "unit": "{certificate}",
+      "description": "Number of TLS certificates that Envoy cannot use, including those whose previous version is still used.",
+      "components": [
+        "octelium/ingress"
+      ]
+    },
+    {
+      "name": "octelium.certificate.validity.remaining",
+      "type": "GAUGE",
+      "unit": "s",
+      "description": "Time until a TLS certificate used by the ingress expires. It is negative after the expiry. Only the certificates that expire first are reported.",
+      "components": [
+        "octelium/ingress"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.certificate.name"
+        }
+      ]
+    },
+    {
+      "name": "octelium.client.connection.active",
+      "type": "UP_DOWN_COUNTER",
+      "unit": "{connection}",
+      "description": "Number of currently connected clients.",
+      "components": [
+        "octelium/apiserver"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.tunnel.type"
+        },
+        {
+          "name": "octelium.user.type"
+        }
+      ]
+    },
+    {
+      "name": "octelium.client.connection.cleanup.failures",
+      "type": "COUNTER",
+      "unit": "{failure}",
+      "description": "Number of ended client connections whose Session could not be set as disconnected.",
+      "components": [
+        "octelium/apiserver"
+      ]
+    },
+    {
+      "name": "octelium.client.connection.closures",
+      "type": "COUNTER",
+      "unit": "{connection}",
+      "description": "Number of client connections that ended by reason. The reason is CLIENT when the client disconnected or its network connection was lost.",
+      "components": [
+        "octelium/apiserver"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.reason",
+          "values": [
+            "CLIENT",
+            "DISPLACED",
+            "DISCONNECTED",
+            "UNRESPONSIVE",
+            "SEND",
+            "SHUTDOWN"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "octelium.client.connection.setup.duration",
+      "type": "HISTOGRAM",
+      "unit": "s",
+      "description": "Time from the connection request of a client until its initial state is sent.",
+      "components": [
+        "octelium/apiserver"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.outcome"
+        }
+      ],
+      "buckets": [
+        0.0001,
+        0.00025,
+        0.0005,
+        0.001,
+        0.0025,
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1,
+        2.5,
+        5,
+        10,
+        30,
+        60
+      ]
+    },
+    {
+      "name": "octelium.client.connection.setups",
+      "type": "COUNTER",
+      "unit": "{setup}",
+      "description": "Number of client connection setups by their result.",
+      "components": [
+        "octelium/apiserver"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.tunnel.type"
+        },
+        {
+          "name": "octelium.outcome"
+        },
+        {
+          "name": "octelium.reason",
+          "values": [
+            "INVALID_REQUEST",
+            "REPLACED",
+            "QUEUE_TIMEOUT",
+            "SEND",
+            "INTERNAL"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "octelium.db.commands",
+      "type": "COUNTER",
+      "unit": "{command}",
+      "description": "Number of database commands by their type.",
+      "components": [
+        "octelium/vigil"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.service.name"
+        },
+        {
+          "name": "octelium.namespace.name"
+        },
+        {
+          "name": "octelium.service.mode"
+        },
+        {
+          "name": "octelium.db.command"
+        },
+        {
+          "name": "octelium.decision"
+        }
+      ]
+    },
+    {
+      "name": "octelium.device.count",
+      "type": "GAUGE",
+      "unit": "{device}",
+      "description": "Number of Devices of the Cluster.",
+      "components": [
+        "octelium/nocturne"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.device.state"
+        }
+      ]
+    },
+    {
+      "name": "octelium.dns.queries",
+      "type": "COUNTER",
+      "unit": "{query}",
+      "description": "Number of DNS queries to Services in the DNS mode.",
+      "components": [
+        "octelium/vigil"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.service.name"
+        },
+        {
+          "name": "octelium.namespace.name"
+        },
+        {
+          "name": "octelium.service.mode"
+        },
+        {
+          "name": "octelium.dns.question.type"
+        },
+        {
+          "name": "octelium.dns.response_code"
+        },
+        {
+          "name": "octelium.outcome",
+          "values": [
+            "SUCCESS",
+            "REJECTED",
+            "FAILURE"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "octelium.grpc.calls",
+      "type": "COUNTER",
+      "unit": "{call}",
+      "description": "Number of gRPC calls to Services in the GRPC mode.",
+      "components": [
+        "octelium/vigil"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.service.name"
+        },
+        {
+          "name": "octelium.namespace.name"
+        },
+        {
+          "name": "octelium.service.mode"
+        },
+        {
+          "name": "rpc.method"
+        },
+        {
+          "name": "rpc.status_code"
+        }
+      ]
+    },
+    {
+      "name": "octelium.ingress.snapshot.age",
+      "type": "GAUGE",
+      "unit": "s",
+      "description": "Time since the last Envoy configuration was built successfully. It is built again every few minutes even when nothing has changed.",
+      "components": [
+        "octelium/ingress"
+      ]
+    },
+    {
+      "name": "octelium.ingress.snapshot.duration",
+      "type": "HISTOGRAM",
+      "unit": "s",
+      "description": "Time to build the Envoy configuration from the resources of the Cluster.",
+      "components": [
+        "octelium/ingress"
+      ],
+      "buckets": [
+        0.0001,
+        0.00025,
+        0.0005,
+        0.001,
+        0.0025,
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1,
+        2.5,
+        5,
+        10,
+        30,
+        60
+      ]
+    },
+    {
+      "name": "octelium.ingress.snapshot.updates",
+      "type": "COUNTER",
+      "unit": "{update}",
+      "description": "Number of times the Envoy configuration was built from the resources of the Cluster.",
+      "components": [
+        "octelium/ingress"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.outcome",
+          "values": [
+            "SUCCESS",
+            "FAILURE",
+            "CANCELLED"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "octelium.ingress.xds.responses",
+      "type": "COUNTER",
+      "unit": "{response}",
+      "description": "Number of xDS responses that Envoy accepted or rejected.",
+      "components": [
+        "octelium/ingress"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.ingress.xds.type"
+        },
+        {
+          "name": "octelium.outcome",
+          "values": [
+            "SUCCESS",
+            "REJECTED"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "octelium.ingress.xds.stream.active",
+      "type": "UP_DOWN_COUNTER",
+      "unit": "{stream}",
+      "description": "Number of open xDS streams from Envoy.",
+      "components": [
+        "octelium/ingress"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.ingress.xds.type"
+        }
+      ]
+    },
+    {
+      "name": "octelium.kubernetes.requests",
+      "type": "COUNTER",
+      "unit": "{request}",
+      "description": "Number of Kubernetes API requests to Services in the KUBERNETES mode.",
+      "components": [
+        "octelium/vigil"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.service.name"
+        },
+        {
+          "name": "octelium.namespace.name"
+        },
+        {
+          "name": "octelium.service.mode"
+        },
+        {
+          "name": "octelium.kubernetes.verb"
+        },
+        {
+          "name": "octelium.kubernetes.resource"
+        },
+        {
+          "name": "octelium.kubernetes.subresource"
+        }
+      ]
+    },
+    {
+      "name": "octelium.llm.requests",
+      "type": "COUNTER",
+      "unit": "{request}",
+      "description": "Number of requests to Services in the LLM mode.",
+      "components": [
+        "octelium/vigil"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.service.name"
+        },
+        {
+          "name": "octelium.namespace.name"
+        },
+        {
+          "name": "octelium.service.mode"
+        },
+        {
+          "name": "octelium.llm.protocol"
+        },
+        {
+          "name": "octelium.llm.operation"
+        },
+        {
+          "name": "octelium.llm.model"
+        },
+        {
+          "name": "octelium.llm.finish_reason"
+        }
+      ]
+    },
+    {
+      "name": "octelium.llm.time_to_first_token",
+      "type": "HISTOGRAM",
+      "unit": "s",
+      "description": "Time until the first content of a streamed LLM response.",
+      "components": [
+        "octelium/vigil"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.service.name"
+        },
+        {
+          "name": "octelium.namespace.name"
+        },
+        {
+          "name": "octelium.service.mode"
+        },
+        {
+          "name": "octelium.llm.model"
+        }
+      ],
+      "buckets": [
+        0.0001,
+        0.00025,
+        0.0005,
+        0.001,
+        0.0025,
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1,
+        2.5,
+        5,
+        10,
+        30,
+        60
+      ]
+    },
+    {
+      "name": "octelium.llm.usage.cache_read.input_tokens",
+      "type": "COUNTER",
+      "unit": "{token}",
+      "description": "Number of input tokens that were read from the cache of the provider.",
+      "components": [
+        "octelium/vigil"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.service.name"
+        },
+        {
+          "name": "octelium.namespace.name"
+        },
+        {
+          "name": "octelium.service.mode"
+        },
+        {
+          "name": "octelium.llm.model"
+        },
+        {
+          "name": "octelium.llm.operation"
+        }
+      ]
+    },
+    {
+      "name": "octelium.llm.usage.cache_write.input_tokens",
+      "type": "COUNTER",
+      "unit": "{token}",
+      "description": "Number of input tokens that were written to the cache of the provider.",
+      "components": [
+        "octelium/vigil"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.service.name"
+        },
+        {
+          "name": "octelium.namespace.name"
+        },
+        {
+          "name": "octelium.service.mode"
+        },
+        {
+          "name": "octelium.llm.model"
+        },
+        {
+          "name": "octelium.llm.operation"
+        }
+      ]
+    },
+    {
+      "name": "octelium.llm.usage.input_tokens",
+      "type": "COUNTER",
+      "unit": "{token}",
+      "description": "Number of input tokens.",
+      "components": [
+        "octelium/vigil"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.service.name"
+        },
+        {
+          "name": "octelium.namespace.name"
+        },
+        {
+          "name": "octelium.service.mode"
+        },
+        {
+          "name": "octelium.llm.model"
+        },
+        {
+          "name": "octelium.llm.operation"
+        }
+      ]
+    },
+    {
+      "name": "octelium.llm.usage.output_tokens",
+      "type": "COUNTER",
+      "unit": "{token}",
+      "description": "Number of output tokens.",
+      "components": [
+        "octelium/vigil"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.service.name"
+        },
+        {
+          "name": "octelium.namespace.name"
+        },
+        {
+          "name": "octelium.service.mode"
+        },
+        {
+          "name": "octelium.llm.model"
+        },
+        {
+          "name": "octelium.llm.operation"
+        }
+      ]
+    },
+    {
+      "name": "octelium.llm.usage.reasoning.output_tokens",
+      "type": "COUNTER",
+      "unit": "{token}",
+      "description": "Number of output tokens that were used for reasoning.",
+      "components": [
+        "octelium/vigil"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.service.name"
+        },
+        {
+          "name": "octelium.namespace.name"
+        },
+        {
+          "name": "octelium.service.mode"
+        },
+        {
+          "name": "octelium.llm.model"
+        },
+        {
+          "name": "octelium.llm.operation"
+        }
+      ]
+    },
+    {
+      "name": "octelium.mcp.operations",
+      "type": "COUNTER",
+      "unit": "{operation}",
+      "description": "Number of MCP operations to Services in the MCP mode.",
+      "components": [
+        "octelium/vigil"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.service.name"
+        },
+        {
+          "name": "octelium.namespace.name"
+        },
+        {
+          "name": "octelium.service.mode"
+        },
+        {
+          "name": "octelium.mcp.method"
+        },
+        {
+          "name": "octelium.mcp.tool"
+        },
+        {
+          "name": "octelium.mcp.error"
+        }
+      ]
+    },
+    {
+      "name": "octelium.panic.recoveries",
+      "type": "COUNTER",
+      "unit": "{panic}",
+      "description": "Number of panics that were recovered."
+    },
+    {
+      "name": "octelium.plugin.results",
+      "type": "COUNTER",
+      "unit": "{result}",
+      "description": "Number of enforced HTTP, LLM and MCP Plugins by their result.",
+      "components": [
+        "octelium/vigil"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.service.name"
+        },
+        {
+          "name": "octelium.namespace.name"
+        },
+        {
+          "name": "octelium.service.mode"
+        },
+        {
+          "name": "octelium.plugin.type"
+        },
+        {
+          "name": "octelium.plugin.leg"
+        },
+        {
+          "name": "octelium.plugin.result"
+        }
+      ]
+    },
+    {
+      "name": "octelium.reconcile.duration",
+      "type": "HISTOGRAM",
+      "unit": "s",
+      "description": "Time of an attempt to bring a resource into its desired state.",
+      "components": [
+        "octelium/nocturne"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.resource.api_version"
+        },
+        {
+          "name": "octelium.resource.kind"
+        }
+      ],
+      "buckets": [
+        0.0001,
+        0.00025,
+        0.0005,
+        0.001,
+        0.0025,
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1,
+        2.5,
+        5,
+        10,
+        30,
+        60
+      ]
+    },
+    {
+      "name": "octelium.reconcile.failing.count",
+      "type": "GAUGE",
+      "unit": "{item}",
+      "description": "Number of resources whose last attempt failed and that are not in their desired state yet.",
+      "components": [
+        "octelium/nocturne"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.resource.api_version"
+        },
+        {
+          "name": "octelium.resource.kind"
+        }
+      ]
+    },
+    {
+      "name": "octelium.reconcile.operations",
+      "type": "COUNTER",
+      "unit": "{operation}",
+      "description": "Number of attempts to bring a resource into its desired state. A failed attempt is repeated later, except for certificates.",
+      "components": [
+        "octelium/nocturne"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.resource.api_version"
+        },
+        {
+          "name": "octelium.resource.kind"
+        },
+        {
+          "name": "octelium.outcome"
+        }
+      ]
+    },
+    {
+      "name": "octelium.reconcile.queue.size",
+      "type": "GAUGE",
+      "unit": "{item}",
+      "description": "Number of resources that wait for a free worker. Those that wait for another attempt after a failure are not included.",
+      "components": [
+        "octelium/nocturne"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.resource.api_version"
+        },
+        {
+          "name": "octelium.resource.kind"
+        }
+      ]
+    },
+    {
+      "name": "octelium.resolver.queries",
+      "type": "COUNTER",
+      "unit": "{query}",
+      "description": "Number of queries to the private DNS server by their answer. There is no source when a query is refused because it is invalid.",
+      "components": [
+        "octelium/dnsserver"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.resolver.source"
+        },
+        {
+          "name": "octelium.dns.response_code"
+        }
+      ]
+    },
+    {
+      "name": "octelium.resolver.upstream.duration",
+      "type": "HISTOGRAM",
+      "unit": "s",
+      "description": "Time until a query was answered by the DNS servers of its zone, including the attempts that failed.",
+      "components": [
+        "octelium/dnsserver"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.outcome",
+          "values": [
+            "SUCCESS",
+            "FAILURE"
+          ]
+        }
+      ],
+      "buckets": [
+        0.0001,
+        0.00025,
+        0.0005,
+        0.001,
+        0.0025,
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1,
+        2.5,
+        5,
+        10,
+        30,
+        60
+      ]
+    },
+    {
+      "name": "octelium.resolver.upstream.failures",
+      "type": "COUNTER",
+      "unit": "{failure}",
+      "description": "Number of failed attempts to get an answer from a DNS server of a zone. The next server of the zone is tried after a failure.",
+      "components": [
+        "octelium/dnsserver"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.reason",
+          "values": [
+            "TIMEOUT",
+            "TLS",
+            "CONNECTION",
+            "SERVFAIL",
+            "TRUNCATED",
+            "OTHER"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "octelium.resource.event.publish.failures",
+      "type": "COUNTER",
+      "unit": "{event}",
+      "description": "Number of stored resource changes that could not be published to the watchers.",
+      "components": [
+        "octelium/rscserver"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.resource.api_version"
+        },
+        {
+          "name": "octelium.resource.kind"
+        }
+      ]
+    },
+    {
+      "name": "octelium.resource.event.subscriber.active",
+      "type": "UP_DOWN_COUNTER",
+      "unit": "{subscriber}",
+      "description": "Number of open resource watch streams.",
+      "components": [
+        "octelium/rscserver"
+      ]
+    },
+    {
+      "name": "octelium.resource.event.subscriber.closures",
+      "type": "COUNTER",
+      "unit": "{subscriber}",
+      "description": "Number of resource watch streams that were closed because changes were or could be missing, so that the watcher receives the whole state again.",
+      "components": [
+        "octelium/rscserver"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.resource.api_version"
+        },
+        {
+          "name": "octelium.resource.kind"
+        },
+        {
+          "name": "octelium.reason",
+          "values": [
+            "QUEUE_FULL",
+            "GAP",
+            "PUBLISH_FAILURE",
+            "OTHER"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "octelium.resource.operation.duration",
+      "type": "HISTOGRAM",
+      "unit": "s",
+      "description": "Time to serve an operation on the resources of the Cluster.",
+      "components": [
+        "octelium/rscserver"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.operation",
+          "values": [
+            "GET",
+            "LIST",
+            "CREATE",
+            "UPDATE",
+            "DELETE",
+            "WATCH"
+          ]
+        }
+      ],
+      "buckets": [
+        0.0001,
+        0.00025,
+        0.0005,
+        0.001,
+        0.0025,
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1,
+        2.5,
+        5,
+        10,
+        30,
+        60
+      ]
+    },
+    {
+      "name": "octelium.resource.operations",
+      "type": "COUNTER",
+      "unit": "{operation}",
+      "description": "Number of operations on the resources of the Cluster by their result.",
+      "components": [
+        "octelium/rscserver"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.resource.api_version"
+        },
+        {
+          "name": "octelium.resource.kind"
+        },
+        {
+          "name": "octelium.operation",
+          "values": [
+            "GET",
+            "LIST",
+            "CREATE",
+            "UPDATE",
+            "DELETE",
+            "WATCH"
+          ]
+        },
+        {
+          "name": "octelium.outcome"
+        }
+      ]
+    },
+    {
+      "name": "octelium.secret_manager.enabled",
+      "type": "GAUGE",
+      "unit": "1",
+      "description": "It is 1 when the configured secret manager is used and 0 when it is not used because the ClusterConfig could not be read. It is not reported when no secret manager is configured. It does not show whether the secret manager can be reached.",
+      "components": [
+        "octelium/rscserver"
+      ]
+    },
+    {
+      "name": "octelium.session.count",
+      "type": "GAUGE",
+      "unit": "{session}",
+      "description": "Number of Sessions of the Cluster, connected or not.",
+      "components": [
+        "octelium/nocturne"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.session.type"
+        },
+        {
+          "name": "octelium.session.state"
+        }
+      ]
+    },
+    {
+      "name": "octelium.signing_key.age",
+      "type": "GAUGE",
+      "unit": "s",
+      "description": "Time since the newest signing key was created. A new key is created every 30 days.",
+      "components": [
+        "octelium/nocturne"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.signing_key.type"
+        }
+      ]
+    },
+    {
+      "name": "octelium.ssh.channel.requests",
+      "type": "COUNTER",
+      "unit": "{request}",
+      "description": "Number of SSH channel requests by their type.",
+      "components": [
+        "octelium/vigil"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.service.name"
+        },
+        {
+          "name": "octelium.namespace.name"
+        },
+        {
+          "name": "octelium.service.mode"
+        },
+        {
+          "name": "octelium.ssh.request.type"
+        },
+        {
+          "name": "octelium.outcome",
+          "values": [
+            "SUCCESS",
+            "REJECTED",
+            "FAILURE"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "octelium.ssh.channels",
+      "type": "COUNTER",
+      "unit": "{channel}",
+      "description": "Number of SSH channels by their type.",
+      "components": [
+        "octelium/vigil"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.service.name"
+        },
+        {
+          "name": "octelium.namespace.name"
+        },
+        {
+          "name": "octelium.service.mode"
+        },
+        {
+          "name": "octelium.ssh.channel.type"
+        },
+        {
+          "name": "octelium.outcome",
+          "values": [
+            "SUCCESS",
+            "REJECTED",
+            "FAILURE"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "octelium.storage.connection.active",
+      "type": "UP_DOWN_COUNTER",
+      "unit": "{connection}",
+      "description": "Number of Postgres connections in use. It is above the limit when connections are held for too long.",
+      "components": [
+        "octelium/rscserver"
+      ]
+    },
+    {
+      "name": "octelium.storage.connection.limit",
+      "type": "UP_DOWN_COUNTER",
+      "unit": "{connection}",
+      "description": "Number of Postgres connections that can be used at the same time. Lists and writes can each use only half of them, updates of Secrets and new watches a quarter.",
+      "components": [
+        "octelium/rscserver"
+      ]
+    },
+    {
+      "name": "octelium.storage.connection.timeouts",
+      "type": "COUNTER",
+      "unit": "{timeout}",
+      "description": "Number of operations that failed because no Postgres connection became available in time.",
+      "components": [
+        "octelium/rscserver"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.operation",
+          "values": [
+            "GET",
+            "LIST",
+            "WRITE",
+            "SECRET_UPDATE",
+            "WATCH"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "octelium.storage.connection.wait.duration",
+      "type": "HISTOGRAM",
+      "unit": "s",
+      "description": "Time that an operation waits until it can use a Postgres connection.",
+      "components": [
+        "octelium/rscserver"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.operation",
+          "values": [
+            "GET",
+            "LIST",
+            "WRITE",
+            "SECRET_UPDATE",
+            "WATCH"
+          ]
+        }
+      ],
+      "buckets": [
+        0.0001,
+        0.00025,
+        0.0005,
+        0.001,
+        0.0025,
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1,
+        2.5,
+        5,
+        10,
+        30,
+        60
+      ]
+    },
+    {
+      "name": "octelium.sweep.age",
+      "type": "GAUGE",
+      "unit": "s",
+      "description": "Time since a periodic sweep last checked all of its items. It starts at 0 when the process starts.",
+      "components": [
+        "octelium/nocturne"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.sweep.type"
+        }
+      ]
+    },
+    {
+      "name": "octelium.sweep.items",
+      "type": "COUNTER",
+      "unit": "{item}",
+      "description": "Number of expired or stale items that the periodic sweeps tried to clean up.",
+      "components": [
+        "octelium/nocturne"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.sweep.type"
+        },
+        {
+          "name": "octelium.outcome"
+        }
+      ]
+    },
+    {
+      "name": "octelium.telemetry.log.records",
+      "type": "COUNTER",
+      "unit": "{record}",
+      "description": "Number of log records sent to the Collector, dropped, or without a confirmed delivery.",
+      "attributes": [
+        {
+          "name": "octelium.log.type",
+          "values": [
+            "ACCESS",
+            "COMPONENT"
+          ]
+        },
+        {
+          "name": "octelium.outcome",
+          "values": [
+            "SUCCESS",
+            "FAILURE"
+          ]
+        },
+        {
+          "name": "octelium.reason",
+          "values": [
+            "QUEUE_FULL",
+            "EXPORT"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "octelium.tunnel.io",
+      "type": "COUNTER",
+      "unit": "By",
+      "description": "Bytes exchanged with the clients through their tunnels. The direction transmit is towards the client.",
+      "components": [
+        "octelium/gwagent"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.tunnel.type"
+        },
+        {
+          "name": "network.io.direction"
+        }
+      ]
+    },
+    {
+      "name": "octelium.tunnel.key.age",
+      "type": "GAUGE",
+      "unit": "s",
+      "description": "Time since the WireGuard key of this Gateway was last changed. It is changed every 12 hours unless the ClusterConfig sets another duration.",
+      "components": [
+        "octelium/gwagent"
+      ]
+    },
+    {
+      "name": "octelium.tunnel.operations",
+      "type": "COUNTER",
+      "unit": "{operation}",
+      "description": "Number of changes to the clients, the key and the firewall rules of a tunnel device by the result. A check of the firewall rules is only counted when it fails.",
+      "components": [
+        "octelium/gwagent"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.tunnel.type"
+        },
+        {
+          "name": "octelium.operation",
+          "values": [
+            "ADD",
+            "UPDATE",
+            "REMOVE",
+            "ROTATE_KEY",
+            "CHECK_FIREWALL",
+            "RESTORE_FIREWALL"
+          ]
+        },
+        {
+          "name": "octelium.outcome",
+          "values": [
+            "SUCCESS",
+            "FAILURE",
+            "CANCELLED"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "octelium.tunnel.packet.drops",
+      "type": "COUNTER",
+      "unit": "{packet}",
+      "description": "Packets from and to the clients that the Gateway refused or could not deliver. The direction transmit is towards the client. The reason is NO_ROUTE when no client has the address or when the client has not connected to this Gateway yet.",
+      "components": [
+        "octelium/gwagent"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.tunnel.type"
+        },
+        {
+          "name": "network.io.direction"
+        },
+        {
+          "name": "octelium.reason",
+          "values": [
+            "INVALID_SOURCE",
+            "INVALID_DESTINATION",
+            "MALFORMED",
+            "NO_ROUTE",
+            "QUEUE_FULL",
+            "TOO_LARGE",
+            "SEND"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "octelium.tunnel.packets",
+      "type": "COUNTER",
+      "unit": "{packet}",
+      "description": "Packets exchanged with the clients through their tunnels. The direction transmit is towards the client.",
+      "components": [
+        "octelium/gwagent"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.tunnel.type"
+        },
+        {
+          "name": "network.io.direction"
+        }
+      ]
+    },
+    {
+      "name": "octelium.tunnel.peer.count",
+      "type": "GAUGE",
+      "unit": "{peer}",
+      "description": "Number of clients that this Gateway knows. A client is active when its tunnel to this Gateway works.",
+      "components": [
+        "octelium/gwagent"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.tunnel.type"
+        },
+        {
+          "name": "octelium.tunnel.peer.state"
+        }
+      ]
+    },
+    {
+      "name": "octelium.tunnel.running",
+      "type": "GAUGE",
+      "unit": "1",
+      "description": "Whether the Gateway can serve a tunnel type that is enabled in the Cluster. It is 0 when its device or its listener could not be started or has stopped.",
+      "components": [
+        "octelium/gwagent"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.tunnel.type"
+        }
+      ]
+    },
+    {
+      "name": "octelium.tunnel.setups",
+      "type": "COUNTER",
+      "unit": "{setup}",
+      "description": "Number of times a client tried to open a tunnel to this Gateway by the result.",
+      "components": [
+        "octelium/gwagent"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.tunnel.type"
+        },
+        {
+          "name": "octelium.outcome"
+        },
+        {
+          "name": "octelium.reason",
+          "values": [
+            "INVALID_REQUEST",
+            "TIMEOUT",
+            "ACCESS_TOKEN_INVALID",
+            "ACCESS_TOKEN_EXPIRED",
+            "ACCESS_TOKEN_REPLACED",
+            "SESSION_NOT_FOUND",
+            "SESSION_NOT_ACTIVE",
+            "SESSION_EXPIRED",
+            "SESSION_LOCKED",
+            "SESSION_NOT_CONNECTED",
+            "ALREADY_CONNECTED",
+            "CERTIFICATE_MISSING",
+            "INTERNAL"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "octelium.upstream.endpoint.unhealthy.count",
+      "type": "GAUGE",
+      "unit": "{endpoint}",
+      "description": "Number of upstream endpoints that fail their active health checks.",
+      "components": [
+        "octelium/vigil"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.service.name"
+        },
+        {
+          "name": "octelium.namespace.name"
+        },
+        {
+          "name": "octelium.service.mode"
+        }
+      ]
+    },
+    {
+      "name": "octelium.upstream.failovers",
+      "type": "COUNTER",
+      "unit": "{failover}",
+      "description": "Number of upstream attempts that failed over to another Service Config, by the Config that failed.",
+      "components": [
+        "octelium/vigil"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.service.name"
+        },
+        {
+          "name": "octelium.namespace.name"
+        },
+        {
+          "name": "octelium.service.mode"
+        },
+        {
+          "name": "octelium.service.config"
+        },
+        {
+          "name": "octelium.reason",
+          "values": [
+            "UNAVAILABLE",
+            "STATUS_CODE",
+            "CONNECTION_ERROR",
+            "TIMEOUT"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "octelium.upstream.health_checks",
+      "type": "COUNTER",
+      "unit": "{check}",
+      "description": "Number of active health checks of the upstream endpoints.",
+      "components": [
+        "octelium/vigil"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.service.name"
+        },
+        {
+          "name": "octelium.namespace.name"
+        },
+        {
+          "name": "octelium.service.mode"
+        },
+        {
+          "name": "octelium.service.config"
+        },
+        {
+          "name": "octelium.outcome",
+          "values": [
+            "SUCCESS",
+            "FAILURE"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "octelium.upstream.operation.duration",
+      "type": "HISTOGRAM",
+      "unit": "s",
+      "description": "Time until the upstream sent its response headers or was ready to be used, including retries and failovers.",
+      "components": [
+        "octelium/vigil"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.service.name"
+        },
+        {
+          "name": "octelium.namespace.name"
+        },
+        {
+          "name": "octelium.service.mode"
+        },
+        {
+          "name": "octelium.outcome",
+          "values": [
+            "SUCCESS",
+            "FAILURE",
+            "CANCELLED"
+          ]
+        }
+      ],
+      "buckets": [
+        0.0001,
+        0.00025,
+        0.0005,
+        0.001,
+        0.0025,
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1,
+        2.5,
+        5,
+        10,
+        30,
+        60
+      ]
+    },
+    {
+      "name": "octelium.upstream.operations",
+      "type": "COUNTER",
+      "unit": "{operation}",
+      "description": "Number of requests and connections to the upstreams by their final result.",
+      "components": [
+        "octelium/vigil"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.service.name"
+        },
+        {
+          "name": "octelium.namespace.name"
+        },
+        {
+          "name": "octelium.service.mode"
+        },
+        {
+          "name": "octelium.outcome",
+          "values": [
+            "SUCCESS",
+            "FAILURE",
+            "CANCELLED"
+          ]
+        },
+        {
+          "name": "octelium.reason",
+          "values": [
+            "DIAL",
+            "TLS",
+            "TIMEOUT",
+            "RESET",
+            "CREDENTIAL",
+            "NO_ENDPOINT",
+            "SESSION_NOT_CONNECTED",
+            "OTHER"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "octelium.user.count",
+      "type": "GAUGE",
+      "unit": "{user}",
+      "description": "Number of Users of the Cluster.",
+      "components": [
+        "octelium/nocturne"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.user.type"
+        }
+      ]
+    },
+    {
+      "name": "octelium.watch.event.failures",
+      "type": "COUNTER",
+      "unit": "{event}",
+      "description": "Number of resource changes that could not be applied after all attempts.",
+      "attributes": [
+        {
+          "name": "octelium.resource.api_version"
+        },
+        {
+          "name": "octelium.resource.kind"
+        }
+      ]
+    },
+    {
+      "name": "octelium.watch.lag",
+      "type": "GAUGE",
+      "unit": "s",
+      "description": "How far this process is behind the state of the Cluster resources that it watches. It is 0 when the whole state has been received and no change is waiting to be applied."
+    },
+    {
+      "name": "octelium.watch.reconnects",
+      "type": "COUNTER",
+      "unit": "{reconnect}",
+      "description": "Number of times a resource watch stream was lost or could not be opened.",
+      "attributes": [
+        {
+          "name": "octelium.resource.api_version"
+        },
+        {
+          "name": "octelium.resource.kind"
+        },
+        {
+          "name": "octelium.reason",
+          "values": [
+            "ABORTED",
+            "UNAVAILABLE",
+            "OTHER"
+          ]
+        }
+      ]
+    },
+    {
+      "name": "process.cpu.time",
+      "type": "COUNTER",
+      "unit": "s",
+      "description": "Total CPU seconds broken down by different CPU modes.",
+      "attributes": [
+        {
+          "name": "cpu.mode"
+        }
+      ]
+    },
+    {
+      "name": "process.memory.usage",
+      "type": "UP_DOWN_COUNTER",
+      "unit": "By",
+      "description": "The amount of physical memory in use."
+    },
+    {
+      "name": "process.uptime",
+      "type": "GAUGE",
+      "unit": "s",
+      "description": "The time the process has been running."
+    },
+    {
+      "name": "rpc.client.call.duration",
+      "type": "HISTOGRAM",
+      "unit": "s",
+      "description": "Measures the duration of an outgoing Remote Procedure Call (RPC).",
+      "components": [
+        "octelium/vigil",
+        "octelium/apiserver",
+        "octelium/rscserver",
+        "octeliumee/apiserver"
+      ],
+      "attributes": [
+        {
+          "name": "octelium.service.name"
+        },
+        {
+          "name": "octelium.namespace.name"
+        },
+        {
+          "name": "octelium.service.mode"
+        },
+        {
+          "name": "rpc.system.name"
+        },
+        {
+          "name": "rpc.method"
+        },
+        {
+          "name": "rpc.status_code"
+        },
+        {
+          "name": "error.type"
+        }
+      ],
+      "buckets": [
+        0.0001,
+        0.00025,
+        0.0005,
+        0.001,
+        0.0025,
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1,
+        2.5,
+        5,
+        10,
+        30,
+        60
+      ]
+    },
+    {
+      "name": "rpc.server.call.duration",
+      "type": "HISTOGRAM",
+      "unit": "s",
+      "description": "Measures the duration of an incoming Remote Procedure Call (RPC).",
+      "components": [
+        "octelium/apiserver",
+        "octeliumee/apiserver",
+        "octeliumee/policyportal"
+      ],
+      "attributes": [
+        {
+          "name": "rpc.system.name"
+        },
+        {
+          "name": "rpc.method"
+        },
+        {
+          "name": "rpc.status_code"
+        },
+        {
+          "name": "error.type"
+        }
+      ],
+      "buckets": [
+        0.0001,
+        0.00025,
+        0.0005,
+        0.001,
+        0.0025,
+        0.005,
+        0.01,
+        0.025,
+        0.05,
+        0.1,
+        0.25,
+        0.5,
+        1,
+        2.5,
+        5,
+        10,
+        30,
+        60
+      ]
+    }
+  ]
+}

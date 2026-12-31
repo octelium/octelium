@@ -22,13 +22,18 @@ var IngressSnapshotUpdates = NewCounter(&Opts{
 	Name:        "octelium.ingress.snapshot.updates",
 	Unit:        "{update}",
 	Description: "Number of times the Envoy configuration was built from the resources of the Cluster.",
+	Components:  []string{componentIngress},
 	Attributes:  []attribute.Key{AttrOutcome},
+	Values: Values{
+		AttrOutcome: {OutcomeSuccess, OutcomeFailure, OutcomeCancelled},
+	},
 })
 
 var IngressSnapshotDuration = NewHistogram(&Opts{
 	Name:        "octelium.ingress.snapshot.duration",
 	Unit:        "s",
 	Description: "Time to build the Envoy configuration from the resources of the Cluster.",
+	Components:  []string{componentIngress},
 })
 
 var IngressSnapshotAge = NewObservableGauge[float64](&Opts{
@@ -36,12 +41,14 @@ var IngressSnapshotAge = NewObservableGauge[float64](&Opts{
 	Unit: "s",
 	Description: "Time since the last Envoy configuration was built successfully. " +
 		"It is built again every few minutes even when nothing has changed.",
+	Components: []string{componentIngress},
 })
 
 var IngressXDSStreamActive = NewObservableUpDownCounter[int64](&Opts{
 	Name:        "octelium.ingress.xds.stream.active",
 	Unit:        "{stream}",
 	Description: "Number of open xDS streams from Envoy.",
+	Components:  []string{componentIngress},
 	Attributes:  []attribute.Key{AttrIngressXDSType},
 })
 
@@ -49,7 +56,11 @@ var IngressXDSResponses = NewCounter(&Opts{
 	Name:        "octelium.ingress.xds.responses",
 	Unit:        "{response}",
 	Description: "Number of xDS responses that Envoy accepted or rejected.",
+	Components:  []string{componentIngress},
 	Attributes:  []attribute.Key{AttrIngressXDSType, AttrOutcome},
+	Values: Values{
+		AttrOutcome: {OutcomeSuccess, OutcomeRejected},
+	},
 })
 
 var CertificateValidityRemaining = NewObservableGauge[float64](&Opts{
@@ -57,6 +68,7 @@ var CertificateValidityRemaining = NewObservableGauge[float64](&Opts{
 	Unit: "s",
 	Description: "Time until a TLS certificate used by the ingress expires. " +
 		"It is negative after the expiry. Only the certificates that expire first are reported.",
+	Components: []string{componentIngress},
 	Attributes: []attribute.Key{AttrCertificateName},
 })
 
@@ -65,4 +77,5 @@ var CertificateUnusableCount = NewObservableGauge[int64](&Opts{
 	Unit: "{certificate}",
 	Description: "Number of TLS certificates that Envoy cannot use, " +
 		"including those whose previous version is still used.",
+	Components: []string{componentIngress},
 })

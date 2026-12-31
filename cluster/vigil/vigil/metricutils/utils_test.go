@@ -560,7 +560,7 @@ func TestAddPostAuthorizeDecision(t *testing.T) {
 		outReason string
 	}{
 		{name: "Default", decision: metrics.DecisionDenied, outReason: metrics.DecisionReasonPostAuthorize},
-		{name: "Reason", reason: "SANDBOX_NOT_READY", decision: metrics.DecisionDenied, outReason: "SANDBOX_NOT_READY"},
+		{name: "Reason", reason: "SESSION_EXPIRED", decision: metrics.DecisionDenied, outReason: "SESSION_EXPIRED"},
 		{
 			name: "Unavailable", err: status.Error(codes.Unavailable, "error"),
 			decision: metrics.DecisionDenied, outReason: metrics.DecisionReasonAuthorizationUnavailable,
