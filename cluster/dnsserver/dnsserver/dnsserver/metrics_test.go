@@ -106,6 +106,20 @@ func TestQueryMetrics(t *testing.T) {
 			code:   "NXDOMAIN",
 		},
 		{
+			name:   "ClusterNonAddress",
+			domain: "svc.local.example.com.",
+			qtype:  dns.TypeHTTPS,
+			source: metrics.ResolverSourceCluster,
+			code:   "NOERROR",
+		},
+		{
+			name:   "ClusterNonAddressNotFound",
+			domain: "unknown.local.example.com.",
+			qtype:  dns.TypeHTTPS,
+			source: metrics.ResolverSourceCluster,
+			code:   "NXDOMAIN",
+		},
+		{
 			name:   "Upstream",
 			domain: "external.example.",
 			qtype:  dns.TypeA,

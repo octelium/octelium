@@ -163,26 +163,14 @@ func (s *DNSServer) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 
 	switch msg.Question[0].Qtype {
 	case dns.TypeA, dns.TypeAAAA:
-	default:
-		ret, err := s.getProxiedAnswer(domain, r.Question[0].Qtype)
-		if err != nil {
-			msg.SetRcode(r, dns.RcodeServerFailure)
+		if !govalidator.IsDNSName(domain) {
+			msg := dns.Msg{}
+			msg.SetRcode(r, dns.RcodeRefused)
 			w.WriteMsg(&msg)
-			zap.L().Debug("Could not getProxiedAnswer", zap.String("domain", domain))
+			addQuery("", dns.RcodeRefused)
+			zap.L().Debug("Invalid domain req", zap.String("domain", domain))
 			return
 		}
-
-		writeUpstreamReply(w, r, ret)
-		return
-	}
-
-	if !govalidator.IsDNSName(domain) {
-		msg := dns.Msg{}
-		msg.SetRcode(r, dns.RcodeRefused)
-		w.WriteMsg(&msg)
-		addQuery("", dns.RcodeRefused)
-		zap.L().Debug("Invalid domain req", zap.String("domain", domain))
-		return
 	}
 
 	hostname, err := s.getHostname(domain)
@@ -200,59 +188,44 @@ func (s *DNSServer) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 		return
 	}
 
-	doResolve := func(typ uint16) {
+	typ := r.Question[0].Qtype
 
-		address, ok := s.cache.lookup(hostname, typ)
-		if !ok {
-			msg.SetRcode(r, dns.RcodeNameError)
-			w.WriteMsg(&msg)
-			addQuery(metrics.ResolverSourceCluster, dns.RcodeNameError)
-			return
-		}
-
-		addQuery(metrics.ResolverSourceCluster, dns.RcodeSuccess)
-
-		msg.Authoritative = true
-		if address == nil {
-			w.WriteMsg(&msg)
-			return
-		}
-
-		switch typ {
-		case dns.TypeA:
-			msg.Answer = append(msg.Answer, &dns.A{
-				Hdr: dns.RR_Header{Name: domain, Rrtype: typ, Class: dns.ClassINET, Ttl: 60},
-				A:   address,
-			})
-		case dns.TypeAAAA:
-			msg.Answer = append(msg.Answer, &dns.AAAA{
-				Hdr:  dns.RR_Header{Name: domain, Rrtype: typ, Class: dns.ClassINET, Ttl: 60},
-				AAAA: address,
-			})
-		}
-
+	address, ok := s.cache.lookup(hostname, typ)
+	if !ok {
+		msg.SetRcode(r, dns.RcodeNameError)
 		w.WriteMsg(&msg)
-		/*
-			zap.L().Debug("Successfully resolved for domain",
-				zap.String("domain", domain),
-				zap.String("hostname", hostname),
-				zap.String("addr", address.String()))
-		*/
+		addQuery(metrics.ResolverSourceCluster, dns.RcodeNameError)
+		return
 	}
 
-	switch r.Question[0].Qtype {
+	addQuery(metrics.ResolverSourceCluster, dns.RcodeSuccess)
+
+	msg.Authoritative = true
+	if address == nil {
+		w.WriteMsg(&msg)
+		return
+	}
+
+	switch typ {
 	case dns.TypeA:
-		doResolve(dns.TypeA)
-		return
+		msg.Answer = append(msg.Answer, &dns.A{
+			Hdr: dns.RR_Header{Name: domain, Rrtype: typ, Class: dns.ClassINET, Ttl: 60},
+			A:   address,
+		})
 	case dns.TypeAAAA:
-		doResolve(dns.TypeAAAA)
-		return
-	default:
-		// zap.L().Debug("Invalid qType", zap.Uint16("type", r.Question[0].Qtype))
-		msg.SetRcode(r, dns.RcodeRefused)
-		w.WriteMsg(&msg)
-		return
+		msg.Answer = append(msg.Answer, &dns.AAAA{
+			Hdr:  dns.RR_Header{Name: domain, Rrtype: typ, Class: dns.ClassINET, Ttl: 60},
+			AAAA: address,
+		})
 	}
+
+	w.WriteMsg(&msg)
+	/*
+		zap.L().Debug("Successfully resolved for domain",
+			zap.String("domain", domain),
+			zap.String("hostname", hostname),
+			zap.String("addr", address.String()))
+	*/
 }
 
 func (s *DNSServer) getHostname(arg string) (string, error) {

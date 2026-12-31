@@ -266,7 +266,7 @@ func (s *Server) ServeDNS(w dns.ResponseWriter, r *dns.Msg) {
 		return
 	}
 
-	if route == queryRouteClusterThenFallback && !hasAnswer(ret) {
+	if route == queryRouteClusterThenFallback && !hasAnswer(ret) && !isClusterNoData(ret) {
 		if fallbackRet := s.getFallbackAnswer(domain, q.Qtype); fallbackRet != nil {
 			writeUpstreamReply(w, r, fallbackRet)
 			return
@@ -338,6 +338,10 @@ func (s *Server) isUnsupportedClusterQtype(domain string, typ uint16) bool {
 
 func hasAnswer(r *dns.Msg) bool {
 	return r != nil && r.Rcode == dns.RcodeSuccess && len(r.Answer) > 0
+}
+
+func isClusterNoData(r *dns.Msg) bool {
+	return r != nil && r.Rcode == dns.RcodeSuccess && r.Authoritative && len(r.Answer) == 0
 }
 
 func (s *Server) getFallbackAnswer(domain string, typ uint16) *dns.Msg {

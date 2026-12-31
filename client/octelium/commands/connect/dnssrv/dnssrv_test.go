@@ -968,6 +968,109 @@ func TestServerSingleLabelUsesFallbackOnUnsupportedQtype(t *testing.T) {
 	assert.Equal(t, "172.18.0.3", r.Answer[0].(*dns.A).A.String())
 }
 
+func TestIsClusterNoData(t *testing.T) {
+	newMsg := func(rcode int, isAuthoritative bool) *dns.Msg {
+		ret := new(dns.Msg)
+		ret.Rcode = rcode
+		ret.Authoritative = isAuthoritative
+		return ret
+	}
+
+	assert.True(t, isClusterNoData(newMsg(dns.RcodeSuccess, true)))
+	assert.False(t, isClusterNoData(newMsg(dns.RcodeSuccess, false)))
+	assert.False(t, isClusterNoData(newMsg(dns.RcodeNameError, true)))
+	assert.False(t, isClusterNoData(newMsg(dns.RcodeServerFailure, false)))
+	assert.False(t, isClusterNoData(nil))
+
+	msg := newTestCachedMsg("svc1.", 60)
+	msg.Authoritative = true
+	assert.False(t, isClusterNoData(msg))
+}
+
+func TestServerSingleLabelKeepsClusterServiceFromFallback(t *testing.T) {
+	clusterConn, err := net.ListenPacket("udp4", "127.0.0.101:53")
+	if err != nil {
+		t.Skipf("Could not listen on port 53: %+v", err)
+	}
+
+	startServer := func(conn net.PacketConn, handler dns.HandlerFunc) {
+		startedCh := make(chan struct{})
+		srv := &dns.Server{
+			PacketConn:        conn,
+			Handler:           handler,
+			NotifyStartedFunc: func() { close(startedCh) },
+		}
+		go srv.ActivateAndServe()
+		<-startedCh
+		t.Cleanup(func() {
+			srv.Shutdown()
+		})
+	}
+
+	startServer(clusterConn, func(w dns.ResponseWriter, r *dns.Msg) {
+		msg := new(dns.Msg)
+		msg.SetReply(r)
+		if r.Question[0].Name == "svc1." {
+			msg.Authoritative = true
+		} else {
+			msg.Rcode = dns.RcodeNameError
+		}
+		w.WriteMsg(msg)
+	})
+
+	fallbackConn, err := net.ListenPacket("udp4", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	fallbackCh := make(chan string, 10)
+	fallbackHandler := &tstUpstreamHandler{answers: map[string]string{
+		"svc1.": "172.18.0.2",
+		"db.":   "172.18.0.3",
+	}}
+	startServer(fallbackConn, func(w dns.ResponseWriter, r *dns.Msg) {
+		fallbackCh <- r.Question[0].Name
+		fallbackHandler.ServeDNS(w, r)
+	})
+
+	listenAddr := "127.0.0.1:18073"
+	srv, err := NewDNSServer(&Opts{
+		ClusterDomain:   "example.com",
+		ListenAddr:      listenAddr,
+		HasV4:           true,
+		HasV6:           true,
+		DNSGetter:       &tstAddrDNSGetter{servers: []string{"127.0.0.101"}},
+		FallbackServers: []string{fallbackConn.LocalAddr().String()},
+	})
+	require.NoError(t, err)
+	require.NoError(t, srv.Run())
+	defer srv.Close()
+
+	c := dns.Client{Timeout: 10 * time.Second}
+
+	exchange := func(domain string, typ uint16) *dns.Msg {
+		m := dns.Msg{}
+		m.SetQuestion(domain, typ)
+
+		r, _, err := c.Exchange(&m, listenAddr)
+		require.NoError(t, err)
+
+		return r
+	}
+
+	for _, typ := range []uint16{dns.TypeA, dns.TypeAAAA, dns.TypeHTTPS} {
+		r := exchange("svc1.", typ)
+		assert.Equal(t, dns.RcodeSuccess, r.Rcode)
+		assert.Empty(t, r.Answer)
+		assert.Empty(t, fallbackCh)
+	}
+
+	{
+		r := exchange("db.", dns.TypeA)
+		assert.Equal(t, dns.RcodeSuccess, r.Rcode)
+		assert.Equal(t, "172.18.0.3", r.Answer[0].(*dns.A).A.String())
+		assert.Equal(t, "db.", <-fallbackCh)
+	}
+}
+
 func TestCacheExpirationCleanupAndCopyIsolation(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		c := newCache()

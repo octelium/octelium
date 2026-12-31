@@ -207,16 +207,25 @@ func testDNSResolution(t *testing.T, h *harness.H) {
 		waitDNSRcode(t, h, c, fqdn, dns.TypeA, dns.RcodeNameError)
 	})
 
-	t.Run("NonAddressQueryIsProxied", func(t *testing.T) {
-		msg, err := c.Exchange(t.Context(),
-			fmt.Sprintf("%s.default.local", rootName), dns.TypeMX)
-		if err != nil {
-			t.Skipf("the fallback zone is not reachable from this Cluster: %+v", err)
-		}
+	t.Run("NonAddressQueryIsLocal", func(t *testing.T) {
+		for _, qtype := range []uint16{dns.TypeHTTPS, dns.TypeTXT, dns.TypeMX} {
+			for _, name := range []string{
+				fmt.Sprintf("%s.default.local", rootName),
+				fmt.Sprintf("%s.default.local.%s", rootName, h.Domain),
+			} {
+				msg, err := c.Exchange(t.Context(), name, qtype)
+				require.Nil(t, err)
 
-		assert.False(t, msg.Authoritative,
-			"only address queries are answered from the Cluster Service zone, "+
-				"everything else must be handed to the fallback zone")
+				assert.Equal(t, dns.RcodeSuccess, msg.Rcode)
+				assert.Empty(t, msg.Answer)
+				assert.True(t, msg.Authoritative,
+					"the names of the Cluster Services must never be handed to the fallback zone")
+			}
+
+			waitDNSRcode(t, h, c,
+				fmt.Sprintf("%s.default.local", utilrand.GetRandomStringCanonical(10)),
+				qtype, dns.RcodeNameError)
+		}
 	})
 }
 

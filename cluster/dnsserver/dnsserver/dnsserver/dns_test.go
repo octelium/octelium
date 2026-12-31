@@ -354,6 +354,65 @@ func TestServeDNSLocalAnswers(t *testing.T) {
 	}
 }
 
+func TestServeDNSLocalNonAddressQueries(t *testing.T) {
+	var queries atomic.Int32
+	addr := newTstDNSUpstream(t, dns.HandlerFunc(func(w dns.ResponseWriter, r *dns.Msg) {
+		queries.Add(1)
+		assert.Nil(t, w.WriteMsg(tstDNSAnswer(r)))
+	}))
+	s := newTstDNSServer()
+	svc := newTstDNSService()
+	s.Set(svc)
+	s.setDNSConfig(&corev1.ClusterConfig{Spec: &corev1.ClusterConfig_Spec{
+		Dns: &corev1.ClusterConfig_Spec_DNS{FallbackZone: &corev1.ClusterConfig_Spec_DNS_Zone{Servers: []string{addr}}},
+	}})
+
+	qtypes := []uint16{
+		dns.TypeHTTPS, dns.TypeSVCB, dns.TypeTXT, dns.TypeMX, dns.TypeSRV,
+		dns.TypeCNAME, dns.TypeSOA, dns.TypeNS, dns.TypeANY,
+	}
+
+	check := func(name string, qtype uint16, rcode int) {
+		t.Run(fmt.Sprintf("%s/%s/%s", name, dns.TypeToString[qtype], dns.RcodeToString[rcode]), func(t *testing.T) {
+			r := &dns.Msg{}
+			r.SetQuestion(name, qtype)
+			w := &tstDNSResponseWriter{}
+			s.ServeDNS(w, r)
+			require.NotNil(t, w.msg)
+			assert.Equal(t, 1, w.writes)
+			assert.Equal(t, r.Id, w.msg.Id)
+			assert.Equal(t, r.Question, w.msg.Question)
+			assert.True(t, w.msg.Response)
+			assert.Equal(t, rcode == dns.RcodeSuccess, w.msg.Authoritative)
+			assert.Equal(t, rcode, w.msg.Rcode)
+			assert.Empty(t, w.msg.Answer)
+			assert.Zero(t, queries.Load())
+		})
+	}
+
+	for _, qtype := range qtypes {
+		for _, name := range []string{
+			"svc.local.", "SvC.DeFaUlT.LoCaL.", "svc.local.example.com.",
+			"svc.default.example.com.local.", "svc.default.", "svc.",
+			"_https._tcp.svc.default.local.example.com.",
+		} {
+			check(name, qtype, dns.RcodeSuccess)
+		}
+
+		for _, name := range []string{
+			"missing.local.", "missing.default.local.", "missing.local.example.com.",
+			"missing.default.example.com.local.", "bad name.local.",
+		} {
+			check(name, qtype, dns.RcodeNameError)
+		}
+	}
+
+	s.Unset(svc)
+	for _, qtype := range qtypes {
+		check("svc.default.local.example.com.", qtype, dns.RcodeNameError)
+	}
+}
+
 func TestServeDNSInvalidRequests(t *testing.T) {
 	s := newTstDNSServer()
 	w := &tstDNSResponseWriter{}
@@ -612,9 +671,11 @@ func TestServeDNSProxiedAnswers(t *testing.T) {
 	}{
 		{name: "EXTERNAL.EXAMPLE.", qtype: dns.TypeA},
 		{name: "external.example.", qtype: dns.TypeAAAA},
-		{name: "svc.default.local.", qtype: dns.TypeTXT},
-		{name: "svc.default.local.", qtype: dns.TypeMX},
+		{name: "external.example.", qtype: dns.TypeHTTPS},
+		{name: "svc.default.example.com.", qtype: dns.TypeHTTPS},
+		{name: "missing.default.", qtype: dns.TypeHTTPS},
 		{name: "_sip._tcp.example.com.", qtype: dns.TypeSRV},
+		{name: "1.0/25.2.0.192.in-addr.arpa.", qtype: dns.TypePTR},
 		{name: "_dmarc.example.com.", qtype: dns.TypeTXT},
 		{name: "1.2.0.192.in-addr.arpa.", qtype: dns.TypePTR},
 		{name: ".", qtype: dns.TypeNS},
