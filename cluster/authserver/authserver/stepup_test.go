@@ -59,7 +59,7 @@ func TestHandleAuthenticatorAuthenticate(t *testing.T) {
 	usrT, err := tstuser.NewUserWeb(srv.octeliumC, adminSrv, nil, nil)
 	require.Nil(t, err)
 
-	defaultURL := srv.getDefaultServiceURL(ctx)
+	defaultURL := srv.getDefaultServiceURL(ctx, usrT.Session)
 	registerURL := fmt.Sprintf("%s/authenticators/register", srv.rootURL)
 
 	for _, tc := range []struct {

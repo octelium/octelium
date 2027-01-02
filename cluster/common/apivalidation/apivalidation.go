@@ -812,7 +812,7 @@ func GetLoginDefaultService(ctx context.Context, c rcorev1.ResourceServiceClient
 
 	fullName := vutils.GetServiceFullNameFromName(name)
 	if fullName == "default.default" {
-		return nil, grpcutils.InvalidArg("The login defaultService cannot be the authentication Service")
+		return nil, grpcutils.InvalidArg("The login default Service cannot be the authentication Service")
 	}
 
 	svc, err := c.GetService(ctx, &rmetav1.GetOptions{Name: fullName})
@@ -825,16 +825,16 @@ func GetLoginDefaultService(ctx context.Context, c rcorev1.ResourceServiceClient
 
 	_, namespace, _ := strings.Cut(fullName, ".")
 	if svc.GetMetadata().GetName() != fullName || svc.GetStatus().GetNamespaceRef().GetName() != namespace {
-		return nil, grpcutils.InvalidArg("Invalid login defaultService: %s", name)
+		return nil, grpcutils.InvalidArg("Invalid login default Service: %s", name)
 	}
 
 	if !svc.GetSpec().GetIsPublic() {
-		return nil, grpcutils.InvalidArg("The login defaultService must be public: %s", name)
+		return nil, grpcutils.InvalidArg("The login default Service must be public: %s", name)
 	}
 	switch svc.Spec.Mode {
 	case corev1.Service_Spec_WEB, corev1.Service_Spec_HTTP, corev1.Service_Spec_RDP_WEB:
 	default:
-		return nil, grpcutils.InvalidArg("The login defaultService must use WEB, HTTP or RDP_WEB mode: %s", name)
+		return nil, grpcutils.InvalidArg("The login default Service must use WEB, HTTP or RDP_WEB mode: %s", name)
 	}
 
 	return svc, nil

@@ -638,16 +638,37 @@ func (s *Server) validateAuthentication(ctx context.Context, c *corev1.ClusterCo
 	}
 }
 
+func (s *Server) validateLoginDefaultServiceRules(ctx context.Context,
+	rules []*corev1.ClusterConfig_Spec_Authentication_Login_DefaultServiceRule) error {
+	if len(rules) > ccMaxRules {
+		return grpcutils.InvalidArg("Too many defaultServiceRules")
+	}
+
+	for _, rule := range rules {
+		if rule == nil {
+			return grpcutils.InvalidArg("Nil defaultServiceRule")
+		}
+
+		if err := s.validateCondition(ctx, rule.Condition); err != nil {
+			return err
+		}
+
+		if _, err := apivalidation.GetLoginDefaultService(ctx, s.octeliumC.CoreC(), rule.Name); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
 func (s *Server) validateLogin(ctx context.Context,
 	login *corev1.ClusterConfig_Spec_Authentication_Login) error {
 	if login == nil {
 		return nil
 	}
 
-	if login.DefaultService != "" {
-		if _, err := apivalidation.GetLoginDefaultService(ctx, s.octeliumC.CoreC(), login.DefaultService); err != nil {
-			return err
-		}
+	if err := s.validateLoginDefaultServiceRules(ctx, login.DefaultServiceRules); err != nil {
+		return err
 	}
 
 	if login.Icon == nil {

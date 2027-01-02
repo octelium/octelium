@@ -22,6 +22,7 @@ import (
 	"fmt"
 	"image"
 	"image/png"
+	"slices"
 	"strings"
 	"testing"
 
@@ -1291,7 +1292,7 @@ func TestValidateClusterConfig(t *testing.T) {
 			name  string
 			valid bool
 		}{
-			{name: "", valid: true},
+			{name: ""},
 			{name: svc.Metadata.Name, valid: true},
 			{name: strings.TrimSuffix(svc.Metadata.Name, ".default"), valid: true},
 			{name: rdp.Metadata.Name, valid: true},
@@ -1306,7 +1307,60 @@ func TestValidateClusterConfig(t *testing.T) {
 		} {
 			cc := getTestClusterConfig(ctx, t, srv)
 			cc.Spec.Authentication = &corev1.ClusterConfig_Spec_Authentication{
-				Login: &corev1.ClusterConfig_Spec_Authentication_Login{DefaultService: tc.name},
+				Login: &corev1.ClusterConfig_Spec_Authentication_Login{
+					DefaultServiceRules: []*corev1.ClusterConfig_Spec_Authentication_Login_DefaultServiceRule{
+						{
+							Condition: getTestCondition(),
+							Name:      tc.name,
+						},
+					},
+				},
+			}
+			err := srv.validateClusterConfig(ctx, cc)
+			assert.Equal(t, tc.valid, err == nil, "%s: %+v", tc.name, err)
+		}
+
+		getRule := func(condition *corev1.Condition) *corev1.ClusterConfig_Spec_Authentication_Login_DefaultServiceRule {
+			return &corev1.ClusterConfig_Spec_Authentication_Login_DefaultServiceRule{
+				Condition: condition,
+				Name:      svc.Metadata.Name,
+			}
+		}
+
+		for _, tc := range []struct {
+			name  string
+			rules []*corev1.ClusterConfig_Spec_Authentication_Login_DefaultServiceRule
+			valid bool
+		}{
+			{name: "no rules", valid: true},
+			{name: "match", valid: true,
+				rules: []*corev1.ClusterConfig_Spec_Authentication_Login_DefaultServiceRule{
+					getRule(&corev1.Condition{Type: &corev1.Condition_Match{Match: `"ops" in ctx.user.spec.groups`}}),
+					getRule(getTestCondition()),
+				}},
+			{name: "nil rule",
+				rules: []*corev1.ClusterConfig_Spec_Authentication_Login_DefaultServiceRule{nil}},
+			{name: "no condition",
+				rules: []*corev1.ClusterConfig_Spec_Authentication_Login_DefaultServiceRule{getRule(nil)}},
+			{name: "empty condition",
+				rules: []*corev1.ClusterConfig_Spec_Authentication_Login_DefaultServiceRule{
+					getRule(&corev1.Condition{})}},
+			{name: "invalid condition",
+				rules: []*corev1.ClusterConfig_Spec_Authentication_Login_DefaultServiceRule{
+					getRule(&corev1.Condition{Type: &corev1.Condition_Match{Match: `ctx.user ==`}})}},
+			{name: "invalid later rule",
+				rules: []*corev1.ClusterConfig_Spec_Authentication_Login_DefaultServiceRule{
+					getRule(getTestCondition()),
+					{Condition: getTestCondition(), Name: "missing.default"},
+				}},
+			{name: "too many rules",
+				rules: slices.Repeat(
+					[]*corev1.ClusterConfig_Spec_Authentication_Login_DefaultServiceRule{getRule(getTestCondition())},
+					ccMaxRules+1)},
+		} {
+			cc := getTestClusterConfig(ctx, t, srv)
+			cc.Spec.Authentication = &corev1.ClusterConfig_Spec_Authentication{
+				Login: &corev1.ClusterConfig_Spec_Authentication_Login{DefaultServiceRules: tc.rules},
 			}
 			err := srv.validateClusterConfig(ctx, cc)
 			assert.Equal(t, tc.valid, err == nil, "%s: %+v", tc.name, err)

@@ -384,7 +384,7 @@ func (s *server) setAuthCallbackResponse(r *http.Request, w http.ResponseWriter,
 
 	if state == nil {
 		s.setLoginCookies(w, accessToken, refreshToken, sess)
-		s.redirectToCallbackSuccess(w, r, s.getDefaultServiceURL(ctx))
+		s.redirectToCallbackSuccess(w, r, s.getDefaultServiceURL(ctx, sess))
 		return nil
 	}
 
@@ -405,7 +405,7 @@ func (s *server) setAuthCallbackResponse(r *http.Request, w http.ResponseWriter,
 	if state.CallbackURL != "" {
 		s.redirectToCallbackSuccess(w, r, state.CallbackURL)
 	} else {
-		s.redirectToCallbackSuccess(w, r, s.getDefaultServiceURL(ctx))
+		s.redirectToCallbackSuccess(w, r, s.getDefaultServiceURL(ctx, sess))
 	}
 
 	return nil
@@ -857,7 +857,7 @@ func (s *server) handleAuthSuccess(w http.ResponseWriter, r *http.Request) {
 				if state.CallbackURL != "" {
 					s.redirectToCallbackSuccess(w, r, state.CallbackURL)
 				} else {
-					s.redirectToCallbackSuccess(w, r, s.getDefaultServiceURL(ctx))
+					s.redirectToCallbackSuccess(w, r, s.getDefaultServiceURL(ctx, sess))
 				}
 				return
 			}
@@ -867,7 +867,7 @@ func (s *server) handleAuthSuccess(w http.ResponseWriter, r *http.Request) {
 				CodeChallenge: state.CodeChallenge,
 			}); err != nil {
 				zap.L().Warn("Could not savePendingClientAuth", zap.Error(err))
-				s.redirectToDefaultService(w, r)
+				s.redirectToDefaultService(w, r, sess)
 				return
 			}
 		} else {
@@ -881,7 +881,7 @@ func (s *server) handleAuthSuccess(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if !s.isURLSameClusterOrigin(redirectURL) {
-		s.redirectToDefaultService(w, r)
+		s.redirectToDefaultService(w, r, sess)
 		return
 	}
 
@@ -920,7 +920,7 @@ func (s *server) handleClientApproval(w http.ResponseWriter, r *http.Request) {
 
 	if _, err := s.loadPendingClientAuth(ctx, sess); err != nil {
 		zap.L().Debug("Could not loadPendingClientAuth", zap.Error(err))
-		s.redirectToDefaultService(w, r)
+		s.redirectToDefaultService(w, r, sess)
 		return
 	}
 
@@ -987,7 +987,7 @@ func (s *server) handleClientApprovalDecision(w http.ResponseWriter, r *http.Req
 
 		redirectURL = u.String()
 	} else {
-		redirectURL = s.getDefaultServiceURL(ctx)
+		redirectURL = s.getDefaultServiceURL(ctx, sess)
 	}
 
 	w.Header().Set("Content-Type", "application/json")
@@ -1060,7 +1060,7 @@ func (s *server) handleAuthenticatorAuthenticate(w http.ResponseWriter, r *http.
 	}
 
 	if !ucorev1.ToSession(sess).ShouldRefresh() && !isStepUp {
-		s.redirectToDefaultService(w, r)
+		s.redirectToDefaultService(w, r, sess)
 		return
 	}
 

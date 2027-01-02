@@ -254,18 +254,42 @@ func TestLoginDefaultService(t *testing.T) {
 	usrT, err := tstuser.NewUserWeb(srv.octeliumC, adminSrv, nil, nil)
 	require.Nil(t, err)
 
-	setDefaultService := func(name string) {
+	setRules := func(rules ...*corev1.ClusterConfig_Spec_Authentication_Login_DefaultServiceRule) {
 		t.Helper()
+		login := &corev1.ClusterConfig_Spec_Authentication_Login{DefaultServiceRules: rules}
 		cc := srv.ccCtl.Get()
 		cc.Status = nil
 		cc.Spec.Authentication = &corev1.ClusterConfig_Spec_Authentication{
-			Login: &corev1.ClusterConfig_Spec_Authentication_Login{DefaultService: name},
+			Login: login,
 		}
 		_, err := adminSrv.UpdateClusterConfig(ctx, cc)
 		require.Nil(t, err)
 		require.Eventually(t, func() bool {
-			return srv.ccCtl.Get().Spec.GetAuthentication().GetLogin().GetDefaultService() == name
+			return pbutils.IsEqual(srv.ccCtl.Get().Spec.GetAuthentication().GetLogin(), login)
 		}, 5*time.Second, 10*time.Millisecond)
+	}
+
+	matchRule := func(match, name string) *corev1.ClusterConfig_Spec_Authentication_Login_DefaultServiceRule {
+		return &corev1.ClusterConfig_Spec_Authentication_Login_DefaultServiceRule{
+			Condition: &corev1.Condition{
+				Type: &corev1.Condition_Match{
+					Match: match,
+				},
+			},
+			Name: name,
+		}
+	}
+
+	setDefaultService := func(name string) {
+		t.Helper()
+		setRules(&corev1.ClusterConfig_Spec_Authentication_Login_DefaultServiceRule{
+			Condition: &corev1.Condition{
+				Type: &corev1.Condition_MatchAny{
+					MatchAny: true,
+				},
+			},
+			Name: name,
+		})
 	}
 
 	redirect := func(handler http.HandlerFunc, path string) string {
@@ -321,7 +345,7 @@ func TestLoginDefaultService(t *testing.T) {
 	callback := redirect(srv.handleAuthSuccess, "/callback/success")
 	assert.Equal(t, want, redirect(srv.handleAuthSuccess, callback))
 
-	setDefaultService("")
+	setRules()
 	assert.Equal(t, srv.getPortalURL(), redirect(srv.handleLogin, "/login"))
 
 	ns, err := adminSrv.CreateNamespace(ctx, tests.GenNamespace())
@@ -332,7 +356,52 @@ func TestLoginDefaultService(t *testing.T) {
 	svc, err = adminSrv.CreateService(ctx, svc)
 	require.Nil(t, err)
 	setDefaultService(svc.Metadata.Name)
-	assert.Equal(t, "https://"+svc.Metadata.Name+"."+srv.domain, redirect(srv.handleLogin, "/login"))
+	other := "https://" + svc.Metadata.Name + "." + srv.domain
+	assert.Equal(t, other, redirect(srv.handleLogin, "/login"))
+
+	matchUser := fmt.Sprintf(`ctx.user.metadata.name == "%s"`, usrT.Usr.Metadata.Name)
+	matchSession := fmt.Sprintf(`ctx.session.metadata.uid == "%s" && ctx.session.status.isBrowser`,
+		usrT.Session.Metadata.Uid)
+	noMatch := `ctx.user.metadata.name == "unknown"`
+	invalid := `ctx.user.metadata.name`
+
+	for _, tc := range []struct {
+		name  string
+		rules []*corev1.ClusterConfig_Spec_Authentication_Login_DefaultServiceRule
+		want  string
+	}{
+		{"user", []*corev1.ClusterConfig_Spec_Authentication_Login_DefaultServiceRule{
+			matchRule(matchUser, name)}, want},
+		{"session", []*corev1.ClusterConfig_Spec_Authentication_Login_DefaultServiceRule{
+			matchRule(matchSession, name)}, want},
+		{"first match", []*corev1.ClusterConfig_Spec_Authentication_Login_DefaultServiceRule{
+			matchRule(matchUser, svc.Metadata.Name), matchRule(matchSession, name)}, other},
+		{"later match", []*corev1.ClusterConfig_Spec_Authentication_Login_DefaultServiceRule{
+			matchRule(noMatch, svc.Metadata.Name), matchRule(matchSession, name)}, want},
+		{"missing field", []*corev1.ClusterConfig_Spec_Authentication_Login_DefaultServiceRule{
+			matchRule(`ctx.user.spec.unknown == "a"`, svc.Metadata.Name), matchRule(matchUser, name)}, want},
+		{"no match", []*corev1.ClusterConfig_Spec_Authentication_Login_DefaultServiceRule{
+			matchRule(noMatch, name)}, srv.getPortalURL()},
+		{"error", []*corev1.ClusterConfig_Spec_Authentication_Login_DefaultServiceRule{
+			matchRule(invalid, svc.Metadata.Name), matchRule(matchUser, name)}, srv.getPortalURL()},
+		{"match before error", []*corev1.ClusterConfig_Spec_Authentication_Login_DefaultServiceRule{
+			matchRule(matchUser, name), matchRule(invalid, svc.Metadata.Name)}, want},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			setRules(tc.rules...)
+			assert.Equal(t, tc.want, redirect(srv.handleLogin, "/login"))
+			assert.Equal(t, tc.want, redirect(srv.handleAuthSuccess, "/callback/success"))
+
+			req := httptest.NewRequest(http.MethodGet, "/callback", nil)
+			w := httptest.NewRecorder()
+			require.Nil(t, srv.setAuthCallbackResponse(req, w, nil, usrT.Session))
+			location, err := url.Parse(w.Header().Get("Location"))
+			require.Nil(t, err)
+			assert.Equal(t, tc.want, location.Query().Get("redirect"))
+		})
+	}
+
+	setRules(matchRule(matchUser, svc.Metadata.Name), matchRule(matchSession, name))
 
 	svc.Spec.IsPublic = false
 	_, err = adminSrv.UpdateService(ctx, svc)

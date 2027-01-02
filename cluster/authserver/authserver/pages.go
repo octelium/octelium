@@ -24,11 +24,14 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"github.com/octelium/octelium/apis/main/corev1"
 	"github.com/octelium/octelium/cluster/common/apivalidation"
 	"github.com/octelium/octelium/cluster/common/vutils"
 	"github.com/octelium/octelium/pkg/apiutils/ucorev1"
+	"github.com/octelium/octelium/pkg/common/pbutils"
+	"github.com/pkg/errors"
 	"go.uber.org/zap"
 )
 
@@ -50,7 +53,7 @@ func (s *server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			zap.String("sess", sess.Metadata.Name))
 
 		if referer := r.Header.Get("referer"); referer != "" && !s.isURLSameClusterOrigin(referer) {
-			s.redirectToDefaultService(w, r)
+			s.redirectToDefaultService(w, r, sess)
 			return
 		}
 
@@ -63,7 +66,7 @@ func (s *server) handleLogin(w http.ResponseWriter, r *http.Request) {
 
 		if vReq := r.URL.Query().Get("octelium_req"); vReq != "" {
 			if err := s.savePendingClientAuthFromQuery(ctx, sess, r.URL.Query()); err != nil {
-				s.redirectToDefaultService(w, r)
+				s.redirectToDefaultService(w, r, sess)
 				return
 			}
 
@@ -76,7 +79,7 @@ func (s *server) handleLogin(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 
-		s.redirectToDefaultService(w, r)
+		s.redirectToDefaultService(w, r, sess)
 		return
 	}
 
@@ -94,7 +97,7 @@ func (s *server) handleLogin(w http.ResponseWriter, r *http.Request) {
 	switch {
 	case info.GetAuthenticator() != nil:
 		if err := s.savePendingClientAuthFromQuery(ctx, sess, r.URL.Query()); err != nil {
-			s.redirectToDefaultService(w, r)
+			s.redirectToDefaultService(w, r, sess)
 			return
 		}
 
@@ -233,23 +236,56 @@ func (s *server) redirectToClientApproval(w http.ResponseWriter, r *http.Request
 		fmt.Sprintf("%s/callback/success/approval", s.rootURL), http.StatusSeeOther)
 }
 
-func (s *server) redirectToDefaultService(w http.ResponseWriter, r *http.Request) {
-	http.Redirect(w, r, s.getDefaultServiceURL(r.Context()), http.StatusSeeOther)
+func (s *server) redirectToDefaultService(w http.ResponseWriter, r *http.Request, sess *corev1.Session) {
+	http.Redirect(w, r, s.getDefaultServiceURL(r.Context(), sess), http.StatusSeeOther)
 }
 
-func (s *server) getDefaultServiceURL(ctx context.Context) string {
-	name := s.ccCtl.Get().GetSpec().GetAuthentication().GetLogin().GetDefaultService()
-	if name == "" {
+func (s *server) getDefaultServiceURL(ctx context.Context, sess *corev1.Session) string {
+	svc, err := s.getDefaultService(ctx, sess)
+	if err != nil {
+		zap.L().Warn("Could not get login default Service",
+			zap.String("sess", sess.Metadata.Name), zap.Error(err))
 		return s.getPortalURL()
 	}
 
-	svc, err := apivalidation.GetLoginDefaultService(ctx, s.octeliumC.CoreC(), name)
-	if err != nil {
-		zap.L().Warn("Could not get login default Service", zap.String("service", name), zap.Error(err))
+	if svc == nil {
 		return s.getPortalURL()
 	}
 
 	return fmt.Sprintf("https://%s", vutils.GetServicePublicFQDN(svc, s.domain))
+}
+
+func (s *server) getDefaultService(ctx context.Context, sess *corev1.Session) (*corev1.Service, error) {
+	rules := s.ccCtl.Get().GetSpec().GetAuthentication().GetLogin().GetDefaultServiceRules()
+	if len(rules) == 0 {
+		return nil, nil
+	}
+
+	usr, err := s.octeliumC.CoreC().GetUser(ctx, apivalidation.ObjectReferenceToRGetOptions(sess.Status.UserRef))
+	if err != nil {
+		return nil, err
+	}
+
+	now := time.Now()
+	inputMap := map[string]any{
+		"ctx": map[string]any{
+			"user":    pbutils.MustConvertToMap(ucorev1.GetEffectiveUser(usr, now)),
+			"session": pbutils.MustConvertToMap(ucorev1.GetEffectiveSession(sess, now)),
+		},
+	}
+
+	for _, rule := range rules {
+		isMatched, err := s.celEngine.EvalCondition(ctx, rule.Condition, inputMap)
+		if err != nil {
+			return nil, errors.Errorf("Could not evaluate login default Service rule: %+v", err)
+		}
+
+		if isMatched {
+			return apivalidation.GetLoginDefaultService(ctx, s.octeliumC.CoreC(), rule.Name)
+		}
+	}
+
+	return nil, nil
 }
 
 func (s *server) getPortalURL() string {
